@@ -1,11 +1,15 @@
-# Compile FluxOMT (Release) et prépare le dossier dist\ : tout ce qu'il faut copier sur un autre PC.
+﻿# Compile FluxOMT (Release) et prépare le dossier dist\ : tout ce qu'il faut copier sur un autre PC.
+# Prérequis : Visual Studio 2022 ou plus récent (charge « Développement Desktop en C++ », Windows SDK
+# compris) et CMake. CMake choisit lui-même la version de Visual Studio installée la plus récente.
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
-$out = Join-Path $root "build\Release"
+$build = Join-Path $root "build"
+$out = Join-Path $build "Release"
 $dist = Join-Path $root "dist"
 
-cmake -S $root -B (Join-Path $root "build") -G "Visual Studio 17 2022" -A x64 | Out-Null
-cmake --build (Join-Path $root "build") --config Release --target FluxOMT
+cmake -S $root -B $build -A x64
+if ($LASTEXITCODE -ne 0) { throw "La configuration CMake a échoué." }
+cmake --build $build --config Release --target FluxOMT
 if ($LASTEXITCODE -ne 0) { throw "La compilation a échoué." }
 
 if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
@@ -17,6 +21,7 @@ Copy-Item (Join-Path $out "obs-plugin\omtplugin.dll") (Join-Path $dist "obs-plug
 
 # les licences des composants embarqués
 Copy-Item (Join-Path $root "third_party\omt\LICENSE.txt") (Join-Path $dist "LICENCE-OpenMediaTransport.txt")
+Copy-Item (Join-Path $root "third_party\omt\THIRD-PARTY-NOTICES.txt") (Join-Path $dist "LICENCE-runtime-NET.txt")
 Copy-Item (Join-Path $root "third_party\inter\LICENSE.txt") (Join-Path $dist "LICENCE-Inter.txt")
 
 $size = (Get-ChildItem $dist -Recurse -File | Measure-Object Length -Sum).Sum / 1MB

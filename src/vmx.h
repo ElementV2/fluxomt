@@ -28,7 +28,8 @@ struct VmxApi {
 
     bool Load() {
         if (Create) return true;
-        HMODULE dll = LoadLibraryW(L"libvmx.dll");
+        // already loaded by full path at start-up (main.cpp): never searched for on disk
+        HMODULE dll = GetModuleHandleW(L"libvmx.dll");
         if (!dll) return false;
         auto bind = [&](auto& fn, const char* name) {
             fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetProcAddress(dll, name));

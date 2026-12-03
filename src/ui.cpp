@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include <dwmapi.h>
+#include <imm.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,7 @@ namespace {
 
 constexpr UINT_PTR kBlinkTimer = 0xF001, kAnimTimer = 0xF002;
 constexpr float kMenuItem = 24.0f, kMenuPad = 5.0f;
+constexpr DWORD kWdaExclude = 0x11, kWdaMonitor = 0x01;
 
 ID2D1Factory*    g_d2d = nullptr;
 IDWriteFactory*  g_dw = nullptr;
@@ -25,15 +27,43 @@ ID2D1StrokeStyle*       g_round = nullptr;
 std::map<int, IDWriteTextFormat*>   g_formats;
 std::map<int, IDWriteInlineObject*> g_ellipsis;
 std::vector<View*> g_views;
+int   g_modalDepth = 0;
+DWORD g_affinity = 0;                       // WDA_ value applied to every window
+float g_textScale = 1.0f;
+bool  g_windows11 = true;
 
 D2D1_COLOR_F D(Color c) { return { c.r, c.g, c.b, c.a }; }
 D2D1_RECT_F  D(const Rect& r) { return { r.x, r.y, r.x + r.w, r.y + r.h }; }
 
+Color Sys(int index) {
+    const COLORREF c = GetSysColor(index);
+    return Rgb(GetRValue(c), GetGValue(c), GetBValue(c));
+}
+
 void LoadTheme() {
+    HIGHCONTRASTW hc{ sizeof(hc) };
+    T.highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
+    if (T.highContrast) {
+        // high-contrast themes: only the system's colours, no transparency, no dimming
+        T.window = Sys(COLOR_WINDOW);           T.text = Sys(COLOR_WINDOWTEXT);
+        T.dark = (T.window.r * 0.3f + T.window.g * 0.59f + T.window.b * 0.11f) < 0.5f;
+        T.group = T.window;                     T.groupBorder = T.text;    T.separator = T.text;
+        T.secondary = T.text;                   T.tertiary = Sys(COLOR_GRAYTEXT);
+        T.accent = Sys(COLOR_HIGHLIGHT);        T.onAccent = Sys(COLOR_HIGHLIGHTTEXT);
+        T.control = Sys(COLOR_BTNFACE);         T.controlBorder = Sys(COLOR_BTNTEXT);
+        T.hover = Fade(Sys(COLOR_HIGHLIGHT), 0.35f);
+        T.field = T.window;                     T.fieldBorder = T.text;
+        T.track = Sys(COLOR_GRAYTEXT);          T.knob = Sys(COLOR_BTNFACE);
+        T.menu = Sys(COLOR_MENU);               T.menuBorder = T.text;
+        T.red = Rgb(255, 69, 58);               T.green = Rgb(48, 209, 88);  T.yellow = Rgb(255, 214, 10);
+        T.windowBorder = GetSysColor(COLOR_WINDOWTEXT);
+        return;
+    }
     DWORD light = 0, size = sizeof(light);
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                  L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size);
     T.dark = light == 0;
+    T.onAccent = Rgb(255, 255, 255);
     if (T.dark) {
         T.window = Rgb(30, 30, 30);             T.group = Rgb(255, 255, 255, 13);
         T.groupBorder = Rgb(255, 255, 255, 18); T.separator = Rgb(255, 255, 255, 23);
@@ -61,6 +91,21 @@ void LoadTheme() {
         T.menu = Rgb(246, 246, 246);            T.menuBorder = Rgb(0, 0, 0, 40);
         T.windowBorder = RGB(190, 190, 190);
     }
+}
+
+// Windows' "Text size" accessibility setting (100 to 225 %).
+void LoadTextScale() {
+    DWORD value = 100, size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Accessibility", L"TextScaleFactor",
+                     RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS) value = 100;
+    g_textScale = std::clamp((float)value / 100.0f, 1.0f, 2.25f);
+}
+
+bool DetectWindows11() {
+    using RtlGetVersionFn = LONG (WINAPI*)(OSVERSIONINFOW*);
+    auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+    OSVERSIONINFOW v{ sizeof(v) };
+    return !fn || fn(&v) != 0 || v.dwBuildNumber >= 22000;
 }
 
 // SF Pro if the machine has it; otherwise the Inter font embedded as resource 2.
@@ -134,6 +179,9 @@ ComPtr<IDWriteTextLayout> Layout(const std::wstring& s, const Font& f, float w, 
     return layout;
 }
 
+// Literal '<' inside markup is carried as this private-use character.
+constexpr wchar_t kLiteralLt = 0xE000;
+
 // Turns "<b>bold</b> and <i>italic</i>" into plain text plus formatted ranges.
 ComPtr<IDWriteTextLayout> RichLayout(const std::wstring& markup, const Font& f, float w) {
     std::wstring plain;
@@ -149,7 +197,8 @@ ComPtr<IDWriteTextLayout> RichLayout(const std::wstring& markup, const Font& f, 
             if (inRun) runs.push_back({ open, (UINT32)plain.size() - open, bold });
             inRun = false; i += n; continue;
         }
-        plain += markup[i++];
+        plain += markup[i] == kLiteralLt ? L'<' : markup[i];
+        i++;
     }
     ComPtr<IDWriteTextLayout> layout = Layout(plain, f, w, 4000.0f, true);
     if (layout) {
@@ -166,6 +215,13 @@ void ApplyChrome(HWND hwnd, int corner) {
     const BOOL dark = T.dark;
     DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
     DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, &T.windowBorder, sizeof(T.windowBorder));
+    if (!g_windows11) {
+        // Windows 10 has no rounded corners nor coloured border: extend the frame by one pixel so
+        // the compositor at least draws the window's shadow (we paint over the extension).
+        const MARGINS m = { 0, 0, 0, 1 };
+        DwmExtendFrameIntoClientArea(hwnd, &m);
+    }
+    if (g_affinity && !SetWindowDisplayAffinity(hwnd, g_affinity)) SetWindowDisplayAffinity(hwnd, kWdaMonitor);
 }
 
 ID2D1HwndRenderTarget* MakeTarget(HWND hwnd, float scale, ID2D1SolidColorBrush** brush) {
@@ -182,6 +238,13 @@ ID2D1HwndRenderTarget* MakeTarget(HWND hwnd, float scale, ID2D1SolidColorBrush**
     rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     if (g_params) rt->SetTextRenderingParams(g_params);
     return rt;
+}
+
+RECT WorkAreaOf(HWND hwnd, const RECT* around = nullptr) {
+    MONITORINFO mi{ sizeof(mi) };
+    HMONITOR mon = around ? MonitorFromRect(around, MONITOR_DEFAULTTONEAREST) : MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(mon, &mi)) SystemParametersInfoW(SPI_GETWORKAREA, 0, &mi.rcWork, 0);
+    return mi.rcWork;
 }
 
 // ---------------------------------------------------------------- pop-up menu window
@@ -210,6 +273,7 @@ void CloseMenu() {
     if (m.rt) { m.rt->Release(); m.rt = nullptr; }
     DestroyWindow(h);
     m.closing = false;
+    m.owner = nullptr;
     auto closed = std::move(m.closed);
     m.closed = nullptr;
     m.chosen = nullptr;
@@ -236,10 +300,17 @@ void MenuChoose(int index) {
 void MenuKey(WPARAM vk) {
     MenuState& m = g_menu;
     const int count = (int)m.items.size();
-    if (vk == VK_ESCAPE) { CloseMenu(); return; }
-    if (vk == VK_RETURN) { MenuChoose(m.hover); return; }
-    if (vk != VK_UP && vk != VK_DOWN) return;
-    m.hover = std::clamp(m.hover + (vk == VK_DOWN ? 1 : -1), 0, count - 1);
+    if (vk == VK_ESCAPE || vk == VK_TAB) { CloseMenu(); return; }
+    if (vk == VK_RETURN || vk == VK_SPACE) { MenuChoose(m.hover); return; }
+    int next = m.hover;
+    if (vk == VK_UP) next--;
+    else if (vk == VK_DOWN) next++;
+    else if (vk == VK_HOME) next = 0;
+    else if (vk == VK_END) next = count - 1;
+    else if (vk == VK_PRIOR) next -= m.visible;
+    else if (vk == VK_NEXT) next += m.visible;
+    else return;
+    m.hover = std::clamp(next, 0, count - 1);
     m.first = std::clamp(m.first, std::max(0, m.hover - m.visible + 1), m.hover);
     InvalidateRect(m.hwnd, nullptr, FALSE);
 }
@@ -262,7 +333,7 @@ void PaintMenu() {
         const Rect r = { kMenuPad, kMenuPad + row * kMenuItem, w - 2 * kMenuPad, kMenuItem };
         const bool hot = i == m.hover;
         if (hot) c.fillRound(r, 5, T.accent);
-        const Color ink = hot ? Rgb(255, 255, 255) : T.text;
+        const Color ink = hot ? T.onAccent : T.text;
         if (i == m.current) {
             const D2D1_POINT_2F tick[3] = { { r.x + 8, r.cy() + 0.5f }, { r.x + 11, r.cy() + 3.5f }, { r.x + 16.5f, r.cy() - 3.5f } };
             c.polyline(tick, 3, ink, 1.6f);
@@ -272,6 +343,7 @@ void PaintMenu() {
     if (m.rt->EndDraw() == D2DERR_RECREATE_TARGET) {
         m.brush->Release(); m.brush = nullptr;
         m.rt->Release(); m.rt = nullptr;
+        InvalidateRect(m.hwnd, nullptr, FALSE);
     }
 }
 
@@ -320,6 +392,17 @@ LRESULT CALLBACK MenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CAPTURECHANGED:
         if (m.hwnd == hwnd && !m.closing) CloseMenu();
         return 0;
+    case WM_DESTROY:
+        // destroyed by someone else (the owner went away): forget the callbacks, they may dangle
+        if (m.hwnd == hwnd) {
+            m.hwnd = nullptr;
+            if (m.brush) { m.brush->Release(); m.brush = nullptr; }
+            if (m.rt) { m.rt->Release(); m.rt = nullptr; }
+            m.chosen = nullptr;
+            m.closed = nullptr;
+            m.owner = nullptr;
+        }
+        return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -333,7 +416,9 @@ Color Mix(Color a, Color b, float t) {
 bool Init() {
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2d))) return false;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&g_dw)))) return false;
+    g_windows11 = DetectWindows11();
     LoadTheme();
+    LoadTextScale();
     LoadTypeface();
     if (SUCCEEDED(g_dw->CreateTypography(&g_tnum))) g_tnum->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1 });
     g_d2d->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
@@ -356,6 +441,8 @@ bool Init() {
     wc.hIconSm = wc.hIcon;
     wc.lpszClassName = L"FluxOMTView";
     RegisterClassExW(&wc);
+    wc.lpszClassName = L"FluxOMTMain";          // the main window, found by a second instance
+    RegisterClassExW(&wc);
     WNDCLASSEXW mc{ sizeof(mc) };
     mc.lpfnWndProc = MenuProc;
     mc.hInstance = wc.hInstance;
@@ -376,6 +463,30 @@ int Run() {
 
 void RepaintAll() {
     for (View* v : g_views) v->repaint();
+}
+int ModalDepth() { return g_modalDepth; }
+bool MenuOpen() { return g_menu.hwnd != nullptr; }
+
+bool ExcludeFromCapture(bool exclude) {
+    g_affinity = exclude ? kWdaExclude : 0;
+    bool ok = true;
+    auto apply = [&](HWND h) {
+        if (!h) return;
+        if (!exclude) { SetWindowDisplayAffinity(h, WDA_NONE); return; }
+        if (!SetWindowDisplayAffinity(h, kWdaExclude)) {
+            ok = false;
+            g_affinity = kWdaMonitor;
+            SetWindowDisplayAffinity(h, kWdaMonitor);
+        }
+    };
+    for (View* v : g_views) apply(v->hwnd());
+    apply(g_menu.hwnd);
+    return ok;
+}
+
+void FlushMouseInput(HWND hwnd) {
+    MSG msg;
+    while (PeekMessageW(&msg, hwnd, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE)) {}
 }
 
 // ------------------------------------------------------------------ canvas
@@ -472,6 +583,19 @@ float RichHeight(const std::wstring& markup, const Font& f, float width) {
     DWRITE_TEXT_METRICS m{};
     return layout && SUCCEEDED(layout->GetMetrics(&m)) ? std::ceil(m.height) : 0.0f;
 }
+std::wstring Escape(const std::wstring& text) {
+    std::wstring out = text;
+    std::replace(out.begin(), out.end(), L'<', kLiteralLt);
+    return out;
+}
+std::wstring StripMarkup(const std::wstring& markup) {
+    std::wstring out;
+    for (size_t i = 0; i < markup.size(); i++) {
+        if (markup[i] == L'<') { const size_t end = markup.find(L'>', i); if (end != std::wstring::npos) { i = end; continue; } }
+        out += markup[i] == kLiteralLt ? L'<' : markup[i];
+    }
+    return out;
+}
 
 void DrawAppIcon(Canvas& c, const Rect& r) {
     c.fillRound(r, r.w * 0.22f, Rgb(23, 27, 36));
@@ -485,9 +609,18 @@ void DrawAppIcon(Canvas& c, const Rect& r) {
 // ------------------------------------------------------------------ controls
 
 void Control::repaint() { if (view) view->repaint({ r.x - 6, r.y - 6, r.w + 12, r.h + 12 }); }
+DWORD Control::accState() const {
+    DWORD s = 0;
+    if (!visible) s |= STATE_SYSTEM_INVISIBLE;
+    if (!enabled) s |= STATE_SYSTEM_UNAVAILABLE;
+    else if (focusable()) s |= STATE_SYSTEM_FOCUSABLE;
+    if (focused) s |= STATE_SYSTEM_FOCUSED;
+    if (pressed) s |= STATE_SYSTEM_PRESSED;
+    return s;
+}
 
 void Label::paint(Canvas& c) {
-    const Color ink = !enabled ? T.tertiary : tint ? *tint : secondary ? T.secondary : T.text;
+    const Color ink = !enabled ? T.tertiary : secondary ? T.secondary : T.text;
     c.text(text, r, font, ink, align, wrap);
 }
 
@@ -527,28 +660,32 @@ void PopUp::paint(Canvas& c) {
     c.polyline(up, 3, ink, 1.4f);
     c.polyline(down, 3, ink, 1.4f);
 }
-void PopUp::press(float, float) {
+void PopUp::openMenu() {
     if (refresh) refresh();
     if (items.empty() || !view) return;
     open = true;
     repaint();
     ShowMenu(view, r, items, current,
-             [this](int i) { select(i); if (activated) activated(i); },
+             [this](int i) { select(i); if (activated) activated(i); if (view) view->notifyFocus(); },
              [this] { open = false; repaint(); });
+}
+bool PopUp::key(WPARAM vk, bool, bool) {
+    if (vk == VK_DOWN || vk == VK_UP) { openMenu(); return true; }
+    return false;
 }
 
 void Switch::paint(Canvas& c) {
     const float fade = enabled ? 1.0f : 0.45f;
-    const Color off = T.dark ? Rgb(255, 255, 255, 50) : Rgb(0, 0, 0, 40);
+    const Color off = T.highContrast ? T.track : T.dark ? Rgb(255, 255, 255, 50) : Rgb(0, 0, 0, 40);
     c.fillRound(r, r.h * 0.5f, Fade(Mix(off, T.accent, t), fade));
+    if (T.highContrast) c.strokeRound(r, r.h * 0.5f, T.text);
     const float knob = r.h - 4.0f, x = r.x + 2.0f + knob * 0.5f + t * (r.w - knob - 4.0f);
     c.circle(x, r.cy() + 0.6f, knob * 0.5f, Rgb(0, 0, 0, 40));
-    c.circle(x, r.cy(), knob * 0.5f, Fade(Rgb(255, 255, 255), enabled ? 1.0f : 0.7f));
+    c.circle(x, r.cy(), knob * 0.5f, Fade(T.highContrast ? T.knob : Rgb(255, 255, 255), enabled ? 1.0f : 0.7f));
 }
-void Switch::release(float, float, bool inside) {
-    if (!inside) return;
+void Switch::activate() {
     on = !on;
-    if (view) view->animate();
+    if (view) { view->animate(); view->notifyFocus(); }
     if (toggled) toggled(on);
 }
 bool Switch::tick() {
@@ -558,19 +695,21 @@ bool Switch::tick() {
     repaint();
     return true;
 }
+DWORD Switch::accState() const { return Control::accState() | (on ? STATE_SYSTEM_CHECKED : 0); }
 
 void CheckBox::paint(Canvas& c) {
     const Rect box = { r.x + 1, r.cy() - 7, 14, 14 };
     if (on) {
         c.fillRound(box, 3.5f, T.accent);
         const D2D1_POINT_2F tick[3] = { { box.x + 3.2f, box.y + 7.2f }, { box.x + 5.8f, box.y + 9.8f }, { box.x + 10.8f, box.y + 3.8f } };
-        c.polyline(tick, 3, Rgb(255, 255, 255), 1.7f);
+        c.polyline(tick, 3, T.onAccent, 1.7f);
     } else {
         c.fillRound(box, 3.5f, T.field);
         c.strokeRound(box, 3.5f, T.fieldBorder);
     }
     c.text(text, { r.x + 22, r.y, r.w - 22, r.h }, Font{}, T.text);
 }
+DWORD CheckBox::accState() const { return Control::accState() | (on ? STATE_SYSTEM_CHECKED : 0); }
 
 void Slider::set(int v) {
     v = std::clamp(v, 0, max);
@@ -585,6 +724,37 @@ void Slider::moveTo(float x) {
     if (snap >= 0 && std::abs(v - snap) <= max / 150) v = snap;
     set(v);
 }
+Rect Slider::focusRect() const {
+    const float knob = 18.0f, x = r.x + knob * 0.5f + (r.w - knob) * (float)value / (float)max;
+    return { x - 9.0f, r.cy() - 9.0f, 18.0f, 18.0f };
+}
+void Slider::wheel(int delta) {
+    // a mouse notch is 120; a touchpad sends many small deltas: add them up
+    wheelRest += delta;
+    const int steps = wheelRest / 120;
+    if (!steps) return;
+    wheelRest -= steps * 120;
+    set(value + steps * 10);
+    if (released) released();
+}
+bool Slider::key(WPARAM vk, bool ctrl, bool) {
+    int v = value;
+    const int fine = std::max(1, max / 120), coarse = std::max(1, max / 20);
+    switch (vk) {
+    case VK_LEFT: case VK_DOWN: v -= ctrl ? 1 : fine; break;
+    case VK_RIGHT: case VK_UP: v += ctrl ? 1 : fine; break;
+    case VK_PRIOR: v += coarse; break;
+    case VK_NEXT: v -= coarse; break;
+    case VK_HOME: v = 0; break;
+    case VK_END: v = max; break;
+    case VK_BACK: case VK_DELETE: if (snap >= 0) v = snap; break;
+    default: return false;
+    }
+    set(v);
+    if (released) released();
+    if (view) view->notifyFocus();
+    return true;
+}
 void Slider::paint(Canvas& c) {
     const float knob = 18.0f, radius = knob * 0.5f, cy = r.cy();
     const float x = r.x + radius + (r.w - knob) * (float)value / (float)max;
@@ -592,24 +762,26 @@ void Slider::paint(Canvas& c) {
     c.fillRound({ r.x, cy - 2, x - r.x, 4 }, 2, enabled ? T.accent : T.tertiary);
     c.circle(x, cy + 0.8f, radius, Rgb(0, 0, 0, T.dark ? 90 : 45));
     c.circle(x, cy, radius, enabled ? T.knob : (T.dark ? Rgb(120, 120, 120) : Rgb(230, 230, 230)));
-    if (!T.dark) c.strokeCircle(x, cy, radius, Rgb(0, 0, 0, 30), 0.5f);
+    if (!T.dark || T.highContrast) c.strokeCircle(x, cy, radius, T.highContrast ? T.text : Rgb(0, 0, 0, 30), T.highContrast ? 1.0f : 0.5f);
 }
 
 float Button::naturalWidth() const { return std::max(minWidth, TextWidth(text, Font{ 13.0f, Weight::Medium }) + 32.0f); }
 void Button::paint(Canvas& c) {
     const float fade = enabled ? 1.0f : 0.4f;
     Color fillColor = kind == Primary ? T.accent : kind == Destructive ? T.red : T.control;
-    if (pressed) fillColor = kind == Secondary && T.dark ? Rgb(255, 255, 255, 56) : Mix(fillColor, Rgb(0, 0, 0), 0.12f);
-    else if (hovered && enabled) fillColor = kind == Secondary && T.dark ? Rgb(255, 255, 255, 46) : Mix(fillColor, Rgb(255, 255, 255), 0.08f);
+    if (pressed) fillColor = kind == Secondary && T.dark && !T.highContrast ? Rgb(255, 255, 255, 56) : Mix(fillColor, Rgb(0, 0, 0), 0.12f);
+    else if (hovered && enabled) fillColor = kind == Secondary && T.dark && !T.highContrast ? Rgb(255, 255, 255, 46) : Mix(fillColor, Rgb(255, 255, 255), 0.08f);
     c.fillRound(r, 6, Fade(fillColor, fade));
-    if (kind == Secondary) c.strokeRound(r, 6, Fade(T.controlBorder, fade));
-    c.text(text, r, Font{ 13.0f, Weight::Medium }, Fade(kind == Secondary ? T.text : Rgb(255, 255, 255), fade), Align::Center);
+    if (kind == Secondary || T.highContrast) c.strokeRound(r, 6, Fade(T.controlBorder, fade));
+    const Color ink = kind == Secondary ? (T.highContrast ? Sys(COLOR_BTNTEXT) : T.text) : kind == Primary ? T.onAccent : Rgb(255, 255, 255);
+    c.text(text, r, Font{ 13.0f, Weight::Medium }, Fade(ink, fade), Align::Center);
 }
 
 void MuteButton::paint(Canvas& c) {
     const float fade = enabled ? 1.0f : 0.4f;
     const Color idle = hovered && enabled ? (T.dark ? Rgb(255, 255, 255, 46) : Rgb(0, 0, 0, 22)) : (T.dark ? T.control : Rgb(0, 0, 0, 14));
     c.fillRound(r, 6, Fade(on ? T.red : idle, fade));
+    if (T.highContrast) c.strokeRound(r, 6, T.text);
     const Color ink = Fade(on ? Rgb(255, 255, 255) : T.text, fade);
     const float ox = r.x + (on ? 7.5f : 8.0f), cy = r.cy();
     const D2D1_POINT_2F body[6] = { { ox, cy - 2.4f }, { ox + 2.6f, cy - 2.4f }, { ox + 6.2f, cy - 5.6f },
@@ -623,134 +795,180 @@ void MuteButton::paint(Canvas& c) {
         c.arc(ox + 6.0f, cy, 6.8f, -50.0f, 50.0f, ink, 1.4f);
     }
 }
-void MuteButton::release(float, float, bool inside) {
-    if (!inside) return;
+void MuteButton::activate() {
     on = !on;
     repaint();
+    if (view) view->notifyFocus();
     if (toggled) toggled(on);
 }
+DWORD MuteButton::accState() const { return Control::accState() | (on ? STATE_SYSTEM_CHECKED : 0); }
 
 // ---- text field
 
+size_t TextField::prevStop(size_t i) const {
+    if (i == 0) return 0;
+    i--;
+    if (i > 0 && IS_LOW_SURROGATE(text_[i]) && IS_HIGH_SURROGATE(text_[i - 1])) i--;
+    return i;
+}
+size_t TextField::nextStop(size_t i) const {
+    if (i >= text_.size()) return text_.size();
+    i++;
+    if (i < text_.size() && IS_LOW_SURROGATE(text_[i]) && IS_HIGH_SURROGATE(text_[i - 1])) i++;
+    return i;
+}
+void TextField::setText(const std::wstring& s) {
+    text_ = s;
+    if (text_.size() > maxLength) {
+        size_t n = maxLength;
+        if (n > 0 && IS_HIGH_SURROGATE(text_[n - 1])) n--;
+        text_.resize(n);
+    }
+    caret_ = anchor_ = std::min(caret_, text_.size());
+    if (!focused) original_ = text_;
+    repaint();
+}
 float TextField::offsetOf(size_t index) const {
-    ComPtr<IDWriteTextLayout> layout = Layout(text, font, 8000.0f, r.h, false);
+    ComPtr<IDWriteTextLayout> layout = Layout(text_, font, 8000.0f, r.h, false);
     FLOAT x = 0, y = 0;
     DWRITE_HIT_TEST_METRICS m{};
-    if (layout) layout->HitTestTextPosition((UINT32)std::min(index, text.size()), FALSE, &x, &y, &m);
+    if (layout) layout->HitTestTextPosition((UINT32)std::min(index, text_.size()), FALSE, &x, &y, &m);
     return x;
 }
 size_t TextField::indexAt(float x) const {
-    ComPtr<IDWriteTextLayout> layout = Layout(text, font, 8000.0f, r.h, false);
+    ComPtr<IDWriteTextLayout> layout = Layout(text_, font, 8000.0f, r.h, false);
     BOOL trailing = FALSE, inside = FALSE;
     DWRITE_HIT_TEST_METRICS m{};
-    if (!layout || FAILED(layout->HitTestPoint(x, 4.0f, &trailing, &inside, &m))) return text.size();
-    return std::min(text.size(), (size_t)m.textPosition + (trailing ? 1 : 0));
+    if (!layout || FAILED(layout->HitTestPoint(x, 4.0f, &trailing, &inside, &m))) return text_.size();
+    return std::min(text_.size(), (size_t)m.textPosition + (trailing ? m.length : 0));
 }
 float TextField::originX() const {
-    if (alignRight) return r.right() - 7.0f - TextWidth(text, font);
-    return r.x + 7.0f - scroll;
+    if (alignRight) return r.right() - 7.0f - TextWidth(text_, font);
+    return r.x + 7.0f - scroll_;
 }
+float TextField::caretX() const { return originX() + offsetOf(caret_); }
 void TextField::paint(Canvas& c) {
-    if (focused) c.strokeRound({ r.x - 3, r.y - 3, r.w + 6, r.h + 6 }, 8.5f, Fade(T.accent, 0.45f), 3.0f);
     const float fade = enabled ? 1.0f : 0.5f;
     c.fillRound(r, 6, Fade(T.field, fade));
     c.strokeRound(r, 6, Fade(T.fieldBorder, fade));
     // keep the caret in view
-    const float room = r.w - 14.0f, caretX = offsetOf(caret);
+    const float room = r.w - 14.0f, cx = offsetOf(caret_);
     if (!alignRight) {
-        if (!focused) scroll = 0;
-        else if (caretX - scroll > room) scroll = caretX - room;
-        else if (caretX - scroll < 0) scroll = caretX;
+        if (!focused) scroll_ = 0;
+        else if (cx - scroll_ > room) scroll_ = cx - room;
+        else if (cx - scroll_ < 0) scroll_ = cx;
     }
     const float ox = originX();
     c.clip({ r.x + 5, r.y, r.w - 10, r.h });
-    if (focused && caret != anchor) {
-        const float a = offsetOf(std::min(caret, anchor)), b = offsetOf(std::max(caret, anchor));
+    if (focused && caret_ != anchor_) {
+        const float a = offsetOf(std::min(caret_, anchor_)), b = offsetOf(std::max(caret_, anchor_));
         c.fill({ ox + a, r.y + 3, b - a, r.h - 6 }, Fade(T.accent, 0.45f));
     }
-    c.text(text, { ox, r.y, 8000.0f, r.h }, font, enabled ? T.text : T.tertiary);
-    if (focused && caretOn) c.fill({ std::round(ox + caretX), r.y + 4, 1, r.h - 8 }, T.text);
+    c.text(text_, { ox, r.y, 8000.0f, r.h }, font, enabled ? T.text : T.tertiary);
+    if (focused && caretOn) c.fill({ std::round(ox + cx), r.y + 4, 1, r.h - 8 }, T.text);
     c.unclip();
 }
 void TextField::press(float x, float) {
-    caret = anchor = indexAt(x - originX());
+    caret_ = anchor_ = indexAt(x - originX());
     caretOn = true;
     repaint();
 }
 void TextField::drag(float x, float) {
-    caret = indexAt(x - originX());
+    caret_ = indexAt(x - originX());
     repaint();
 }
 void TextField::doubleClick(float, float) {
-    anchor = 0;
-    caret = text.size();
+    anchor_ = 0;
+    caret_ = text_.size();
     repaint();
 }
 void TextField::eraseSelection() {
-    if (caret == anchor) return;
-    const size_t a = std::min(caret, anchor), b = std::max(caret, anchor);
-    text.erase(a, b - a);
-    caret = anchor = a;
+    if (caret_ == anchor_) return;
+    const size_t a = std::min(caret_, anchor_), b = std::max(caret_, anchor_);
+    text_.erase(a, b - a);
+    caret_ = anchor_ = a;
 }
 void TextField::insert(const std::wstring& s) {
     eraseSelection();
     std::wstring clean;
     for (wchar_t ch : s)
         if (ch >= 32 && ch != 127 && (!numeric || (ch >= L'0' && ch <= L'9'))) clean += ch;
-    if (text.size() + clean.size() > maxLength) clean.resize(maxLength > text.size() ? maxLength - text.size() : 0);
-    text.insert(caret, clean);
-    caret = anchor = caret + clean.size();
+    if (text_.size() + clean.size() > maxLength) {
+        size_t room = maxLength > text_.size() ? maxLength - text_.size() : 0;
+        if (room > 0 && room < clean.size() && IS_HIGH_SURROGATE(clean[room - 1])) room--;     // never half a character
+        clean.resize(std::min(room, clean.size()));
+    }
+    text_.insert(caret_, clean);
+    caret_ = anchor_ = caret_ + clean.size();
 }
-void TextField::key(WPARAM vk, bool ctrl, bool shift) {
-    auto moveTo = [&](size_t pos) { caret = pos; if (!shift) anchor = pos; };
+bool TextField::key(WPARAM vk, bool ctrl, bool shift) {
+    auto moveTo = [&](size_t pos) { caret_ = pos; if (!shift) anchor_ = pos; };
     switch (vk) {
-    case VK_LEFT:  moveTo(caret != anchor && !shift ? std::min(caret, anchor) : (caret > 0 ? caret - 1 : 0)); break;
-    case VK_RIGHT: moveTo(caret != anchor && !shift ? std::max(caret, anchor) : std::min(text.size(), caret + 1)); break;
+    case VK_LEFT:  moveTo(caret_ != anchor_ && !shift ? std::min(caret_, anchor_) : prevStop(caret_)); break;
+    case VK_RIGHT: moveTo(caret_ != anchor_ && !shift ? std::max(caret_, anchor_) : nextStop(caret_)); break;
     case VK_HOME:  moveTo(0); break;
-    case VK_END:   moveTo(text.size()); break;
+    case VK_END:   moveTo(text_.size()); break;
     case VK_BACK:
-        if (caret == anchor && caret > 0) anchor = caret - 1;
+        if (caret_ == anchor_ && caret_ > 0) anchor_ = prevStop(caret_);
         eraseSelection();
         break;
     case VK_DELETE:
-        if (caret == anchor && caret < text.size()) anchor = caret + 1;
+        if (caret_ == anchor_ && caret_ < text_.size()) anchor_ = nextStop(caret_);
         eraseSelection();
         break;
     case VK_RETURN:
+        if (view) view->setFocus(nullptr);      // commits
+        return true;
     case VK_ESCAPE:
+        text_ = original_;                      // Escape abandons the edit
+        caret_ = anchor_ = text_.size();
         if (view) view->setFocus(nullptr);
-        return;
+        return true;
     case 'A':
-        if (ctrl) { anchor = 0; caret = text.size(); }
+        if (!ctrl) return false;
+        anchor_ = 0; caret_ = text_.size();
         break;
     case 'C':
     case 'X':
-        if (ctrl && caret != anchor && view && OpenClipboard(view->hwnd())) {
-            const size_t a = std::min(caret, anchor), n = std::max(caret, anchor) - a;
-            EmptyClipboard();
-            if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (n + 1) * sizeof(wchar_t))) {
+        if (!ctrl) return false;
+        if (caret_ != anchor_ && view) {
+            const size_t a = std::min(caret_, anchor_), n = std::max(caret_, anchor_) - a;
+            // allocate first: a failed allocation must not wipe what the user had copied before
+            HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (n + 1) * sizeof(wchar_t));
+            if (mem) {
                 wchar_t* p = static_cast<wchar_t*>(GlobalLock(mem));
-                std::copy_n(text.data() + a, n, p);
+                std::copy_n(text_.data() + a, n, p);
                 p[n] = 0;
                 GlobalUnlock(mem);
-                SetClipboardData(CF_UNICODETEXT, mem);
+                if (OpenClipboard(view->hwnd())) {
+                    EmptyClipboard();
+                    if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+                    CloseClipboard();
+                    if (vk == 'X') eraseSelection();
+                } else {
+                    GlobalFree(mem);
+                }
             }
-            CloseClipboard();
-            if (vk == 'X') eraseSelection();
         }
         break;
     case 'V':
-        if (ctrl && view && OpenClipboard(view->hwnd())) {
+        if (!ctrl) return false;
+        if (view && OpenClipboard(view->hwnd())) {
             if (HANDLE mem = GetClipboardData(CF_UNICODETEXT)) {
-                if (const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(mem))) { insert(p); GlobalUnlock(mem); }
+                const size_t bytes = GlobalSize(mem);
+                if (const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(mem))) {
+                    insert(std::wstring(p, wcsnlen(p, bytes / sizeof(wchar_t))));
+                    GlobalUnlock(mem);
+                }
             }
             CloseClipboard();
         }
         break;
-    default: return;
+    default: return false;
     }
     caretOn = true;
     repaint();
+    return true;
 }
 void TextField::character(wchar_t ch) {
     if (ch < 32 || ch == 127) return;
@@ -760,9 +978,11 @@ void TextField::character(wchar_t ch) {
 }
 void TextField::focusChanged() {
     if (!focused) {
-        caret = anchor = std::min(caret, text.size());
+        caret_ = anchor_ = std::min(caret_, text_.size());
+        original_ = text_;
         if (committed) committed();
     } else {
+        original_ = text_;
         caretOn = true;
     }
 }
@@ -772,27 +992,21 @@ void TextField::focusChanged() {
 View::View(View* owner, const std::wstring& titleText, float width, float height, bool mainWindow)
     : title(titleText), owner_(owner), main_(mainWindow), w_(width), h_(height) {
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | (main_ ? WS_MINIMIZEBOX : 0);
-    scale_ = (owner ? GetDpiForWindow(owner->hwnd_) : GetDpiForSystem()) / 96.0f;
-    const int pw = (int)std::lround(w_ * scale_), ph = (int)std::lround(h_ * scale_);
-    int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
-    if (owner) {
-        RECT o;
-        GetWindowRect(owner->hwnd_, &o);
-        x = o.left + ((o.right - o.left) - pw) / 2;
-        y = o.top + ((o.bottom - o.top) - ph) / 3;
-    }
-    hwnd_ = CreateWindowExW(0, L"FluxOMTView", title.empty() ? L"FluxOMT" : title.c_str(), style, x, y, pw, ph,
-                            owner ? owner->hwnd_ : nullptr, nullptr, GetModuleHandleW(nullptr), this);
+    hwnd_ = CreateWindowExW(0, main_ ? L"FluxOMTMain" : L"FluxOMTView", title.empty() ? L"FluxOMT" : title.c_str(), style,
+                            CW_USEDEFAULT, CW_USEDEFAULT, 400, 300, owner ? owner->hwnd_ : nullptr, nullptr,
+                            GetModuleHandleW(nullptr), this);
     g_views.push_back(this);
     SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    const float actual = GetDpiForWindow(hwnd_) / 96.0f;
-    if (std::fabs(actual - scale_) > 0.01f) { scale_ = actual; resize(w_, h_); }
     chrome();
+    applyScale(nullptr);
+    if (owner_) placeOverOwner();
 }
 
 View::~View() {
+    if (g_menu.owner == this) CloseMenu();
     g_views.erase(std::remove(g_views.begin(), g_views.end(), this), g_views.end());
     discardTarget();
+    if (acc_) { DisconnectViewAccessible(acc_); acc_ = nullptr; }
     if (hwnd_) {
         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
         DestroyWindow(hwnd_);
@@ -823,26 +1037,107 @@ void View::setTimer(UINT_PTR id, UINT ms) { SetTimer(hwnd_, id, ms, nullptr); }
 void View::animate() { SetTimer(hwnd_, kAnimTimer, 16, nullptr); }
 void View::close() { PostMessageW(hwnd_, WM_CLOSE, 0, 0); }
 
-void View::resize(float width, float height) {
-    w_ = width; h_ = height;
-    SetWindowPos(hwnd_, nullptr, 0, 0, (int)std::lround(w_ * scale_), (int)std::lround(h_ * scale_),
-                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+// Scale = monitor DPI x Windows text size, reduced if the window would not fit the monitor.
+void View::applyScale(const RECT* suggested) {
+    RECT wr;
+    GetWindowRect(hwnd_, &wr);
+    const RECT work = WorkAreaOf(hwnd_, suggested);
+    const float dpi = GetDpiForWindow(hwnd_) / 96.0f;
+    const float fit = std::min((work.right - work.left - 16) / w_, (work.bottom - work.top - 16) / h_);
+    scale_ = std::max(0.5f, std::min(dpi * g_textScale, fit));
+    const int pw = (int)std::lround(w_ * scale_), ph = (int)std::lround(h_ * scale_);
+    int x = suggested ? suggested->left : wr.left, y = suggested ? suggested->top : wr.top;
+    x = std::clamp<int>(x, work.left, std::max<int>(work.left, work.right - pw));
+    y = std::clamp<int>(y, work.top, std::max<int>(work.top, work.bottom - ph));
+    discardTarget();
+    SetWindowPos(hwnd_, nullptr, x, y, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+    repaint();
 }
 
-void View::setFocus(Control* c) {
-    if (c == focus_) return;
-    if (focus_) { focus_->focused = false; focus_->focusChanged(); }
+// Centred over the owner (its normal position when it is minimised), kept on its monitor.
+void View::placeOverOwner() {
+    if (!owner_ || !owner_->hwnd_) return;
+    RECT o;
+    WINDOWPLACEMENT wp{ sizeof(wp) };
+    if (IsIconic(owner_->hwnd_) && GetWindowPlacement(owner_->hwnd_, &wp)) o = wp.rcNormalPosition;
+    else GetWindowRect(owner_->hwnd_, &o);
+    RECT me;
+    GetWindowRect(hwnd_, &me);
+    const int w = me.right - me.left, h = me.bottom - me.top;
+    const RECT work = WorkAreaOf(hwnd_, &o);
+    int x = o.left + ((o.right - o.left) - w) / 2, y = o.top + ((o.bottom - o.top) - h) / 3;
+    x = std::clamp<int>(x, work.left, std::max<int>(work.left, work.right - w));
+    y = std::clamp<int>(y, work.top, std::max<int>(work.top, work.bottom - h));
+    SetWindowPos(hwnd_, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void View::resize(float width, float height) {
+    w_ = width; h_ = height;
+    applyScale(nullptr);
+    if (owner_) placeOverOwner();
+}
+
+void View::notifyFocus() {
+    const LONG id = focus_ ? AccessibleChildId(this, focus_) : CHILDID_SELF;
+    if (id || !focus_) NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd_, OBJID_CLIENT, focus_ ? id : CHILDID_SELF);
+    if (focus_ && id) NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, hwnd_, OBJID_CLIENT, id);
+}
+
+void View::setFocus(Control* c, bool fromKeyboard) {
+    keyboardFocus_ = fromKeyboard || (c && c->wantsTextInput());
+    if (c == focus_) { repaint(); return; }
+    Control* old = focus_;
     focus_ = c;
-    if (focus_) { focus_->focused = true; focus_->focusChanged(); SetTimer(hwnd_, kBlinkTimer, 530, nullptr); }
-    else KillTimer(hwnd_, kBlinkTimer);
+    if (old) { old->focused = false; old->focusChanged(); old->repaint(); }
+    if (focus_) {
+        focus_->focused = true;
+        focus_->focusChanged();
+        if (focus_->wantsTextInput()) SetTimer(hwnd_, kBlinkTimer, 530, nullptr);
+        else KillTimer(hwnd_, kBlinkTimer);
+        placeImeWindow();
+    } else {
+        KillTimer(hwnd_, kBlinkTimer);
+    }
     repaint();
+    if (GetFocus() == hwnd_) notifyFocus();
+}
+
+void View::moveFocus(bool backwards) {
+    std::vector<Control*> order;
+    for (auto& c : controls_)
+        if (c->visible && c->enabled && c->focusable()) order.push_back(c.get());
+    if (order.empty()) return;
+    auto it = std::find(order.begin(), order.end(), focus_);
+    int i = it == order.end() ? (backwards ? 0 : -1) : (int)(it - order.begin());
+    i = (i + (backwards ? -1 : 1) + (int)order.size()) % (int)order.size();
+    setFocus(order[i], true);
+}
+
+// Candidate window of input methods (Japanese, Chinese...) next to the caret.
+void View::placeImeWindow() {
+    auto* field = dynamic_cast<TextField*>(focus_);
+    if (!field) return;
+    if (HIMC imc = ImmGetContext(hwnd_)) {
+        COMPOSITIONFORM cf{};
+        cf.dwStyle = CFS_POINT;
+        cf.ptCurrentPos = { (LONG)std::lround(field->caretX() * scale_), (LONG)std::lround((field->r.y + 3) * scale_) };
+        ImmSetCompositionWindow(imc, &cf);
+        ImmReleaseContext(hwnd_, imc);
+    }
 }
 
 int View::runModal() {
     modal_ = true;
     modalDone_ = false;
+    g_modalDepth++;
+    CloseMenu();
+    // an owned window is hidden while its owner is minimised: bring the owner back first
+    if (owner_ && IsIconic(owner_->hwnd_)) ShowWindow(owner_->hwnd_, SW_RESTORE);
+    const bool ownerWasEnabled = owner_ && IsWindowEnabled(owner_->hwnd_);
     if (owner_) EnableWindow(owner_->hwnd_, FALSE);
+    placeOverOwner();
     show();
+    SetForegroundWindow(hwnd_);
     MSG msg;
     while (!modalDone_) {
         const BOOL got = GetMessageW(&msg, nullptr, 0, 0);
@@ -850,11 +1145,15 @@ int View::runModal() {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    if (owner_) {
+    // re-enable the owner only if it was enabled before: with nested dialogs, the outer one
+    // keeps it disabled until it closes too
+    if (owner_ && ownerWasEnabled) {
         EnableWindow(owner_->hwnd_, TRUE);
         SetForegroundWindow(owner_->hwnd_);
     }
     ShowWindow(hwnd_, SW_HIDE);
+    g_modalDepth--;
+    modal_ = false;
     return modalCode_;
 }
 void View::endModal(int code) {
@@ -898,28 +1197,35 @@ void View::paint(const Rect& area) {
     c.clip(dirty);
     rt_->Clear(D(T.window));
     if (dirty.y < kBar) {
-
-    // window buttons: close, minimise, zoom (inert: the window has a fixed size)
-    static const Color fills[3] = { Rgb(0xFF, 0x5F, 0x57), Rgb(0xFE, 0xBC, 0x2E), Rgb(0x28, 0xC8, 0x40) };
-    static const Color rims[3] = { Rgb(0xE0, 0x44, 0x3E), Rgb(0xDE, 0xA1, 0x23), Rgb(0x1A, 0xAB, 0x29) };
-    const Color idle = T.dark ? Rgb(255, 255, 255, 46) : Rgb(0, 0, 0, 36);
-    for (int i = 0; i < 3; i++) {
-        const float cx = 20.0f + i * 20.0f, cy = kBar * 0.5f;
-        const bool usable = i == 0 || (i == 1 && main_);
-        const bool lit = usable && (active_ || hoverLights_);
-        c.circle(cx, cy, 6.0f, lit ? fills[i] : idle);
-        if (lit) c.strokeCircle(cx, cy, 5.75f, rims[i], 0.5f);
-        if (lit && hoverLights_) {
-            const Color glyph = Rgb(0, 0, 0, 150);
-            if (i == 0) { c.line(cx - 2.6f, cy - 2.6f, cx + 2.6f, cy + 2.6f, glyph, 1.2f); c.line(cx + 2.6f, cy - 2.6f, cx - 2.6f, cy + 2.6f, glyph, 1.2f); }
-            else c.line(cx - 3.2f, cy, cx + 3.2f, cy, glyph, 1.2f);
+        // window buttons: close, minimise, zoom (inert: the window has a fixed size)
+        static const Color fills[3] = { Rgb(0xFF, 0x5F, 0x57), Rgb(0xFE, 0xBC, 0x2E), Rgb(0x28, 0xC8, 0x40) };
+        static const Color rims[3] = { Rgb(0xE0, 0x44, 0x3E), Rgb(0xDE, 0xA1, 0x23), Rgb(0x1A, 0xAB, 0x29) };
+        const Color idle = T.dark ? Rgb(255, 255, 255, 46) : Rgb(0, 0, 0, 36);
+        for (int i = 0; i < 3; i++) {
+            const float cx = 20.0f + i * 20.0f, cy = kBar * 0.5f;
+            const bool usable = i == 0 || (i == 1 && main_);
+            const bool lit = usable && (active_ || hoverLights_);
+            c.circle(cx, cy, 6.0f, lit ? fills[i] : idle);
+            if (lit) c.strokeCircle(cx, cy, 5.75f, rims[i], 0.5f);
+            if (lit && hoverLights_) {
+                const Color glyph = Rgb(0, 0, 0, 150);
+                if (i == 0) { c.line(cx - 2.6f, cy - 2.6f, cx + 2.6f, cy + 2.6f, glyph, 1.2f); c.line(cx + 2.6f, cy - 2.6f, cx - 2.6f, cy + 2.6f, glyph, 1.2f); }
+                else c.line(cx - 3.2f, cy, cx + 3.2f, cy, glyph, 1.2f);
+            }
         }
-    }
-    if (showTitle) c.text(title, { 80, 0, w_ - 160, kBar }, Font{ 13.0f, Weight::Semibold }, active_ ? T.text : T.secondary, Align::Center);
+        if (showTitle) c.text(title, { 80, 0, w_ - 160, kBar }, Font{ 13.0f, Weight::Semibold }, active_ ? T.text : T.secondary, Align::Center);
     }
 
     for (auto& ctl : controls_)
         if (ctl->visible && touches(ctl->r)) ctl->paint(c);
+
+    // keyboard focus ring, as on macOS: only when the keyboard is being used
+    if (focus_ && focus_->visible && keyboardFocus_ && active_) {
+        const Rect f = focus_->focusRect();
+        c.strokeRound({ f.x - 3.5f, f.y - 3.5f, f.w + 7.0f, f.h + 7.0f }, focus_->focusRadius() + 3.5f,
+                      Fade(T.accent, T.highContrast ? 1.0f : 0.55f), 3.0f);
+    }
+    if (!g_windows11) c.strokeRound({ 0, 0, w_, h_ }, 0, Fade(Rgb(GetRValue(T.windowBorder), GetGValue(T.windowBorder), GetBValue(T.windowBorder)), 1.0f));
 
     c.unclip();
     if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) { discardTarget(); repaint(); }
@@ -938,6 +1244,14 @@ LRESULT CALLBACK View::Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
     const HWND hwnd = hwnd_;
     auto toDip = [&](LPARAM l, float& x, float& y) { x = GET_X_LPARAM(l) / scale_; y = GET_Y_LPARAM(l) / scale_; };
+    auto releaseCaptured = [&](bool inside) {
+        if (Control* c = captured_) {
+            captured_ = nullptr;
+            c->pressed = false;
+            c->release(-1.0f, -1.0f, inside);
+            repaint();
+        }
+    };
     switch (msg) {
     case WM_NCCALCSIZE:
         return 0;               // no non-client area: the whole window is ours to draw
@@ -973,20 +1287,37 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
         repaint();
         return 0;
 
-    case WM_DPICHANGED: {
-        scale_ = HIWORD(wp) / 96.0f;
-        const RECT* r = reinterpret_cast<const RECT*>(lp);
-        discardTarget();
-        SetWindowPos(hwnd, nullptr, r->left, r->top, (int)std::lround(w_ * scale_), (int)std::lround(h_ * scale_),
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-        repaint();
+    case WM_DPICHANGED:
+        applyScale(reinterpret_cast<const RECT*>(lp));
         return 0;
-    }
 
     case WM_SETTINGCHANGE:
-        if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
+    case WM_SYSCOLORCHANGE:
+    case WM_THEMECHANGED:
+        if (msg != WM_SETTINGCHANGE || wp == SPI_SETHIGHCONTRAST ||
+            (lp && (wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0 ||
+                    wcscmp(reinterpret_cast<const wchar_t*>(lp), L"WindowsThemeElement") == 0))) {
             LoadTheme();
             for (View* v : g_views) { v->chrome(); v->repaint(); }
+        }
+        if (msg == WM_SETTINGCHANGE) {
+            const float before = g_textScale;
+            LoadTextScale();
+            if (before != g_textScale) for (View* v : g_views) v->applyScale(nullptr);
+        }
+        break;
+
+    case WM_GETOBJECT:
+        if ((LONG)lp == OBJID_CLIENT) {
+            if (!acc_) acc_ = CreateViewAccessible(this);
+            if (acc_) return LresultFromObject(IID_IAccessible, wp, acc_);
+        }
+        break;
+
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && hover_ && hover_->wantsTextInput() && hover_->enabled) {
+            SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+            return TRUE;
         }
         break;
 
@@ -1029,7 +1360,7 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
         pressedLight_ = y < kBar ? lightAt(x, y) : -1;
         if (pressedLight_ >= 0) { SetCapture(hwnd); return 0; }
         Control* c = at(x, y);
-        setFocus(c && c->focusable() ? c : nullptr);
+        setFocus(c && c->focusable() ? c : nullptr, false);
         if (!c) return 0;
         captured_ = c;
         c->pressed = true;
@@ -1062,8 +1393,15 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_CANCELMODE:
+        // the window was disabled (a dialog opened) in the middle of a drag: end it properly,
+        // so that a fader still reports its final value
+        releaseCaptured(false);
+        if (GetCapture() == hwnd) ReleaseCapture();
+        break;
+
     case WM_CAPTURECHANGED:
-        if (captured_ && reinterpret_cast<HWND>(lp) != hwnd) { captured_->pressed = false; captured_ = nullptr; repaint(); }
+        if (reinterpret_cast<HWND>(lp) != hwnd) releaseCaptured(false);
         return 0;
 
     case WM_MOUSEWHEEL: {
@@ -1074,17 +1412,41 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
-    case WM_KEYDOWN: {
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN: {
+        if (msg == WM_SYSKEYDOWN && wp != VK_F10) break;        // Alt+F4 and friends: Windows' own handling
         if (g_menu.hwnd) { MenuKey(wp); return 0; }
         const bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
-        if (focus_) { focus_->key(wp, ctrl, shift); return 0; }
+        if (wp == VK_TAB) { moveFocus(shift); return 0; }
+        if (focus_ && focus_->key(wp, ctrl, shift)) { placeImeWindow(); return 0; }
+        if (focus_ && (wp == VK_SPACE || (wp == VK_RETURN && dynamic_cast<Button*>(focus_)))) {
+            keyboardFocus_ = true;
+            focus_->activate();
+            repaint();
+            return 0;
+        }
         if (wp == VK_ESCAPE && modal_) endModal(-1);
         else if (wp == VK_RETURN && defaultAction) defaultAction();
         return 0;
     }
 
-    case WM_CHAR:
-        if (focus_ && !(GetKeyState(VK_CONTROL) < 0)) focus_->character((wchar_t)wp);
+    case WM_CHAR: {
+        // AltGr is reported as Ctrl+Alt: its characters (@ # € { } on AZERTY) must get through,
+        // only plain Ctrl shortcuts are swallowed here
+        const bool ctrl = GetKeyState(VK_CONTROL) < 0, alt = GetKeyState(VK_MENU) < 0;
+        if (focus_ && focus_->wantsTextInput() && (!ctrl || alt)) {
+            focus_->character((wchar_t)wp);
+            placeImeWindow();
+        }
+        return 0;
+    }
+
+    case WM_IME_STARTCOMPOSITION:
+        placeImeWindow();
+        break;
+
+    case WM_SETFOCUS:
+        notifyFocus();
         return 0;
 
     case WM_KILLFOCUS:
@@ -1097,7 +1459,7 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_TIMER:
         if (wp == kBlinkTimer) {
-            if (auto* field = dynamic_cast<TextField*>(focus_)) { field->caretOn = !field->caretOn; repaint(); }
+            if (auto* field = dynamic_cast<TextField*>(focus_)) { field->caretOn = !field->caretOn; field->repaint(); }
         } else if (wp == kAnimTimer) {
             bool busy = false;
             for (auto& c : controls_) busy = c->tick() || busy;
@@ -1107,19 +1469,33 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
 
+    case WM_QUERYENDSESSION:
+        return TRUE;
+
+    case WM_ENDSESSION:
+        // logging off or shutting down: there will be no WM_CLOSE, finish cleanly now
+        if (wp && main_) onClosing();
+        return 0;
+
     case WM_CLOSE:
         CloseMenu();
-        if (canClose && !canClose()) return 0;
         if (modal_) { endModal(-1); return 0; }
+        if (canClose && !canClose()) return 0;
         onClosing();
         DestroyWindow(hwnd);
         return 0;
 
     case WM_DESTROY:
+        if (g_menu.owner == this) CloseMenu();
+        if (acc_) { DisconnectViewAccessible(acc_); acc_ = nullptr; }
         hwnd_ = nullptr;
         discardTarget();
         if (main_) PostQuitMessage(0);
         return 0;
+
+    default:
+        if (msg >= WM_APP && msg <= 0xBFFF) { onCommand(msg, wp, lp); return 0; }
+        break;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -1134,8 +1510,8 @@ void ShowMenu(View* owner, const Rect& anchor, const std::vector<std::wstring>& 
     m.owner = owner;
     m.items = items;
     m.current = current;
-    m.hover = current;
-    m.scale = GetDpiForWindow(owner->hwnd()) / 96.0f;
+    m.hover = std::max(0, current);
+    m.scale = owner->scale();
     m.visible = std::min((int)items.size(), 18);
     m.first = std::clamp(current - m.visible / 2, 0, std::max(0, (int)items.size() - m.visible));
     m.chosen = std::move(chosen);
@@ -1148,22 +1524,18 @@ void ShowMenu(View* owner, const Rect& anchor, const std::vector<std::wstring>& 
     const int pw = (int)std::lround(w * m.scale), ph = (int)std::lround(h * m.scale);
     POINT p = { (int)std::lround((anchor.right() - w) * m.scale), (int)std::lround((anchor.bottom() + 4.0f) * m.scale) };
     ClientToScreen(owner->hwnd(), &p);
-    MONITORINFO mi{ sizeof(mi) };
-    if (GetMonitorInfoW(MonitorFromWindow(owner->hwnd(), MONITOR_DEFAULTTONEAREST), &mi)) {
-        if (p.y + ph > mi.rcWork.bottom) {
-            POINT top = { 0, (int)std::lround((anchor.y - 4.0f) * m.scale) };
-            ClientToScreen(owner->hwnd(), &top);
-            p.y = top.y - ph;
-        }
-        p.x = std::clamp<LONG>(p.x, mi.rcWork.left + 4, std::max(mi.rcWork.left + 4, mi.rcWork.right - pw - 4));
-    }
+    // the monitor of the control the menu belongs to
+    POINT a0 = { (LONG)std::lround(anchor.x * m.scale), (LONG)std::lround(anchor.y * m.scale) };
+    ClientToScreen(owner->hwnd(), &a0);
+    const RECT anchorRect = { a0.x, a0.y, a0.x + (LONG)std::lround(anchor.w * m.scale), a0.y + (LONG)std::lround(anchor.h * m.scale) };
+    const RECT work = WorkAreaOf(owner->hwnd(), &anchorRect);
+    if (p.y + ph > work.bottom) p.y = anchorRect.top - 4 - ph;           // not enough room below: open upwards
+    p.y = std::clamp<LONG>(p.y, work.top + 4, std::max<LONG>(work.top + 4, work.bottom - ph - 4));
+    p.x = std::clamp<LONG>(p.x, work.left + 4, std::max<LONG>(work.left + 4, work.right - pw - 4));
     m.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"FluxOMTMenu", L"", WS_POPUP,
                              p.x, p.y, pw, ph, owner->hwnd(), nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (!m.hwnd) { auto cb = std::move(m.closed); m.closed = nullptr; m.chosen = nullptr; if (cb) cb(); return; }
+    if (!m.hwnd) { auto cb = std::move(m.closed); m.closed = nullptr; m.chosen = nullptr; m.owner = nullptr; if (cb) cb(); return; }
     ApplyChrome(m.hwnd, 2);
-    // a window kept out of the captured picture keeps its menus out of it too
-    DWORD affinity = 0;
-    if (GetWindowDisplayAffinity(owner->hwnd(), &affinity) && affinity) SetWindowDisplayAffinity(m.hwnd, affinity);
     ShowWindow(m.hwnd, SW_SHOWNOACTIVATE);
     SetCapture(m.hwnd);
 }
@@ -1185,7 +1557,8 @@ int Alert(View* owner, const std::wstring& message, const std::wstring& info, co
     const float checkY = y + 14.0f;         if (!suppressText.empty()) y += 14.0f + 20.0f;
     const float buttonY = y + 18.0f;        y = buttonY + 28.0f + 20.0f;
 
-    View dlg(owner, L"", width, y, false);
+    // the window text is the message: screen readers announce it when the alert opens
+    View dlg(owner, message, width, y, false);
     dlg.showTitle = false;
     auto* icon = dlg.add(new Icon);
     icon->r = { (width - 56.0f) * 0.5f, iconY, 56.0f, 56.0f };
@@ -1199,20 +1572,25 @@ int Alert(View* owner, const std::wstring& message, const std::wstring& info, co
     if (!suppressText.empty()) {
         box = dlg.add(new CheckBox);
         box->text = suppressText;
+        box->accName = suppressText;
         const float bw = TextWidth(suppressText, Font{}) + 24.0f;
         box->r = { (width - bw) * 0.5f, checkY, bw, 20.0f };
     }
     if (primary < 0) primary = (int)buttons.size() - 1;
     const int n = (int)buttons.size();
     const float gap = 10.0f, bw = n > 1 ? (textW - gap * (n - 1)) / n : textW;
+    Button* primaryButton = nullptr;
     for (int i = 0; i < n; i++) {
         auto* b = dlg.add(new Button);
         b->text = buttons[i];
+        b->accName = buttons[i];
         b->kind = i == primary ? Button::Primary : Button::Secondary;
         b->r = { left + i * (bw + gap), buttonY, bw, 28.0f };
         b->clicked = [&dlg, i] { dlg.endModal(i); };
+        if (i == primary) primaryButton = b;
     }
     dlg.defaultAction = [&dlg, primary] { dlg.endModal(primary); };
+    if (primaryButton) dlg.setFocus(primaryButton, false);     // Space/Enter act on it, screen readers start there
     const int result = dlg.runModal();
     if (suppressed) *suppressed = box && box->on;
     return result;

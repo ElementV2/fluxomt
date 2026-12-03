@@ -9,25 +9,39 @@ comme source OMT sur le réseau local, à recevoir dans vMix ou dans OBS.
   caméra virtuelle d'OBS (*OBS Virtual Camera*) ou de vMix (*vMix Video*).
 - **Image** : résolution native ou 2160p / 1440p / 1080p / 720p (écrans),
   60 · 59,94 · 50 · 30 · 29,97 · 25 · 24 images/s, pointeur de souris affiché ou non.
-- **Débit** : quatre paliers alignés sur ceux d'OMT, ou une valeur libre en Mb/s.
+- **Débit** : trois paliers alignés sur ceux d'OMT (Économique, Standard, Élevé), un palier
+  Maximum (deux fois Élevé), ou une valeur libre en Mb/s.
 - **Audio** : mixeur à quatre pistes — deux sorties du PC (capture en boucle de n'importe quel
   périphérique de lecture) et deux entrées (micros, cartes son). Chaque piste a son périphérique,
   son niveau d'envoi (−48 à +12 dB), sa coupure et son vumètre. Le mix part en 48 kHz stéréo,
-  protégé par un limiteur à −1 dBFS.
+  protégé par un limiteur à −1 dBFS. Un **retard du son** (jusqu'à 300 ms) recale le son sur
+  l'image quand celle-ci arrive en retard (sortie Bluetooth, source lente).
+- Les micros sont **désactivés par défaut** : rien n'est capté tant qu'on n'en a pas choisi un.
 - Les périphériques « Par défaut » suivent le choix de Windows ; un périphérique débranché est
   repris automatiquement à son retour.
-- L'application détecte OBS et propose d'y installer le plugin OMT en un clic.
+- L'application détecte OBS (installation classique ou Steam) et propose d'y installer le plugin
+  OMT en un clic.
+- **Accessibilité** : tout se règle au clavier (Tab, Maj+Tab, Espace, Entrée, flèches) ; les
+  lecteurs d'écran (Narrateur, NVDA, JAWS) lisent chaque réglage ; les thèmes à contraste élevé
+  et la taille de texte de Windows sont respectés ; la fenêtre se réduit si l'écran est trop petit.
 
-Options de lancement : `--start` démarre le flux tout de suite ; `--show-in-capture` laisse la
-fenêtre de FluxOMT visible dans l'image (elle en est exclue par défaut pendant la diffusion) ;
-`--list-sources` affiche les identifiants des écrans et caméras.
+Options de lancement :
+
+- `--start` : démarre le flux tout de suite (pratique dans le dossier Démarrage). Si FluxOMT est
+  déjà ouvert, il démarre le flux de l'instance ouverte.
+- `--show-in-capture` : laisse les fenêtres de FluxOMT visibles dans l'image (elles en sont
+  exclues par défaut pendant la diffusion ; avant Windows 10 2004, elles apparaissent en noir).
+- `--list-sources` : écrit dans la console les identifiants des écrans et des caméras, à utiliser
+  dans `%APPDATA%\FluxOMT\settings.ini`.
+
+Pendant la diffusion, le PC ne se met pas en veille et l'écran ne se verrouille pas tout seul
+(l'écran de verrouillage ne peut pas être capturé).
 
 ## Recevoir le flux
 
 Le flux apparaît sur le réseau sous le nom `NOM-DU-PC (Nom du flux)`. L'émetteur et le récepteur
 doivent être sur le même réseau local ; un réseau filaire Gigabit ou plus rapide est conseillé
-(le palier « Élevé » en 1080p60 représente environ 260 Mb/s). Au premier démarrage, autoriser
-FluxOMT dans le pare-feu Windows s'il le demande.
+(le palier « Élevé » en 1080p60 représente environ 260 Mb/s).
 
 ### vMix (version 29 ou plus récente)
 
@@ -39,42 +53,63 @@ Rien à installer.
 ### OBS Studio (version 31 ou plus récente)
 
 1. Installer le plugin OMT : dans FluxOMT, bouton **Recevoir dans OBS ou vMix…**, puis
-   **Installer le plugin OMT pour OBS**. À la main, cela revient à copier `obs-plugin\omtplugin.dll`
-   et `libvmx.dll` dans `C:\ProgramData\obs-studio\plugins\omtplugin\bin\64bit`.
+   **Installer le plugin OMT pour OBS** (une demande d'autorisation Windows s'affiche).
 2. Relancer OBS.
 3. Dans **Sources**, cliquer sur **+**, ajouter une **OMT Source** et choisir la source.
 
 Le PC qui reçoit n'a pas besoin de FluxOMT, seulement du plugin. Pour l'installer sur un autre PC,
-y lancer FluxOMT une fois (il propose l'installation) ou copier les deux fichiers ci-dessus.
+y lancer FluxOMT une fois : il propose l'installation.
+
+L'installation se fait toujours avec les droits administrateur, parce qu'OBS charge du code depuis
+ce dossier (y compris quand OBS tourne en administrateur). Les fichiers copiés sont vérifiés par
+leur empreinte SHA-256, et le dossier `C:\ProgramData\obs-studio\plugins\omtplugin` est réservé
+aux administrateurs (lecture seule pour les autres comptes). Un plugin installé par une version
+précédente de FluxOMT reste modifiable par l'utilisateur tant qu'il n'a pas été réinstallé depuis
+cette version. Les installations portables d'OBS ne sont pas détectées.
+
+### Réseau et sécurité
+
+OMT n'a **ni mot de passe ni chiffrement** : pendant la diffusion, toute personne qui peut joindre
+le PC sur le réseau (ports TCP 6400 à 6600) peut recevoir l'image et le son, et chaque récepteur
+reçoit le débit complet. La bibliothèque OMT ne permet pas de restreindre l'accès. Diffusez donc
+sur un réseau local de confiance, et quand le pare-feu Windows le demande, autorisez FluxOMT sur
+les **réseaux privés uniquement**. Le nombre de récepteurs connectés est affiché dans « État du
+flux ».
 
 ## Comment c'est fait
 
 | Étape | Choix | Pourquoi |
 |---|---|---|
 | Capture d'écran | DXGI Desktop Duplication | l'image reste sur le GPU, aucun coût quand l'écran ne change pas |
-| Conversion | un seul shader : BGRA → UYVY 4:2:2 BT.709, mise à l'échelle, rotation, pointeur | aucune conversion de couleur sur le processeur, lecture de 2 octets par pixel au lieu de 4 |
-| Caméras | DirectShow, avec notre propre filtre de réception | seul DirectShow voit les caméras virtuelles ; les formats NV12, YUY2, UYVY, YV12, I420 vont à l'encodeur sans conversion |
-| Encodage | codec VMX appelé directement, sur son propre thread | vrai réglage du débit, aucune copie, la cadence de capture ne dépend jamais de l'encodeur |
+| Conversion | un seul shader : BGRA → UYVY 4:2:2 BT.709, mise à l'échelle, rotation, pointeur, bureau HDR | aucune conversion de couleur sur le processeur, lecture de 2 octets par pixel au lieu de 4 |
+| Caméras | DirectShow, avec notre propre filtre de réception, ouverture sur un thread à part | seul DirectShow voit les caméras virtuelles ; NV12, YUY2, UYVY, YV12, I420 vont à l'encodeur sans conversion ; un changement de format en cours de route est suivi |
+| Encodage | codec VMX appelé directement, sur son propre thread | vrai réglage du débit, aucune copie, la cadence de capture ne dépend jamais de l'encodeur ni du GPU |
 | Image fixe | la dernière image compressée est renvoyée telle quelle, après quelques passes d'affinage | qualité maximale et charge minimale sur un écran immobile |
-| Cadence | horloge rationnelle exacte (60000/1001…), timers haute résolution, MMCSS, priorité GPU | pas de dérive, pas de rafales après un blocage |
-| Audio | WASAPI, rééchantillonneur sinc 32 points asservi à l'horloge du flux | chaque carte son a son quartz : la dérive est corrigée sans couper ni répéter d'échantillons |
-| Périphériques audio | ouverts et surveillés sur un thread à part | un périphérique lent à s'ouvrir (Bluetooth…) ne provoque aucun trou dans le mix |
+| Cadence | horloge rationnelle exacte (60000/1001…), timers haute résolution, MMCSS, échantillonnage décalé quand la source et le flux ont la même cadence | pas de dérive, pas de saccades, pas de rafales après un blocage |
+| Audio | WASAPI, rééchantillonneur sinc 32 points asservi à l'horloge du flux, marge adaptative par piste | chaque carte son a son quartz : la dérive est corrigée sans couper ni répéter d'échantillons ; un périphérique irrégulier (Bluetooth, carte virtuelle) obtient plus de marge |
+| Périphériques audio | ouverts et surveillés sur un thread à part, réveillé par Windows à chaque changement | un périphérique lent à s'ouvrir ne provoque aucun trou dans le mix |
 
-Sans récepteur connecté, rien n'est rendu ni encodé.
+Sans récepteur vidéo connecté, rien n'est rendu ni encodé (un récepteur audio seul compte comme
+un récepteur : OMT ne permet pas de les distinguer).
 
 Mesures sur un écran 5120×1440 à 60 images/s, palier « Élevé » (450 Mb/s), processeur 32 threads :
 1,7 ms d'encodage par image ; environ 45 % d'un cœur quand toute l'image change à chaque trame,
-5 % en direct sans récepteur, 2 % application simplement ouverte. Les compteurs habituels de Windows (Gestionnaire des tâches) sous-estiment
-ces chiffres ; `tools\cpu.ps1` mesure avec les compteurs de cycles.
+5 % en direct sans récepteur, 2 % application simplement ouverte. Les compteurs habituels de
+Windows (Gestionnaire des tâches) sous-estiment ces chiffres ; `tools\cpu.ps1` mesure avec les
+compteurs de cycles. Sur 6 minutes continues : 21 602 images à 60,002 images/s, aucune perdue,
+horodatages vidéo et audio parfaitement réguliers.
 
 ### Limites connues
 
 - L'encodage étant fait par l'application, un récepteur en mode « aperçu » (*Preview*) reçoit
   l'image complète et non la vignette allégée, et la « qualité suggérée » par le récepteur est
   ignorée : c'est le débit choisi dans FluxOMT qui s'applique.
-- Une caméra est envoyée à sa résolution propre (pas de mise à l'échelle).
+- Une caméra est envoyée à sa résolution propre (pas de mise à l'échelle). Pour une webcam MJPEG,
+  le mode retenu est limité au 1080p (au-delà, le décodage coûte plus qu'il ne rapporte).
 - Une caméra déjà ouverte par une autre application ne peut pas être ouverte une seconde fois ;
   l'application l'indique en bas de la fenêtre.
+- Sur un bureau HDR, l'image est convertie en SDR : les hautes lumières au-delà du blanc SDR
+  sont écrêtées.
 
 ## Interface
 
@@ -83,31 +118,42 @@ DirectWrite. Tous les contrôles sont dessinés par `src/ui.cpp` en suivant les 
 d'Apple pour macOS (groupes de lignes arrondis, menus déroulants, interrupteurs, curseurs, barre
 de titre à trois pastilles), en clair comme en sombre selon le réglage de Windows. Une seule
 police : SF Pro si elle est installée sur le PC, sinon Inter, embarquée dans l'exécutable.
+`src/access.cpp` expose chaque contrôle aux lecteurs d'écran (Microsoft Active Accessibility).
 
 Seules les zones qui changent sont redessinées (un vumètre qui bouge ne redessine que lui).
 
 ## Compiler
 
-Prérequis : Visual Studio 2022 (C++) et CMake. Rien d'autre.
+Prérequis : Visual Studio 2022 ou plus récent, avec la charge « Développement Desktop en C++ »
+(qui comprend le Windows SDK), et CMake.
 
 ```powershell
 .\build.ps1
 ```
 
 Le dossier `dist\` obtenu (environ 15 Mo) contient tout ce qu'il faut copier : `FluxOMT.exe`
-(autonome, sans runtime à installer), `libomt.dll`, `libvmx.dll` et `obs-plugin\omtplugin.dll`.
+(autonome, sans runtime à installer), `libomt.dll`, `libvmx.dll`, `obs-plugin\omtplugin.dll` et
+les textes de licence.
 
-Outils de test, compilés avec le reste dans `build\Release` et non livrés :
+L'exécutable est compilé avec Control Flow Guard, la protection de pile et la compatibilité CET ;
+il ne charge de DLL que depuis `System32` ou, pour les bibliothèques OMT, par leur chemin complet.
+
+Outils de test, non livrés et non compilés par défaut :
+
+```powershell
+cmake --build build --config Release --target omtprobe motion camtest
+```
 
 - `omtprobe.exe auto 20` : récepteur en ligne de commande ; mesure cadence, régularité des
   horodatages, nombre d'images réellement différentes, niveaux audio.
 - `camtest.exe "nom"` : ouvre un périphérique vidéo et indique format et cadence, ou l'étape en échec.
 - `motion.exe 15` : fenêtre animée pour charger capture et encodage.
-- `tools\cpu.ps1` : charge réelle (compteurs de cycles) ; `tools\shot.ps1` et `tools\edge.ps1` :
-  captures de la fenêtre.
+- `tools\cpu.ps1` : charge réelle (compteurs de cycles) ; `tools\a11y.ps1` : ce que voit un
+  lecteur d'écran ; `tools\shot.ps1` et `tools\edge.ps1` : captures de la fenêtre.
 
 ## Licences
 
 - `third_party/omt` : bibliothèques officielles Open Media Transport (libomt, libvmx) et plugin
-  OBS, licence MIT.
+  OBS, licence MIT ; elles embarquent le runtime .NET (licence MIT). Provenance et empreintes dans
+  `third_party/omt/README.md`.
 - `third_party/inter` : police Inter, SIL Open Font License 1.1.

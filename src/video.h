@@ -5,6 +5,7 @@
 
 struct VideoConfig {
     std::wstring displayName;   // GDI device name (\.\DISPLAY1); empty = first display
+    std::wstring displayFriendly;  // the monitor's name, to find it again if Windows renumbers displays
     std::wstring cameraId;      // when set, capture this DirectShow device instead of a display
     int  outW = 0, outH = 0;    // 0 = native resolution
     int  fpsN = 60, fpsD = 1;
@@ -32,6 +33,7 @@ struct DisplayInfo {
     int width = 0, height = 0, hz = 0;
 };
 std::vector<DisplayInfo> EnumerateDisplays();
+std::wstring MonitorFriendlyName(const wchar_t* gdiName);   // empty if unknown
 
 class VideoEngine {
 public:
@@ -40,8 +42,9 @@ public:
     // `sender` is an omt_send_t*. `originQpc` is the shared A/V clock origin.
     bool Start(void* sender, const VideoConfig& cfg, int64_t originQpc, std::wstring& error);
     void Stop();
-    // Empty while the source delivers. Otherwise: "display" (screen not found), "silent" (the
-    // device stopped sending) or the failing step of the device open, with its error code.
+    // Empty while the source delivers. Otherwise: "display" (screen not found), "gpu" (graphics
+    // device unavailable), "format" (size not supported by the codec), "silent" (the device
+    // stopped sending) or the failing step of the device open, with its error code.
     std::wstring CaptureError() const;
     VideoStats stats;
 

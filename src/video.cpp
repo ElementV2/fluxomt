@@ -43,7 +43,34 @@ struct Msg {
     int      pitch = 0;
     int      w = 0, h = 0;
     PixFmt   fmt = PixFmt::UYVY;
+    int      cs = 709;          // colour space of the picture (601 or 709)
     int64_t  ts = 0;
+};
+
+// libomt refuses frames above 10 MiB (OMTConstants.VIDEO_MAX_SIZE): stay well below.
+constexpr int kMaxFrameBytes = 10'000'000;
+
+// Sampling right at the instant the source delivers makes ticks alternately see 0 and 2 new
+// frames (visible stutter) when the source and the stream run at about the same rate. Watch how
+// old the newest frame is when we sample and, if we sit on that edge, move the sampling instant
+// by half a frame. Timestamps stay on the tick grid.
+struct PhaseGuard {
+    int64_t offset = 0, lastShift = 0;
+    int hits = 0, window = 0;
+    void feed(int64_t age, int64_t period, int64_t interval, int64_t freq) {
+        if (age < 0 || period <= 0 || period * 4 < interval * 3) return;
+        const int64_t guard = freq / 400;       // 2.5 ms
+        if (age < guard || age > period - guard) hits++;
+        if (++window < 30) return;
+        // 20 of 30 only happens when the phase really sits on the edge; scattered updates land
+        // there about a third of the time and must not trigger it.
+        const int64_t now = QpcNow();
+        if (hits >= 20 && now - lastShift > freq * 2) {
+            offset = offset ? 0 : interval / 2;
+            lastShift = now;
+        }
+        hits = window = 0;
+    }
 };
 
 struct ShaderParams {
@@ -53,9 +80,22 @@ struct ShaderParams {
     float deskSize[2];
     float cursorRect[4];
     int   taps;
-    float pad[3];
+    int   linearInput;      // the desktop arrived as linear scRGB (HDR desktop, old duplication API)
+    float pad[2];
 };
 static_assert(sizeof(ShaderParams) == 80, "constant buffer layout");
+
+
+// libvmx only knows these quality levels; any other value snaps DOWN to the next one, which can
+// trap its rate control below the floor. Always hand it a real level.
+int SnapQualityFloor(int q) {
+    static const int levels[] = { 44, 48, 52, 56, 60, 64, 68, 72, 76, 78, 80 };
+    for (int l : levels)
+        if (l >= q) return l;
+    return 80;
+}
+
+} // namespace
 
 std::wstring MonitorFriendlyName(const wchar_t* gdiName) {
     UINT32 np = 0, nm = 0;
@@ -80,17 +120,6 @@ std::wstring MonitorFriendlyName(const wchar_t* gdiName) {
     }
     return {};
 }
-
-// libvmx only knows these quality levels; any other value snaps DOWN to the next one, which can
-// trap its rate control below the floor. Always hand it a real level.
-int SnapQualityFloor(int q) {
-    static const int levels[] = { 44, 48, 52, 56, 60, 64, 68, 72, 76, 78, 80 };
-    for (int l : levels)
-        if (l >= q) return l;
-    return 80;
-}
-
-} // namespace
 
 std::vector<DisplayInfo> EnumerateDisplays() {
     std::vector<DisplayInfo> out;
@@ -145,6 +174,7 @@ struct VideoEngine::Impl {
     bool                    resetAck = false;
 
     enum SlotState { Free, Pending, Busy } slotState[kSlots] = {};
+    std::atomic<bool> receivers{ false };       // updated once per tick by the capture thread
 
     // Direct3D (capture thread only)
     ComPtr<IDXGIFactory1>          factory;
@@ -190,6 +220,10 @@ struct VideoEngine::Impl {
         std::lock_guard<std::mutex> lock(errMx);
         captureError = text;
     }
+    bool CaptureErrorIs(const wchar_t* text) {
+        std::lock_guard<std::mutex> lock(errMx);
+        return captureError == text;
+    }
 
     // ---------------------------------------------------------------- clock
 
@@ -224,9 +258,11 @@ struct VideoEngine::Impl {
         stats->captureOk = false;
     }
 
-    bool InitDevice() {
+    enum class InitResult { Ok, NoDisplay, GpuFailure };
+
+    InitResult InitDevice() {
         factory.Reset();
-        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return InitResult::GpuFailure;
 
         ComPtr<IDXGIAdapter1> adapter;
         ComPtr<IDXGIOutput> found;
@@ -244,9 +280,26 @@ struct VideoEngine::Impl {
             }
             a.Reset();
         }
+        // Windows can renumber \\.\DISPLAYn after a driver update: then look for the same monitor
+        // by its name, but only when exactly one connected monitor carries it.
+        if (!found && !cfg.displayFriendly.empty()) {
+            int matches = 0;
+            for (UINT ai = 0; factory->EnumAdapters1(ai, &a) != DXGI_ERROR_NOT_FOUND; ai++) {
+                ComPtr<IDXGIOutput> o;
+                for (UINT oi = 0; a->EnumOutputs(oi, &o) != DXGI_ERROR_NOT_FOUND; oi++) {
+                    DXGI_OUTPUT_DESC desc{};
+                    if (SUCCEEDED(o->GetDesc(&desc)) && desc.AttachedToDesktop && MonitorFriendlyName(desc.DeviceName) == cfg.displayFriendly) {
+                        if (++matches == 1) { found = o; adapter = a; }
+                    }
+                    o.Reset();
+                }
+                a.Reset();
+            }
+            if (matches != 1) { found.Reset(); adapter.Reset(); }
+        }
         // The chosen display is gone (asleep, unplugged, KVM): never fall back to another screen,
         // that would put the wrong picture on air. Keep the last image and wait for it to return.
-        if (!found) { factory.Reset(); return false; }
+        if (!found) { factory.Reset(); return InitResult::NoDisplay; }
 
         // The duplication must live on the adapter that drives the display (matters on laptops).
         static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
@@ -257,7 +310,7 @@ struct VideoEngine::Impl {
         if (hr == E_INVALIDARG)   // pre-11.1 runtime
             hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels + 1, ARRAYSIZE(levels) - 1,
                                    D3D11_SDK_VERSION, &dev, &got, &ctx);
-        if (FAILED(hr)) { dev.Reset(); ctx.Reset(); factory.Reset(); return false; }
+        if (FAILED(hr)) { dev.Reset(); ctx.Reset(); factory.Reset(); return InitResult::GpuFailure; }
 
         // Keep our (tiny) GPU workload ahead of a game that is saturating the GPU.
         ComPtr<IDXGIDevice> dxgiDev;
@@ -285,12 +338,12 @@ struct VideoEngine::Impl {
             blankSrv = MakeTexture(1, 1, &zero);
             ok = blankSrv != nullptr;
         }
-        if (!ok) { ReleaseDevice(); return false; }
+        if (!ok) { ReleaseDevice(); return InitResult::GpuFailure; }
 
         output = found;
         dupFailures = 0;
         CreateDup();   // may fail on the secure desktop; Sample() retries
-        return true;
+        return InitResult::Ok;
     }
 
     bool CreateDup() {
@@ -523,6 +576,7 @@ struct VideoEngine::Impl {
         }
         const double shrink = 1.0 / scale;
         p.taps = shrink <= 1.001 ? 1 : std::min(4, (int)std::ceil(shrink - 0.001));
+        p.linearInput = texFmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1 : 0;
 
         ctx->UpdateSubresource(cb.Get(), 0, nullptr, &p, 0, 0);
         D3D11_VIEWPORT vp{ 0, 0, (float)(w / 2), (float)h, 0, 1 };
@@ -610,24 +664,17 @@ struct VideoEngine::Impl {
 
     void ScreenLoop() {
         PreciseTimer timer;
+        PhaseGuard phase;
         int64_t tick = 0;
         int     pending = -1;
-        int64_t pendingTs = 0;
         bool    dirty = true;       // the desktop changed since the last frame we rendered
         bool    haveFrame = false;  // the encoder holds something it can repeat
 
-        // When the stream rate is close to the display rate, sampling right at the instant the
-        // compositor presents makes ticks alternately see 0 and 2 new frames (visible stutter).
-        // We watch how old the newest frame is when we sample and, if we sit on that edge, move
-        // the sampling instant by half a frame. Timestamps stay on the tick grid.
-        int64_t sampleOffset = 0, lastShift = 0;
-        int     edgeHits = 0, edgeWindow = 0;
-        const int64_t guard = freq / 400;       // 2.5 ms
-
         for (;;) {
-            if (!NextTick(timer, tick, sampleOffset)) break;
+            if (!NextTick(timer, tick, phase.offset)) break;
             CollectReturned();
             const bool hasReceivers = omt_send_connections(sender) > 0;
+            receivers.store(hasReceivers, std::memory_order_relaxed);
 
             // 1. sample the desktop first, as close to the tick as possible
             bool deviceLost = false;
@@ -635,46 +682,44 @@ struct VideoEngine::Impl {
                 const int64_t now = QpcNow();
                 if (now - lastInitAttempt > freq / 2) {
                     lastInitAttempt = now;
-                    SetError(InitDevice() ? L"" : L"display");
+                    const InitResult r = InitDevice();
+                    SetError(r == InitResult::Ok ? L"" : r == InitResult::NoDisplay ? L"display" : L"gpu");
                 }
             }
             if (dev) {
                 int64_t age = -1;
                 if (Sample(deviceLost, age)) dirty = true;
-                if (age >= 0 && refreshQpc > 0 && refreshQpc * 4 >= interval * 3) {
-                    if (age < guard || age > refreshQpc - guard) edgeHits++;
-                    if (++edgeWindow >= 30) {
-                        const int64_t now = QpcNow();
-                        // 20 of 30 only happens when the phase really sits on the edge; scattered
-                        // desktop updates land there about a third of the time and must not trigger it.
-                        if (edgeHits >= 20 && now - lastShift > freq * 2) {
-                            sampleOffset = sampleOffset ? 0 : interval / 2;
-                            lastShift = now;
-                        }
-                        edgeHits = edgeWindow = 0;
-                    }
-                }
+                phase.feed(age, refreshQpc, interval, freq);
             }
 
-            // 2. deliver what was rendered one tick ago (the GPU has had a full frame to finish it)
+            // 2. deliver what was rendered one tick ago (the GPU has had a full frame to finish it).
+            //    Never wait for the GPU here: if a game keeps it busy, repeat the last frame instead.
+            bool stillDrawing = false;
             if (pending >= 0 && ctx) {
                 D3D11_MAPPED_SUBRESOURCE map{};
-                const HRESULT hr = ctx->Map(staging[pending].Get(), 0, D3D11_MAP_READ, 0, &map);
+                const HRESULT hr = ctx->Map(staging[pending].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
                 if (SUCCEEDED(hr)) {
                     slotState[pending] = Busy;
                     Msg m;
                     m.type = MsgType::New; m.slot = pending;
                     m.data = static_cast<uint8_t*>(map.pData); m.pitch = (int)map.RowPitch;
-                    m.w = outW; m.h = outH; m.fmt = PixFmt::UYVY; m.ts = pendingTs;
+                    // delivered in the slot of the previous tick, even if the GPU made it a tick late:
+                    // the repeat sent meanwhile already used the earlier timestamp
+                    m.w = outW; m.h = outH; m.fmt = PixFmt::UYVY; m.cs = 709; m.ts = TimestampOf(tick - 1);
                     Post(m);
                     haveFrame = true;
+                    pending = -1;
+                } else if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                    stillDrawing = true;
+                    stats->framesDropped++;
+                    if (hasReceivers && haveFrame && tick > 0) { Msg m; m.ts = TimestampOf(tick - 1); Post(m); }
                 } else {
                     slotState[pending] = Free;
+                    pending = -1;
                     dirty = true;
                     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) deviceLost = true;
                     if (hasReceivers && haveFrame && tick > 0) { Msg m; m.ts = TimestampOf(tick - 1); Post(m); }
                 }
-                pending = -1;
             } else if (hasReceivers && haveFrame && tick > 0) {
                 Msg m;
                 m.ts = TimestampOf(tick - 1);
@@ -686,7 +731,7 @@ struct VideoEngine::Impl {
                 ReleaseDevice();
                 pending = -1;
                 dirty = true;
-            } else if (dev && dirty) {
+            } else if (dev && dirty && !stillDrawing) {
                 if (!hasReceivers) {
                     // Nobody is watching: spend nothing on rendering, and make sure a receiver that
                     // connects later starts from the current desktop rather than from an old frame.
@@ -695,7 +740,6 @@ struct VideoEngine::Impl {
                     const int slot = Render();
                     if (slot >= 0) {
                         pending = slot;
-                        pendingTs = TimestampOf(tick);
                         dirty = false;
                     } else if (dev) {
                         stats->framesDropped++;
@@ -706,73 +750,104 @@ struct VideoEngine::Impl {
         }
     }
 
-    void CameraLoop() {
+    // The device is opened, watched and closed by a worker thread: opening a camera can take
+    // seconds, and the tick loop must keep sending frames (repeats) meanwhile.
+    void CameraOpener(CameraCapture& cam) {
+        SetThreadDescription(GetCurrentThread(), L"FluxOMT camera");
         const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
-        {
-            CameraCapture cam;
-            PreciseTimer timer;
-            int64_t tick = 0, lastOpenAttempt = 0, openedAt = 0;
-            bool haveFrame = false;
-
-            for (;;) {
-                if (!NextTick(timer, tick, 0)) break;
-                {
-                    std::vector<int> r;
-                    { std::lock_guard<std::mutex> lock(mx); r.swap(returned); }
-                    for (int s : r) if (s >= 0 && s < kSlots) slotState[s] = Free;
+        int64_t openedAt = 0, nextAttempt = 0;
+        int failures = 0;
+        for (;;) {
+            const int64_t now = QpcNow();
+            if (!cam.IsOpen() && now >= nextAttempt) {
+                if (cam.Open(cfg.cameraId, cfg.fpsN, cfg.fpsD)) {
+                    openedAt = QpcNow();
+                    failures = 0;
+                    SetError(L"");
+                } else {
+                    SetError(cam.Error());
+                    failures = std::min(failures + 1, 4);
+                    nextAttempt = QpcNow() + freq * (1ll << (failures - 1));      // 1, 2, 4, 8 s
                 }
-                const int64_t now = QpcNow();
-                if (!cam.IsOpen() && now - lastOpenAttempt > freq) {
-                    lastOpenAttempt = now;
-                    if (cam.Open(cfg.cameraId, cfg.fpsN, cfg.fpsD)) { openedAt = now; SetError(L""); }
-                    else SetError(cam.Error());
+            } else if (cam.IsOpen()) {
+                // a device that stops delivering (unplugged, driver reset, no signal) is reopened
+                const int64_t last = cam.LastFrameTime();
+                if (now - (last ? last : openedAt) > freq * 3) {
+                    cam.Close();
+                    stats->captureOk = false;
+                    SetError(L"silent");
+                    nextAttempt = QpcNow() + freq;
                 }
-                // A device that stops delivering (unplugged, driver reset) is reopened.
-                if (cam.IsOpen()) {
-                    const int64_t last = cam.LastFrameTime();
-                    if (now - (last ? last : openedAt) > freq * 3) {
-                        cam.Close();
-                        stats->captureOk = false;
-                        SetError(L"silent");
-                    }
-                }
-
-                const bool hasReceivers = omt_send_connections(sender) > 0;
-                bool posted = false;
-                if (cam.IsOpen() && hasReceivers) {
-                    int slot = -1;
-                    for (int i = 0; i < kSlots; i++)
-                        if (slotState[i] == Free) { slot = i; break; }
-                    if (slot < 0) {
-                        stats->framesDropped++;
-                    } else {
-                        Msg m;
-                        if (cam.Latest(cpuSlot[slot], m.w, m.h, m.pitch, m.fmt)) {
-                            slotState[slot] = Busy;
-                            m.type = MsgType::New; m.slot = slot;
-                            m.data = cpuSlot[slot].data();
-                            m.ts = TimestampOf(tick);
-                            stats->width = m.w; stats->height = m.h;
-                            stats->captureOk = true;
-                            Post(m);
-                            haveFrame = true;
-                            posted = true;
-                        }
-                    }
-                } else if (!hasReceivers) {
-                    haveFrame = false;
-                }
-                if (!posted && hasReceivers && haveFrame) {
-                    Msg m;
-                    m.ts = TimestampOf(tick);
-                    Post(m);
-                }
-                tick++;
             }
-            DrainEncoder();
-            cam.Close();
+            if (WaitForSingleObject(stopEvent, 250) == WAIT_OBJECT_0) break;
         }
+        cam.Close();
         if (com) CoUninitialize();
+    }
+
+    void CameraLoop() {
+        CameraCapture cam;
+        std::thread opener([this, &cam] { CameraOpener(cam); });
+        PreciseTimer timer;
+        PhaseGuard phase;
+        int64_t tick = 0, lastSeen = 0, period = interval;
+        bool haveFrame = false;
+
+        for (;;) {
+            if (!NextTick(timer, tick, phase.offset)) break;
+            {
+                std::vector<int> r;
+                { std::lock_guard<std::mutex> lock(mx); r.swap(returned); }
+                for (int s : r) if (s >= 0 && s < kSlots) slotState[s] = Free;
+            }
+            const bool hasReceivers = omt_send_connections(sender) > 0;
+            receivers.store(hasReceivers, std::memory_order_relaxed);
+            cam.SetWanted(hasReceivers);
+
+            // follow the device's own frame period and keep the sampling instant off its edge
+            const int64_t last = cam.LastFrameTime(), now = QpcNow();
+            if (last && last != lastSeen) {
+                if (lastSeen && last - lastSeen < freq) period += (last - lastSeen - period) / 8;
+                lastSeen = last;
+            }
+            if (last) phase.feed(now - last, period, interval, freq);
+
+            bool posted = false;
+            if (cam.IsOpen() && hasReceivers) {
+                int slot = -1;
+                for (int i = 0; i < kSlots; i++)
+                    if (slotState[i] == Free) { slot = i; break; }
+                if (slot < 0) {
+                    stats->framesDropped++;
+                } else {
+                    CameraFrame f;
+                    if (cam.Latest(cpuSlot[slot], f)) {
+                        Msg m;
+                        slotState[slot] = Busy;
+                        m.type = MsgType::New; m.slot = slot;
+                        m.data = cpuSlot[slot].data();
+                        m.w = f.width; m.h = f.height; m.pitch = f.stride; m.fmt = f.fmt;
+                        m.cs = f.colorSpace ? f.colorSpace : (f.height >= 720 ? 709 : 601);
+                        m.ts = TimestampOf(tick);
+                        stats->width = m.w; stats->height = m.h;
+                        stats->captureOk = true;
+                        Post(m);
+                        haveFrame = true;
+                        posted = true;
+                    }
+                }
+            } else if (!hasReceivers) {
+                haveFrame = false;
+            }
+            if (!posted && hasReceivers && haveFrame) {
+                Msg m;
+                m.ts = TimestampOf(tick);
+                Post(m);
+            }
+            tick++;
+        }
+        DrainEncoder();
+        opener.join();      // stopEvent is set: the opener closes the device and leaves
     }
 
     // ---------------------------------------------------------------- encoder
@@ -782,7 +857,7 @@ struct VideoEngine::Impl {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
         void* codec = nullptr;
-        int   cw = 0, ch = 0;
+        int   cw = 0, ch = 0, ccs = 709;
         int   badW = 0, badH = 0;       // dimensions libvmx refused, so we do not retry every frame
         std::vector<uint8_t> out, tight;
         int   outLen = 0;
@@ -790,11 +865,11 @@ struct VideoEngine::Impl {
         uint8_t* heldData = nullptr;
         int   heldPitch = 0;
         PixFmt heldFmt = PixFmt::UYVY;
+        int   heldCs = 709;
         bool  needEncode = false;   // the held picture has never been encoded
         bool  refine = false;       // still converging on a static picture
         bool  wentDown = false;
         int   refinePasses = 0;
-        const bool screen = cfg.cameraId.empty();
 
         auto giveBack = [&](int slot) {
             std::lock_guard<std::mutex> lock(mx);
@@ -831,7 +906,27 @@ struct VideoEngine::Impl {
                 break;
             }
             }
-            const int len = rc == 0 ? vmx.SaveTo(codec, out.data(), (int)out.size()) : 0;
+            int len = rc == 0 ? vmx.SaveTo(codec, out.data(), (int)out.size()) : 0;
+            // above libomt's frame limit the frame would be dropped by every receiver: go down in
+            // quality right away rather than freezing the picture
+            for (int retry = 0; len > kMaxFrameBytes && retry < 4; retry++) {
+                vmx.SetQuality(codec, std::max(1, vmx.GetQuality(codec) - 12));
+                len = 0;
+                switch (heldFmt) {
+                case PixFmt::UYVY: rc = vmx.EncodeUYVY(codec, src, pitch, 0); break;
+                case PixFmt::YUY2: rc = vmx.EncodeYUY2(codec, src, pitch, 0); break;
+                case PixFmt::BGRX: rc = vmx.EncodeBGRX(codec, src, pitch, 0); break;
+                case PixFmt::NV12: rc = vmx.EncodeNV12(codec, src, pitch, src + (size_t)pitch * ch, pitch, 0); break;
+                default: {
+                    uint8_t* p1 = src + (size_t)pitch * ch;
+                    uint8_t* p2 = p1 + (size_t)(pitch / 2) * (ch / 2);
+                    const bool vFirst = heldFmt == PixFmt::YV12;
+                    rc = vmx.EncodeYV12(codec, src, pitch, vFirst ? p2 : p1, pitch / 2, vFirst ? p1 : p2, pitch / 2, 0);
+                }
+                }
+                if (rc == 0) len = vmx.SaveTo(codec, out.data(), (int)out.size());
+            }
+            if (len > kMaxFrameBytes) len = 0;
             const int us = (int)((QpcNow() - t0) * 1'000'000 / QpcFreq());
             if (len <= 0) { outLen = 0; needEncode = false; refine = false; return; }
             outLen = len;
@@ -860,7 +955,7 @@ struct VideoEngine::Impl {
             f.Flags = OMTVideoFlags_None;
             f.FrameRateN = cfg.fpsN; f.FrameRateD = cfg.fpsD;
             f.AspectRatio = (float)cw / (float)ch;
-            f.ColorSpace = (screen || ch >= 720) ? OMTColorSpace_BT709 : OMTColorSpace_BT601;
+            f.ColorSpace = ccs == 601 ? OMTColorSpace_BT601 : OMTColorSpace_BT709;
             f.Data = out.data();
             f.DataLength = outLen;
             if (omt_send(sender, &f) > 0) {
@@ -899,28 +994,31 @@ struct VideoEngine::Impl {
 
             if (m.type == MsgType::New) {
                 if (held >= 0) giveBack(held);
-                held = m.slot; heldData = m.data; heldPitch = m.pitch; heldFmt = m.fmt;
-                if ((!codec || m.w != cw || m.h != ch) && !(m.w == badW && m.h == badH)) {
+                held = m.slot; heldData = m.data; heldPitch = m.pitch; heldFmt = m.fmt; heldCs = m.cs;
+                if ((!codec || m.w != cw || m.h != ch || m.cs != ccs) && !(m.w == badW && m.h == badH)) {
                     if (codec) vmx.Destroy(codec);
-                    cw = m.w; ch = m.h;
+                    cw = m.w; ch = m.h; ccs = m.cs;
                     outLen = 0;
-                    codec = vmx.Create(VmxSize{ cw, ch }, kVmxProfileOmtHq,
-                                       (screen || ch >= 720) ? kVmxColorSpaceBt709 : kVmxColorSpaceBt601);
+                    codec = vmx.Create(VmxSize{ cw, ch }, kVmxProfileOmtHq, ccs == 601 ? kVmxColorSpaceBt601 : kVmxColorSpaceBt709);
                     if (codec) {
                         const double fps = (double)cfg.fpsN / cfg.fpsD;
                         const double bytesPerFrame = cfg.mbps * 1'000'000.0 / 8.0 / fps;
-                        vmx.SetEncodingParameters(codec, (int)(bytesPerFrame * 0.95), (int)(bytesPerFrame * 1.05),
-                                                  SnapQualityFloor(cfg.minQuality), cfg.dcShift);
+                        const int frameMax = (int)std::min(bytesPerFrame * 1.05, (double)kMaxFrameBytes * 0.95);
+                        const int frameMin = (int)std::min(bytesPerFrame * 0.95, frameMax * 0.9);
+                        vmx.SetEncodingParameters(codec, frameMin, frameMax, SnapQualityFloor(cfg.minQuality), cfg.dcShift);
                         out.assign((size_t)cw * ch * 3 + 65536, 0);
                         badW = badH = 0;
+                        if (CaptureErrorIs(L"format")) SetError(L"");
                     } else {
+                        // libvmx refuses this size (wider than 7680, taller than 4320...): say so
                         badW = m.w; badH = m.h;
+                        SetError(L"format");
                     }
                 }
                 needEncode = codec != nullptr && m.w == cw && m.h == ch;
             }
 
-            if (codec && omt_send_connections(sender) > 0) {
+            if (codec && receivers.load(std::memory_order_relaxed)) {
                 if (held >= 0 && (needEncode || refine)) encode();
                 send(m.ts);
             }

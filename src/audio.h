@@ -28,6 +28,9 @@ public:
     void SetDevice(int strip, const std::wstring& id);
     void SetGain(int strip, float linear);
     void SetMuted(int strip, bool muted);
+    // Delays the whole mix (and its timestamps) by `ms`, to line the sound up with a picture that
+    // reaches the screen later than it reaches the speakers' tap (Bluetooth output, slow source).
+    void SetDelay(int ms);
 
     // `sender` is an omt_send_t*. Audio is only sent between Attach and Detach.
     void Attach(void* sender, int64_t originQpc);

@@ -12,10 +12,17 @@
 
 namespace {
 
+constexpr double kFullHdArea = 1920.0 * 1080.0;
+
 void FreeMediaType(AM_MEDIA_TYPE& mt) {
     if (mt.cbFormat) CoTaskMemFree(mt.pbFormat);
     if (mt.pUnk) mt.pUnk->Release();
     mt.cbFormat = 0; mt.pbFormat = nullptr; mt.pUnk = nullptr;
+}
+void DeleteMediaType(AM_MEDIA_TYPE* mt) {
+    if (!mt) return;
+    FreeMediaType(*mt);
+    CoTaskMemFree(mt);
 }
 
 bool CopyMediaType(AM_MEDIA_TYPE& dst, const AM_MEDIA_TYPE& src) {
@@ -32,16 +39,27 @@ bool CopyMediaType(AM_MEDIA_TYPE& dst, const AM_MEDIA_TYPE& src) {
     return true;
 }
 
-// Extracts size and frame interval from either video header flavour.
-bool VideoHeader(const AM_MEDIA_TYPE& mt, BITMAPINFOHEADER& bih, REFERENCE_TIME& interval) {
+// Size, frame interval, visible area and colour information from either video header flavour.
+struct VideoHeaderInfo {
+    BITMAPINFOHEADER bih{};
+    REFERENCE_TIME interval = 0;
+    RECT target{};
+    int matrix = 0;             // 709, 601, or 0 when the source does not say
+};
+bool VideoHeader(const AM_MEDIA_TYPE& mt, VideoHeaderInfo& out) {
     if (mt.formattype == FORMAT_VideoInfo && mt.cbFormat >= sizeof(VIDEOINFOHEADER) && mt.pbFormat) {
         const auto* v = reinterpret_cast<const VIDEOINFOHEADER*>(mt.pbFormat);
-        bih = v->bmiHeader; interval = v->AvgTimePerFrame;
+        out.bih = v->bmiHeader; out.interval = v->AvgTimePerFrame; out.target = v->rcTarget;
         return true;
     }
     if (mt.formattype == FORMAT_VideoInfo2 && mt.cbFormat >= sizeof(VIDEOINFOHEADER2) && mt.pbFormat) {
         const auto* v = reinterpret_cast<const VIDEOINFOHEADER2*>(mt.pbFormat);
-        bih = v->bmiHeader; interval = v->AvgTimePerFrame;
+        out.bih = v->bmiHeader; out.interval = v->AvgTimePerFrame; out.target = v->rcTarget;
+        // AMCONTROL_COLORINFO_PRESENT: the upper bits hold a DXVA_ExtendedFormat; transfer matrix at bit 15
+        if (v->dwControlFlags & 0x80) {
+            const DWORD matrix = (v->dwControlFlags >> 15) & 7;
+            out.matrix = matrix == 1 ? 709 : (matrix == 2 || matrix == 3) ? 601 : 0;
+        }
         return true;
     }
     return false;
@@ -68,8 +86,9 @@ int SubtypeRank(const GUID& sub) {
     return 0;
 }
 
-// What the sink hands every frame to.
+// What the sink hands every frame and every format change to. Runs on DirectShow's streaming thread.
 struct FrameTarget {
+    virtual void OnMediaType(const AM_MEDIA_TYPE& mt) = 0;
     virtual void OnFrame(const BYTE* data, long length) = 0;
 };
 
@@ -100,7 +119,7 @@ public:
 
     bool Connected() const { return connected_ != nullptr; }
     const AM_MEDIA_TYPE& Type() const { return type_; }
-    void Detach() { target_ = nullptr; }
+    void Detach() { target_.store(nullptr); }
 
     // IUnknown (delegates the count to the filter)
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override;
@@ -109,18 +128,12 @@ public:
 
     // IPin
     HRESULT STDMETHODCALLTYPE Connect(IPin*, const AM_MEDIA_TYPE*) override { return E_UNEXPECTED; }
-    HRESULT STDMETHODCALLTYPE ReceiveConnection(IPin* connector, const AM_MEDIA_TYPE* mt) override {
-        if (!connector || !mt) return E_POINTER;
-        if (connected_) return VFW_E_ALREADY_CONNECTED;
-        if (QueryAccept(mt) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
-        FreeMediaType(type_);
-        if (!CopyMediaType(type_, *mt)) return E_OUTOFMEMORY;
-        connected_ = connector;
-        return S_OK;
-    }
+    HRESULT STDMETHODCALLTYPE ReceiveConnection(IPin* connector, const AM_MEDIA_TYPE* mt) override;
     HRESULT STDMETHODCALLTYPE Disconnect() override {
         if (!connected_) return S_FALSE;
         connected_.Reset();
+        FreeMediaType(type_);
+        std::memset(&type_, 0, sizeof(type_));
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE ConnectedTo(IPin** pin) override {
@@ -143,12 +156,12 @@ public:
         std::memcpy(*id, L"In", sizeof(L"In"));
         return S_OK;
     }
+    // Any layout the encoder takes, at any size: a change of size is followed through Receive().
     HRESULT STDMETHODCALLTYPE QueryAccept(const AM_MEDIA_TYPE* mt) override {
         PixFmt fmt;
-        BITMAPINFOHEADER bih{};
-        REFERENCE_TIME interval = 0;
+        VideoHeaderInfo vh;
         if (!mt || mt->majortype != MEDIATYPE_Video || !SubtypeToFormat(mt->subtype, fmt)) return S_FALSE;
-        if (!VideoHeader(*mt, bih, interval) || bih.biWidth < 16 || std::abs(bih.biHeight) < 16) return S_FALSE;
+        if (!VideoHeader(*mt, vh) || vh.bih.biWidth < 16 || std::abs(vh.bih.biHeight) < 16) return S_FALSE;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE EnumMediaTypes(IEnumMediaTypes** out) override { *out = new EmptyMediaTypes(); return S_OK; }
@@ -162,16 +175,11 @@ public:
     HRESULT STDMETHODCALLTYPE GetAllocator(IMemAllocator** a) override { *a = nullptr; return VFW_E_NO_ALLOCATOR; }
     HRESULT STDMETHODCALLTYPE NotifyAllocator(IMemAllocator*, BOOL) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE GetAllocatorRequirements(ALLOCATOR_PROPERTIES*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE Receive(IMediaSample* sample) override {
-        if (!sample) return E_POINTER;
-        BYTE* data = nullptr;
-        if (target_ && SUCCEEDED(sample->GetPointer(&data)) && data) target_->OnFrame(data, sample->GetActualDataLength());
-        return S_OK;
-    }
+    HRESULT STDMETHODCALLTYPE Receive(IMediaSample* sample) override;
     HRESULT STDMETHODCALLTYPE ReceiveMultiple(IMediaSample** samples, long count, long* processed) override {
         long done = 0;
         for (; done < count; done++)
-            if (FAILED(Receive(samples[done]))) break;
+            if (Receive(samples[done]) != S_OK) break;
         if (processed) *processed = done;
         return S_OK;
     }
@@ -179,7 +187,7 @@ public:
 
 private:
     SinkFilter*   filter_;
-    FrameTarget*  target_;
+    std::atomic<FrameTarget*> target_;
     ComPtr<IPin>  connected_;
     AM_MEDIA_TYPE type_{};
 };
@@ -189,6 +197,7 @@ public:
     explicit SinkFilter(FrameTarget* target) : pin_(this, target) {}
 
     SinkPin& Pin() { return pin_; }
+    bool Stopped() const { return state_.load() == State_Stopped; }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
         if (riid == IID_IUnknown || riid == IID_IPersist || riid == IID_IMediaFilter || riid == IID_IBaseFilter) {
@@ -206,7 +215,7 @@ public:
     HRESULT STDMETHODCALLTYPE Stop() override { state_ = State_Stopped; return S_OK; }
     HRESULT STDMETHODCALLTYPE Pause() override { state_ = State_Paused; return S_OK; }
     HRESULT STDMETHODCALLTYPE Run(REFERENCE_TIME) override { state_ = State_Running; return S_OK; }
-    HRESULT STDMETHODCALLTYPE GetState(DWORD, FILTER_STATE* state) override { *state = state_; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetState(DWORD, FILTER_STATE* state) override { *state = state_.load(); return S_OK; }
     HRESULT STDMETHODCALLTYPE SetSyncSource(IReferenceClock* clock) override { clock_ = clock; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetSyncSource(IReferenceClock** clock) override {
         *clock = clock_.Get();
@@ -235,7 +244,7 @@ public:
 private:
     ~SinkFilter() = default;
     std::atomic<ULONG> refs_{ 1 };
-    FILTER_STATE  state_ = State_Stopped;
+    std::atomic<FILTER_STATE> state_{ State_Stopped };
     IFilterGraph* graph_ = nullptr;
     wchar_t       name_[MAX_FILTER_NAME] = L"";
     ComPtr<IReferenceClock> clock_;
@@ -255,6 +264,37 @@ HRESULT STDMETHODCALLTYPE SinkPin::QueryPinInfo(PIN_INFO* info) {
     filter_->AddRef();
     info->dir = PINDIR_INPUT;
     wcscpy_s(info->achName, L"In");
+    return S_OK;
+}
+HRESULT STDMETHODCALLTYPE SinkPin::ReceiveConnection(IPin* connector, const AM_MEDIA_TYPE* mt) {
+    if (!connector || !mt) return E_POINTER;
+    if (connected_) return VFW_E_ALREADY_CONNECTED;
+    if (!filter_->Stopped()) return VFW_E_NOT_STOPPED;
+    PIN_DIRECTION dir = PINDIR_INPUT;
+    if (FAILED(connector->QueryDirection(&dir)) || dir != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
+    if (QueryAccept(mt) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
+    FreeMediaType(type_);
+    if (!CopyMediaType(type_, *mt)) return E_OUTOFMEMORY;
+    connected_ = connector;
+    return S_OK;
+}
+HRESULT STDMETHODCALLTYPE SinkPin::Receive(IMediaSample* sample) {
+    if (!sample) return E_POINTER;
+    if (filter_->Stopped()) return VFW_E_WRONG_STATE;
+    FrameTarget* target = target_.load();
+    // A sample may carry a new format (resolution change on a capture card, a virtual camera
+    // reconfigured by its application, a decoder changing stride): follow it.
+    AM_MEDIA_TYPE* changed = nullptr;
+    if (sample->GetMediaType(&changed) == S_OK && changed) {
+        if (QueryAccept(changed) == S_OK) {
+            FreeMediaType(type_);
+            CopyMediaType(type_, *changed);
+            if (target) target->OnMediaType(type_);
+        }
+        DeleteMediaType(changed);
+    }
+    BYTE* data = nullptr;
+    if (target && SUCCEEDED(sample->GetPointer(&data)) && data) target->OnFrame(data, sample->GetActualDataLength());
     return S_OK;
 }
 
@@ -331,115 +371,183 @@ struct CameraCapture::Impl : FrameTarget {
     ComPtr<IMediaControl> control;
     ComPtr<IBaseFilter>   source;
     SinkFilter*           sink = nullptr;       // one reference held here
+    std::atomic<bool>     open{ false }, wanted{ true };
 
-    int    width = 0, height = 0, srcStride = 0, tightStride = 0;
-    PixFmt fmt = PixFmt::YUY2;
+    // geometry of the incoming frames: written before Run() and on the streaming thread only
+    CameraFrame geo;
+    int    srcStride = 0, srcChromaStride = 0, srcRows = 0, offX = 0, offY = 0;
     bool   bottomUp = false;
     size_t frameBytes = 0;
-    std::wstring error;             // which step of Open() failed, for diagnostics
+    std::vector<uint8_t> spare;                 // streaming thread's copy buffer
 
-    std::mutex mx;
+    mutable std::mutex mx;                      // guards everything below
     std::vector<uint8_t> latest;
+    CameraFrame latestGeo;
     bool fresh = false;
+    std::wstring error;                         // which step of Open() failed, for diagnostics
     std::atomic<int64_t> lastFrame{ 0 };
 
-    // Called on a DirectShow streaming thread for every frame.
-    void OnFrame(const BYTE* data, long length) override {
-        if (!data || length <= 0) return;
-        std::lock_guard<std::mutex> lock(mx);
-        if (frameBytes == 0) return;
-        if (latest.size() != frameBytes) latest.resize(frameBytes);
-        uint8_t* dst = latest.data();
-        if (fmt == PixFmt::NV12) {
-            // luma plane then interleaved chroma plane, repacked without row padding
-            const int rows = height + height / 2;
-            if ((size_t)length < (size_t)srcStride * rows) return;
-            if (srcStride == tightStride) std::memcpy(dst, data, (size_t)tightStride * rows);
-            else for (int y = 0; y < rows; y++) std::memcpy(dst + (size_t)y * tightStride, data + (size_t)y * srcStride, tightStride);
-        } else if (fmt == PixFmt::YV12 || fmt == PixFmt::I420) {
-            // luma plane then two quarter-size chroma planes
-            const int cs = srcStride / 2, ct = tightStride / 2, ch = height / 2;
-            if ((size_t)length < (size_t)srcStride * height + (size_t)cs * ch * 2) return;
-            if (srcStride == tightStride) {
-                std::memcpy(dst, data, frameBytes);
-            } else {
-                for (int y = 0; y < height; y++) std::memcpy(dst + (size_t)y * tightStride, data + (size_t)y * srcStride, tightStride);
-                const BYTE* sp = data + (size_t)srcStride * height;
-                uint8_t* dp = dst + (size_t)tightStride * height;
-                for (int y = 0; y < ch * 2; y++) std::memcpy(dp + (size_t)y * ct, sp + (size_t)y * cs, ct);
-            }
-        } else {
-            if ((size_t)length < (size_t)srcStride * height) return;
-            if (!bottomUp && srcStride == tightStride) {
-                std::memcpy(dst, data, (size_t)tightStride * height);
-            } else {
-                for (int y = 0; y < height; y++) {
-                    const BYTE* row = data + (size_t)(bottomUp ? height - 1 - y : y) * srcStride;
-                    std::memcpy(dst + (size_t)y * tightStride, row, tightStride);
-                }
-            }
+    // Computes the layout of `mt` (visible area, strides, plane sizes). False when unusable.
+    bool Configure(const AM_MEDIA_TYPE& mt) {
+        PixFmt f;
+        VideoHeaderInfo vh;
+        if (!SubtypeToFormat(mt.subtype, f) || !VideoHeader(mt, vh)) return false;
+        const int fullW = vh.bih.biWidth, fullH = std::abs(vh.bih.biHeight);
+        if (fullW < 16 || fullH < 16) return false;
+        int w = fullW, h = fullH;
+        offX = offY = 0;
+        // rcTarget, when set, is the visible part of a padded buffer (biWidth is then the stride)
+        const RECT& t = vh.target;
+        if (t.right > t.left && t.bottom > t.top && t.right <= fullW && t.bottom <= fullH) {
+            w = t.right - t.left; h = t.bottom - t.top;
+            offX = t.left; offY = t.top;
         }
-        fresh = true;
-        lastFrame.store(QpcNow(), std::memory_order_relaxed);
+        CameraFrame g;
+        g.fmt = f;
+        g.width = w & ~1;
+        g.height = h;
+        g.colorSpace = vh.matrix;
+        bottomUp = false;
+        srcRows = fullH;
+        switch (f) {
+        case PixFmt::NV12:
+        case PixFmt::YV12:
+        case PixFmt::I420:
+            g.height &= ~1;
+            offX &= ~1; offY &= ~1;
+            srcStride = fullW;
+            srcChromaStride = f == PixFmt::NV12 ? fullW : fullW / 2;
+            g.stride = g.width;
+            frameBytes = (size_t)g.stride * (g.height + g.height / 2);
+            break;
+        case PixFmt::BGRX:
+            bottomUp = vh.bih.biHeight > 0;     // DIB convention
+            srcStride = fullW * 4;
+            g.stride = g.width * 4;
+            frameBytes = (size_t)g.stride * g.height;
+            break;
+        default:
+            offX &= ~1;
+            srcStride = ((fullW * 2) + 3) & ~3;
+            g.stride = g.width * 2;
+            frameBytes = (size_t)g.stride * g.height;
+            break;
+        }
+        geo = g;
+        return true;
     }
 
-    // Picks the device mode: largest picture among those reaching the wanted frame rate.
+    void OnMediaType(const AM_MEDIA_TYPE& mt) override {
+        if (!Configure(mt)) frameBytes = 0;
+    }
+
+    // Called on a DirectShow streaming thread for every frame. The copy happens outside the lock.
+    void OnFrame(const BYTE* data, long length) override {
+        if (!data || length <= 0 || frameBytes == 0) return;
+        lastFrame.store(QpcNow(), std::memory_order_relaxed);
+        if (!wanted.load(std::memory_order_relaxed)) return;
+        if (spare.size() != frameBytes) spare.resize(frameBytes);
+        uint8_t* dst = spare.data();
+        const CameraFrame& g = geo;
+        if (g.fmt == PixFmt::NV12 || g.fmt == PixFmt::YV12 || g.fmt == PixFmt::I420) {
+            const size_t lumaBytes = (size_t)srcStride * srcRows;
+            const size_t chromaRows = (size_t)(srcRows + 1) / 2;
+            const size_t chromaBytes = g.fmt == PixFmt::NV12 ? (size_t)srcChromaStride * chromaRows : (size_t)srcChromaStride * chromaRows * 2;
+            if ((size_t)length < lumaBytes + chromaBytes) return;
+            for (int y = 0; y < g.height; y++)
+                std::memcpy(dst + (size_t)y * g.stride, data + (size_t)(y + offY) * srcStride + offX, g.width);
+            const BYTE* chroma = data + lumaBytes;       // planes start after the full luma plane
+            uint8_t* out = dst + (size_t)g.stride * g.height;
+            if (g.fmt == PixFmt::NV12) {
+                for (int y = 0; y < g.height / 2; y++)
+                    std::memcpy(out + (size_t)y * g.stride, chroma + (size_t)(y + offY / 2) * srcChromaStride + offX, g.width);
+            } else {
+                const int cw = g.width / 2, cs = g.stride / 2;
+                for (int plane = 0; plane < 2; plane++) {
+                    const BYTE* src = chroma + (size_t)plane * srcChromaStride * chromaRows;
+                    uint8_t* to = out + (size_t)plane * cs * (g.height / 2);
+                    for (int y = 0; y < g.height / 2; y++)
+                        std::memcpy(to + (size_t)y * cs, src + (size_t)(y + offY / 2) * srcChromaStride + offX / 2, cw);
+                }
+            }
+        } else {
+            const int bpp = g.fmt == PixFmt::BGRX ? 4 : 2;
+            if ((size_t)length < (size_t)srcStride * srcRows) return;
+            for (int y = 0; y < g.height; y++) {
+                const int row = bottomUp ? srcRows - 1 - (y + offY) : y + offY;
+                std::memcpy(dst + (size_t)y * g.stride, data + (size_t)row * srcStride + (size_t)offX * bpp, (size_t)g.width * bpp);
+            }
+        }
+        std::lock_guard<std::mutex> lock(mx);
+        latest.swap(spare);
+        latestGeo = g;
+        fresh = true;
+    }
+
+    // Picks the device mode: the largest picture among those reaching the wanted frame rate.
+    // MJPEG modes count as Full HD at most: above that, decoding costs more than the picture gains,
+    // and a native YUV mode that reaches the frame rate in Full HD is preferred.
     // Only for hardware: a virtual camera already outputs what its application was set to.
     void ChooseFormat(ICaptureGraphBuilder2* builder, double wantFps) {
         ComPtr<IAMStreamConfig> config;
         if (FAILED(builder->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, source.Get(), IID_PPV_ARGS(&config))) || !config) return;
         int count = 0, size = 0;
         if (FAILED(config->GetNumberOfCapabilities(&count, &size)) || size != sizeof(VIDEO_STREAM_CONFIG_CAPS)) return;
-        AM_MEDIA_TYPE* best = nullptr;
-        double bestScore = -1.0;
-        REFERENCE_TIME bestInterval = 0;
+        struct Candidate { AM_MEDIA_TYPE* mt; double score; REFERENCE_TIME interval; };
+        std::vector<Candidate> list;
         for (int i = 0; i < count; i++) {
             AM_MEDIA_TYPE* mt = nullptr;
             VIDEO_STREAM_CONFIG_CAPS caps{};
             if (FAILED(config->GetStreamCaps(i, &mt, reinterpret_cast<BYTE*>(&caps))) || !mt) continue;
-            BITMAPINFOHEADER bih{};
-            REFERENCE_TIME interval = 0;
+            VideoHeaderInfo vh;
             const int rank = SubtypeRank(mt->subtype);
-            double score = -1.0;
-            REFERENCE_TIME chosen = 0;
-            if (rank > 0 && VideoHeader(*mt, bih, interval) && bih.biWidth >= 16 && std::abs(bih.biHeight) >= 16) {
-                const REFERENCE_TIME fastest = caps.MinFrameInterval > 0 ? caps.MinFrameInterval : interval;
-                const REFERENCE_TIME slowest = caps.MaxFrameInterval > 0 ? caps.MaxFrameInterval : interval;
-                const REFERENCE_TIME wanted = (REFERENCE_TIME)(kTicksPerSecond / wantFps);
-                chosen = std::clamp(wanted, fastest, std::max(fastest, slowest));
-                const double fps = chosen > 0 ? (double)kTicksPerSecond / chosen : 0.0;
-                const double area = (double)bih.biWidth * std::abs(bih.biHeight);
-                // reaching the frame rate matters most, then picture size, then an encoder-native layout
-                score = (fps >= wantFps * 0.98 ? 1e12 : fps * 1e9) + area * 10.0 + rank;
-            }
-            if (score > bestScore) {
-                if (best) { FreeMediaType(*best); CoTaskMemFree(best); }
-                best = mt; bestScore = score; bestInterval = chosen;
-            } else {
-                FreeMediaType(*mt);
-                CoTaskMemFree(mt);
-            }
+            if (rank <= 0 || !VideoHeader(*mt, vh) || vh.bih.biWidth < 16 || std::abs(vh.bih.biHeight) < 16) { DeleteMediaType(mt); continue; }
+            const REFERENCE_TIME fastest = caps.MinFrameInterval > 0 ? caps.MinFrameInterval : vh.interval;
+            const REFERENCE_TIME slowest = caps.MaxFrameInterval > 0 ? caps.MaxFrameInterval : vh.interval;
+            const REFERENCE_TIME wanted = (REFERENCE_TIME)(kTicksPerSecond / wantFps);
+            const REFERENCE_TIME chosen = std::clamp(wanted, fastest, std::max(fastest, slowest));
+            const double fps = chosen > 0 ? (double)kTicksPerSecond / chosen : 0.0;
+            double area = (double)vh.bih.biWidth * std::abs(vh.bih.biHeight);
+            if (mt->subtype == MEDIASUBTYPE_MJPG && area > kFullHdArea) area = kFullHdArea - 1.0;
+            const double score = (fps >= wantFps * 0.98 ? 1e13 : fps * 1e9) + area * 10.0 + rank;
+            list.push_back({ mt, score, chosen });
         }
-        if (best) {
-            if (bestInterval > 0) {
-                if (best->formattype == FORMAT_VideoInfo) reinterpret_cast<VIDEOINFOHEADER*>(best->pbFormat)->AvgTimePerFrame = bestInterval;
-                else if (best->formattype == FORMAT_VideoInfo2) reinterpret_cast<VIDEOINFOHEADER2*>(best->pbFormat)->AvgTimePerFrame = bestInterval;
-            }
-            config->SetFormat(best);
-            FreeMediaType(*best);
-            CoTaskMemFree(best);
+        std::sort(list.begin(), list.end(), [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
+        // the device may refuse a frame interval it advertised as a range: retry with its own
+        // nominal interval, then fall back to the next mode
+        for (Candidate& c : list) {
+            auto setInterval = [&](REFERENCE_TIME interval) {
+                if (c.mt->formattype == FORMAT_VideoInfo) reinterpret_cast<VIDEOINFOHEADER*>(c.mt->pbFormat)->AvgTimePerFrame = interval;
+                else if (c.mt->formattype == FORMAT_VideoInfo2) reinterpret_cast<VIDEOINFOHEADER2*>(c.mt->pbFormat)->AvgTimePerFrame = interval;
+            };
+            VideoHeaderInfo vh;
+            VideoHeader(*c.mt, vh);
+            const REFERENCE_TIME nominal = vh.interval;
+            if (c.interval > 0) setInterval(c.interval);
+            if (SUCCEEDED(config->SetFormat(c.mt))) break;
+            setInterval(nominal);
+            if (SUCCEEDED(config->SetFormat(c.mt))) break;
         }
+        for (Candidate& c : list) DeleteMediaType(c.mt);
     }
 
     bool Fail(const wchar_t* step, HRESULT hr) {
         wchar_t buf[160];
         swprintf_s(buf, L"%s (0x%08X)", step, (unsigned)hr);
+        std::lock_guard<std::mutex> lock(mx);
         error = buf;
         return false;
     }
 
     bool Open(const std::wstring& id, int fpsN, int fpsD) {
-        error.clear();
+        { std::lock_guard<std::mutex> lock(mx); error.clear(); }
+        // Only a device that is actually present: the id comes from a settings file, and binding an
+        // arbitrary moniker string could instantiate anything.
+        bool known = false;
+        for (const auto& c : EnumerateCameras())
+            if (c.id == id) { known = true; break; }
+        if (!known) return Fail(L"périphérique absent", HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED));
+
         HRESULT hr;
         ComPtr<IBindCtx> bind;
         if (FAILED(hr = CreateBindCtx(0, &bind))) return Fail(L"CreateBindCtx", hr);
@@ -464,43 +572,20 @@ struct CameraCapture::Impl : FrameTarget {
         if (FAILED(hr) || !sink->Pin().Connected())
             hr = builder->RenderStream(nullptr, &MEDIATYPE_Video, source.Get(), nullptr, sink);
         if (FAILED(hr) || !sink->Pin().Connected()) return Fail(L"RenderStream", FAILED(hr) ? hr : E_FAIL);
-
-        BITMAPINFOHEADER bih{};
-        REFERENCE_TIME interval = 0;
-        const AM_MEDIA_TYPE& mt = sink->Pin().Type();
-        PixFmt f;
-        if (!SubtypeToFormat(mt.subtype, f) || !VideoHeader(mt, bih, interval)) return Fail(L"format video", E_FAIL);
-
-        {
-            std::lock_guard<std::mutex> lock(mx);
-            fmt = f;
-            width = bih.biWidth & ~1;
-            height = std::abs(bih.biHeight);
-            bottomUp = false;
-            if (fmt == PixFmt::NV12 || fmt == PixFmt::YV12 || fmt == PixFmt::I420) {
-                height &= ~1;
-                srcStride = bih.biWidth; tightStride = width;
-                frameBytes = (size_t)tightStride * (height + height / 2);
-            } else if (fmt == PixFmt::BGRX) {
-                bottomUp = bih.biHeight > 0;        // DIB convention
-                srcStride = bih.biWidth * 4; tightStride = width * 4;
-                frameBytes = (size_t)tightStride * height;
-            } else {
-                srcStride = ((bih.biWidth * 2) + 3) & ~3; tightStride = width * 2;
-                frameBytes = (size_t)tightStride * height;
-            }
-        }
+        if (!Configure(sink->Pin().Type())) return Fail(L"format vidéo", E_FAIL);
 
         // No reference clock: deliver every frame as soon as the device produces it.
         ComPtr<IMediaFilter> mediaFilter;
         if (SUCCEEDED(graph.As(&mediaFilter))) mediaFilter->SetSyncSource(nullptr);
         if (FAILED(hr = graph.As(&control))) return Fail(L"IMediaControl", hr);
         if (FAILED(hr = control->Run())) return Fail(L"Run", hr);
+        open = true;
         return true;
     }
 
     void Close() {
-        if (control) control->Stop();
+        open = false;
+        if (control) control->Stop();       // returns once the streaming threads are stopped
         control.Reset();
         if (sink) sink->Pin().Detach();
         if (graph) {
@@ -510,10 +595,10 @@ struct CameraCapture::Impl : FrameTarget {
         if (sink) { sink->Release(); sink = nullptr; }
         source.Reset();
         graph.Reset();
-        std::lock_guard<std::mutex> lock(mx);
-        fresh = false;
         frameBytes = 0;
         lastFrame = 0;
+        std::lock_guard<std::mutex> lock(mx);
+        fresh = false;
     }
 };
 
@@ -527,22 +612,30 @@ bool CameraCapture::Open(const std::wstring& id, int fpsN, int fpsD) {
     Close();
     if (fpsN <= 0 || fpsD <= 0) { fpsN = 60; fpsD = 1; }
     if (d_->Open(id, fpsN, fpsD)) return true;
-    const std::wstring why = d_->error;
+    const std::wstring why = Error();
     d_->Close();
+    std::lock_guard<std::mutex> lock(d_->mx);
     d_->error = why;
     return false;
 }
 void CameraCapture::Close() { d_->Close(); }
-bool CameraCapture::IsOpen() const { return d_->control != nullptr; }
+bool CameraCapture::IsOpen() const { return d_->open.load(); }
+void CameraCapture::SetWanted(bool wanted) { d_->wanted.store(wanted); }
 int64_t CameraCapture::LastFrameTime() const { return d_->lastFrame.load(std::memory_order_relaxed); }
-const std::wstring& CameraCapture::Error() const { return d_->error; }
-void CameraCapture::Format(int& width, int& height, PixFmt& fmt) const { width = d_->width; height = d_->height; fmt = d_->fmt; }
-
-bool CameraCapture::Latest(std::vector<uint8_t>& buf, int& width, int& height, int& stride, PixFmt& fmt) {
+std::wstring CameraCapture::Error() const {
     std::lock_guard<std::mutex> lock(d_->mx);
-    if (!d_->fresh || d_->latest.size() != d_->frameBytes || d_->frameBytes == 0) return false;
+    return d_->error;
+}
+CameraFrame CameraCapture::Format() const {
+    std::lock_guard<std::mutex> lock(d_->mx);
+    return d_->fresh || d_->latestGeo.width ? d_->latestGeo : d_->geo;
+}
+
+bool CameraCapture::Latest(std::vector<uint8_t>& buf, CameraFrame& frame) {
+    std::lock_guard<std::mutex> lock(d_->mx);
+    if (!d_->fresh) return false;
     buf.swap(d_->latest);
     d_->fresh = false;
-    width = d_->width; height = d_->height; stride = d_->tightStride; fmt = d_->fmt;
+    frame = d_->latestGeo;
     return true;
 }

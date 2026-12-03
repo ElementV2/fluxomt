@@ -21,18 +21,18 @@ int wmain(int argc, wchar_t** argv) {
             wprintf(L"   open failed: %ls\n", cam.Error().c_str());
             continue;
         }
-        int w = 0, h = 0, stride = 0, frames = 0;
-        PixFmt fmt = PixFmt::YUY2;
-        cam.Format(w, h, fmt);
         const wchar_t* names[] = { L"UYVY", L"YUY2", L"NV12", L"YV12", L"I420", L"BGRX" };
-        wprintf(L"   opened: %dx%d %ls\n", w, h, names[(int)fmt]);
+        CameraFrame f = cam.Format();
+        wprintf(L"   opened: %dx%d %ls, BT.%d\n", f.width, f.height, names[(int)f.fmt],
+                f.colorSpace ? f.colorSpace : (f.height >= 720 ? 709 : 601));
         std::vector<uint8_t> buf;
+        int frames = 0;
         const int64_t end = QpcNow() + seconds * QpcFreq();
         while (QpcNow() < end) {
-            if (cam.Latest(buf, w, h, stride, fmt)) frames++;
+            if (cam.Latest(buf, f)) frames++;
             Sleep(2);
         }
-        wprintf(L"   frames in %d s: %d (%.1f fps), stride %d, %zu bytes\n", seconds, frames, (double)frames / seconds, stride, buf.size());
+        wprintf(L"   frames in %d s: %d (%.1f fps), stride %d, %zu bytes\n", seconds, frames, (double)frames / seconds, f.stride, buf.size());
         cam.Close();
     }
     CoUninitialize();

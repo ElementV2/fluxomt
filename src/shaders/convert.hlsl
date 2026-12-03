@@ -11,7 +11,8 @@ cbuffer Params : register(b0)
     float2 deskSize;    // desktop size in pixels (after rotation)
     float4 cursorRect;  // x, y, w, h in desktop pixels; w == 0 hides the pointer
     int    taps;        // supersampling taps per axis when downscaling (1..4)
-    float3 pad;
+    int    linearInput; // 1: the desktop is linear scRGB (HDR) and must be encoded to sRGB first
+    float2 pad;
 };
 
 Texture2D<float4> desk     : register(t0);
@@ -33,6 +34,11 @@ float3 Tap(float2 p)
 
     float2 t = float2(dot(rot.xy, d), dot(rot.zw, d)) + rotOfs;
     float3 c = desk.SampleLevel(smp, t, 0).rgb;
+    if (linearInput != 0)
+    {
+        c = saturate(c);    // SDR white and below; brighter HDR highlights clip
+        c = c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    }
 
     if (cursorRect.z > 0.0)
     {

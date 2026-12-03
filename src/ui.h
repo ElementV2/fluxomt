@@ -5,11 +5,15 @@
 // rows on rounded panels, pop-up menus, switches, sliders, capsule buttons, a title bar with the
 // three window buttons. One typeface throughout: SF Pro when the machine has it, otherwise the
 // Inter font embedded in the executable.
+//
+// Every control can be reached with Tab and used with the keyboard, is exposed to screen readers
+// (Microsoft Active Accessibility), and the colours follow Windows' high-contrast themes.
 #pragma once
 #include "common.h"
 
 #include <d2d1.h>
 #include <dwrite_3.h>
+#include <oleacc.h>
 #include <functional>
 #include <memory>
 
@@ -34,8 +38,9 @@ struct Rect {
 
 struct Theme {
     bool dark = true;
+    bool highContrast = false;
     Color window, group, groupBorder, separator, text, secondary, tertiary;
-    Color accent, red, green, yellow, control, controlBorder, hover, field, fieldBorder;
+    Color accent, onAccent, red, green, yellow, control, controlBorder, hover, field, fieldBorder;
     Color track, knob, menu, menuBorder;
     COLORREF windowBorder = 0;
 };
@@ -52,6 +57,15 @@ enum class Align { Left, Center, Right };
 bool Init();            // factories, typeface, theme. False when Direct2D is unavailable.
 int  Run();             // message loop of the application
 void RepaintAll();
+int  ModalDepth();      // number of modal windows currently open
+
+// Keeps every window of the application (current and future, menus included) out of screen
+// captures, or lets them back in. Returns false when Windows cannot exclude them (before
+// Windows 10 2004): they are then shown as a black rectangle in captures instead.
+bool ExcludeFromCapture(bool exclude);
+
+// Drops mouse clicks queued while the interface was busy, so they do not act twice.
+void FlushMouseInput(HWND hwnd);
 
 // ------------------------------------------------------------------ drawing
 
@@ -74,13 +88,16 @@ public:
 
     // Plain text, vertically centred in `r`. Wraps when `wrap`, otherwise truncates with an ellipsis.
     void text(const std::wstring& s, const Rect& r, const Font& f, Color c, Align align = Align::Left, bool wrap = false);
-    // Text with <b>bold</b> and <i>italic</i> runs, wrapped, top aligned.
+    // Text with <b>bold</b> and <i>italic</i> runs, wrapped, top aligned. Use Escape() on any
+    // text inserted into the markup that does not come from the program itself.
     void rich(const std::wstring& markup, const Rect& r, const Font& f, Color c);
 };
 
 float TextWidth(const std::wstring& s, const Font& f);
 float TextHeight(const std::wstring& s, const Font& f, float width);            // wrapped
 float RichHeight(const std::wstring& markup, const Font& f, float width);
+std::wstring Escape(const std::wstring& text);                                  // literal text inside markup
+std::wstring StripMarkup(const std::wstring& markup);                           // what a screen reader reads
 
 // ------------------------------------------------------------------ controls
 
@@ -91,21 +108,33 @@ struct Control {
     bool  enabled = true, visible = true;
     bool  hovered = false, pressed = false, focused = false;
     View* view = nullptr;
+    std::wstring accName;           // what a screen reader announces (usually the row's label)
 
     virtual ~Control() = default;
     virtual void paint(Canvas&) {}
     virtual bool interactive() const { return false; }
     virtual bool focusable() const { return false; }
     virtual Rect hitRect() const { return r; }
+    virtual Rect focusRect() const { return r; }
+    virtual float focusRadius() const { return 6.0f; }
     virtual void press(float, float) {}
     virtual void drag(float, float) {}
     virtual void release(float, float, bool /*inside*/) {}
     virtual void doubleClick(float x, float y) { press(x, y); }
     virtual void wheel(int /*delta*/) {}
-    virtual void key(WPARAM /*vk*/, bool /*ctrl*/, bool /*shift*/) {}
+    virtual bool key(WPARAM /*vk*/, bool /*ctrl*/, bool /*shift*/) { return false; }   // true when handled
     virtual void character(wchar_t) {}
+    virtual void activate() {}                  // Space, Enter, or a screen reader's default action
     virtual void focusChanged() {}
     virtual bool tick() { return false; }       // animation frame; true while still animating
+    virtual bool wantsTextInput() const { return false; }
+
+    // accessibility
+    virtual DWORD accRole() const { return 0; }             // 0 = not exposed
+    virtual std::wstring accValue() const { return {}; }
+    virtual DWORD accState() const;
+    virtual std::wstring accAction() const { return {}; }
+
     void repaint();
 };
 
@@ -115,8 +144,10 @@ struct Label : Control {
     Align align = Align::Left;
     bool  wrap = false;
     bool  secondary = false;        // dimmer ink
-    Color* tint = nullptr;          // optional explicit colour (points into the theme)
     void paint(Canvas& c) override;
+    DWORD accRole() const override { return text.empty() ? 0 : ROLE_SYSTEM_STATICTEXT; }
+    // a label given a name (a statistic, a level) is read as "name: value"
+    std::wstring accValue() const override { return accName.empty() ? L"" : text; }
 };
 
 // A rounded panel; `separators` are the y positions of the hairlines between its rows.
@@ -141,9 +172,17 @@ struct PopUp : Control {
     void select(int index);
     void fit();                             // recompute the width from the current label
     bool interactive() const override { return true; }
+    bool focusable() const override { return true; }
     void paint(Canvas& c) override;
-    void press(float, float) override;
+    void press(float, float) override { openMenu(); }
+    void activate() override { openMenu(); }
+    bool key(WPARAM vk, bool, bool) override;
+    DWORD accRole() const override { return ROLE_SYSTEM_COMBOBOX; }
+    std::wstring accValue() const override { return current >= 0 && current < (int)items.size() ? items[current] : L""; }
+    std::wstring accAction() const override { return L"Ouvrir"; }
     bool open = false;
+private:
+    void openMenu();
 };
 
 struct Switch : Control {
@@ -152,34 +191,55 @@ struct Switch : Control {
     std::function<void(bool)> toggled;
     void set(bool value) { on = value; t = value ? 1.0f : 0.0f; }
     bool interactive() const override { return true; }
+    bool focusable() const override { return true; }
+    float focusRadius() const override { return r.h * 0.5f; }
     void paint(Canvas& c) override;
-    void release(float, float, bool inside) override;
+    void release(float, float, bool inside) override { if (inside) activate(); }
+    void activate() override;
     bool tick() override;
+    DWORD accRole() const override { return ROLE_SYSTEM_CHECKBUTTON; }
+    DWORD accState() const override;
+    std::wstring accAction() const override { return L"Basculer"; }
 };
 
 struct CheckBox : Control {
     std::wstring text;
     bool on = false;
     bool interactive() const override { return true; }
+    bool focusable() const override { return true; }
+    Rect focusRect() const override { return { r.x + 1, r.cy() - 7, 14, 14 }; }
+    float focusRadius() const override { return 3.5f; }
     void paint(Canvas& c) override;
-    void release(float, float, bool inside) override { if (inside) { on = !on; repaint(); } }
+    void release(float, float, bool inside) override { if (inside) activate(); }
+    void activate() override { on = !on; repaint(); }
+    DWORD accRole() const override { return ROLE_SYSTEM_CHECKBUTTON; }
+    DWORD accState() const override;
+    std::wstring accAction() const override { return L"Cocher"; }
 };
 
 struct Slider : Control {
     int max = 100, value = 0;
     int snap = -1;                          // optional detent, also the double-click target
     std::function<void(int)> changed;       // every value change
-    std::function<void()> released;         // end of a drag, wheel step or double-click
+    std::function<void()> released;         // end of a drag, wheel step, key press or double-click
+    std::function<std::wstring(int)> valueText;     // for screen readers
     void set(int v);
     bool interactive() const override { return true; }
+    bool focusable() const override { return true; }
+    Rect focusRect() const override;
+    float focusRadius() const override { return 9.0f; }
     void paint(Canvas& c) override;
     void press(float x, float) override { moveTo(x); }
     void drag(float x, float) override { moveTo(x); }
     void release(float, float, bool) override { if (released) released(); }
     void doubleClick(float, float) override { if (snap >= 0) { set(snap); if (released) released(); } }
-    void wheel(int delta) override { set(value + (delta > 0 ? 10 : -10)); if (released) released(); }
+    void wheel(int delta) override;
+    bool key(WPARAM vk, bool, bool) override;
+    DWORD accRole() const override { return ROLE_SYSTEM_SLIDER; }
+    std::wstring accValue() const override { return valueText ? valueText(value) : std::to_wstring(value); }
 private:
     void moveTo(float x);
+    int wheelRest = 0;                      // touchpads send fractions of a notch
 };
 
 struct Button : Control {
@@ -190,8 +250,13 @@ struct Button : Control {
     std::function<void()> clicked;
     float naturalWidth() const;
     bool interactive() const override { return true; }
+    bool focusable() const override { return true; }
     void paint(Canvas& c) override;
-    void release(float, float, bool inside) override { if (inside && clicked) clicked(); }
+    void release(float, float, bool inside) override { if (inside) activate(); }
+    void doubleClick(float, float) override {}      // the second click of a double-click does nothing
+    void activate() override { if (clicked) clicked(); }
+    DWORD accRole() const override { return ROLE_SYSTEM_PUSHBUTTON; }
+    std::wstring accAction() const override { return L"Appuyer"; }
 };
 
 // Mute toggle: a speaker, struck out and red when the source is cut.
@@ -199,41 +264,59 @@ struct MuteButton : Control {
     bool on = false;
     std::function<void(bool)> toggled;
     bool interactive() const override { return true; }
+    bool focusable() const override { return true; }
     void paint(Canvas& c) override;
-    void release(float, float, bool inside) override;
+    void release(float, float, bool inside) override { if (inside) activate(); }
+    void doubleClick(float, float) override {}
+    void activate() override;
+    DWORD accRole() const override { return ROLE_SYSTEM_CHECKBUTTON; }
+    DWORD accState() const override;
+    std::wstring accAction() const override { return L"Basculer"; }
 };
 
-// Single-line text field with caret, selection and clipboard.
+// Single-line text field with caret, selection, clipboard and IME support.
 struct TextField : Control {
-    std::wstring text;
     size_t maxLength = 60;
     bool   numeric = false, alignRight = false;
     Font   font;
     std::function<void()> committed;        // Enter or loss of focus
+
+    const std::wstring& text() const { return text_; }
+    void setText(const std::wstring& s);    // replaces the content, keeps caret and selection valid
     bool interactive() const override { return true; }
     bool focusable() const override { return true; }
+    bool wantsTextInput() const override { return true; }
+    float focusRadius() const override { return 6.0f; }
     void paint(Canvas& c) override;
     void press(float x, float) override;
     void drag(float x, float) override;
     void doubleClick(float, float) override;
-    void key(WPARAM vk, bool ctrl, bool shift) override;
+    bool key(WPARAM vk, bool ctrl, bool shift) override;
     void character(wchar_t ch) override;
     void focusChanged() override;
+    DWORD accRole() const override { return ROLE_SYSTEM_TEXT; }
+    std::wstring accValue() const override { return text_; }
+    float caretX() const;                   // in view coordinates, for the IME window
     bool caretOn = true;
 private:
-    size_t caret = 0, anchor = 0;
-    float  scroll = 0;
+    std::wstring text_, original_;
+    size_t caret_ = 0, anchor_ = 0;
+    float  scroll_ = 0;
     size_t indexAt(float x) const;
     float  offsetOf(size_t index) const;
     void   insert(const std::wstring& s);
     void   eraseSelection();
     float  originX() const;
+    size_t prevStop(size_t i) const;        // never inside a surrogate pair
+    size_t nextStop(size_t i) const;
 };
 
 // ------------------------------------------------------------------ windows
 
 // A window without the Windows frame: rounded corners and shadow from the compositor, a title
 // bar with the close / minimise / zoom buttons on the left, dragged by its title bar.
+// The content is laid out in device-independent pixels; the window scales it to the monitor's
+// DPI and to Windows' text size, and shrinks it if the monitor is too small to show it whole.
 class View {
 public:
     static constexpr float kBar = 40.0f;
@@ -250,7 +333,7 @@ public:
     Panel*  panel(const Rect& r);
 
     void show(int cmd = SW_SHOW);
-    int  runModal();                    // blocks until endModal(); returns its code
+    int  runModal();                    // blocks until endModal(); returns its code (-1: closed / Escape)
     void endModal(int code);
     void close();
     void repaint();                     // whole window
@@ -258,15 +341,19 @@ public:
     void resize(float width, float height);
     void setTimer(UINT_PTR id, UINT ms);
     void animate();                     // start the animation clock (controls' tick())
-    void setFocus(Control* c);
+    void setFocus(Control* c, bool fromKeyboard = false);
+    Control* focused() const { return focus_; }
     HWND hwnd() const { return hwnd_; }
     float width() const { return w_; }
     float height() const { return h_; }
+    float scale() const { return scale_; }
     bool  minimized() const { return hwnd_ && IsIconic(hwnd_); }
+    const std::vector<std::unique_ptr<Control>>& controls() const { return controls_; }
+    void notifyFocus();                 // tells screen readers which control has the focus
 
     std::wstring title;
     bool showTitle = true;
-    std::function<void()> defaultAction;        // Enter
+    std::function<void()> defaultAction;        // Enter, when the focused control does not use it
     std::function<bool()> canClose;             // return false to veto
 
     static LRESULT CALLBACK Proc(HWND, UINT, WPARAM, LPARAM);
@@ -274,6 +361,7 @@ public:
 protected:
     virtual void onTimer(UINT_PTR) {}
     virtual void onClosing() {}
+    virtual void onCommand(UINT, WPARAM, LPARAM) {}     // WM_APP messages posted to the window
 
 private:
     friend struct Control;
@@ -281,16 +369,22 @@ private:
     void paint(const Rect& dirty);
     void chrome();
     void discardTarget();
+    void applyScale(const RECT* suggested);
+    void placeOverOwner();
+    void moveFocus(bool backwards);
+    void placeImeWindow();
     Control* at(float x, float y) const;
     int  lightAt(float x, float y) const;
 
     HWND  hwnd_ = nullptr;
     View* owner_ = nullptr;
     bool  main_ = false, active_ = true, hoverLights_ = false, modal_ = false, modalDone_ = false, tracking_ = false;
+    bool  keyboardFocus_ = false;
     int   pressedLight_ = -1, modalCode_ = 0;
     float w_ = 0, h_ = 0, scale_ = 1.0f;
     ID2D1HwndRenderTarget* rt_ = nullptr;
     ID2D1SolidColorBrush*  brush_ = nullptr;
+    IAccessible* acc_ = nullptr;
     std::vector<std::unique_ptr<Control>> controls_;
     Control* hover_ = nullptr;
     Control* captured_ = nullptr;
@@ -300,12 +394,19 @@ private:
 // Pop-up menu under `anchor` (view coordinates), right-aligned with it.
 void ShowMenu(View* owner, const Rect& anchor, const std::vector<std::wstring>& items, int current,
               std::function<void(int)> chosen, std::function<void()> closed);
+bool MenuOpen();
 
-// macOS-style alert: icon, bold message, explanation, buttons. Returns the index of the button.
+// macOS-style alert: icon, bold message, explanation, buttons. Returns the index of the button,
+// or -1 when dismissed with Escape or by closing it.
 int Alert(View* owner, const std::wstring& message, const std::wstring& info, const std::vector<std::wstring>& buttons,
           int primary = -1, bool* suppressed = nullptr, const std::wstring& suppressText = L"");
 
 // The application mark (same drawing as the icon), for alerts.
 void DrawAppIcon(Canvas& c, const Rect& r);
+
+// Screen-reader bridge for a view (access.cpp).
+IAccessible* CreateViewAccessible(View* view);
+void DisconnectViewAccessible(IAccessible* acc);
+LONG AccessibleChildId(View* view, const Control* control);    // 0 when not exposed
 
 } // namespace ui

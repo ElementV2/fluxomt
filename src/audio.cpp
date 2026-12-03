@@ -6,7 +6,7 @@
 //     resampler -> fader / mute (click-free ramps) -> sum -> look-ahead limiter -> OMT.
 //   * the device thread opens, closes and re-opens endpoints and follows the Windows default
 //     device. Those calls can block for a long time (Bluetooth...), so they never run on the mix
-//     thread; devices are handed over ready to use.
+//     thread; devices are handed over ready to use, and handed back to be released.
 //
 // Every sound card runs on its own crystal, so each strip is continuously re-timed to the
 // stream clock by a few ppm with a 32-tap windowed-sinc interpolator. That keeps audio and
@@ -21,6 +21,7 @@
 #include <propidl.h>
 #include <propsys.h>
 #include <avrt.h>
+#include <xmmintrin.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -30,20 +31,25 @@
 namespace {
 
 constexpr int    kRate = 48000;
-constexpr int    kBlock = 480;                 // 10 ms
+constexpr int    kBlock = 480;                  // 10 ms
 constexpr int    kBlocksPerSecond = kRate / kBlock;
+constexpr int    kMaxBurst = 25;                // blocks produced at once when catching up (250 ms)
 constexpr int    kTaps = 32;
 constexpr int    kHalf = kTaps / 2;
-constexpr int    kHist = kHalf - 1;            // frames kept behind the read position
+constexpr int    kHist = kHalf - 1;             // frames kept behind the read position
 constexpr int    kPhases = 256;
-constexpr int    kRingCap = kRate;             // 1 s
-constexpr double kTargetAhead = kBlock + 960;  // one block + 20 ms of safety
-constexpr double kMaxAhead = kTargetAhead + kRate * 0.3;   // beyond this the backlog is dropped
-constexpr float  kLimiterCeiling = 0.891f;     // -1 dBFS
-constexpr int    kLook = 96;                   // 2 ms look-ahead
+constexpr int    kRingCap = kRate * 2;          // 2 s: room for the delay, the margin and a backlog
+constexpr double kBaseAhead = kBlock + 960;     // one block + 20 ms of safety
+constexpr double kMaxMargin = 4320;             // extra safety a jittery device may earn (90 ms)
+constexpr int    kMaxDelay = kRate * 3 / 10;    // user delay, up to 300 ms
+constexpr float  kLimiterCeiling = 0.891f;      // -1 dBFS
+constexpr int    kLook = 96;                    // 2 ms look-ahead
 constexpr int    kWin = kLook + 1;
+constexpr int    kFade = 240;                   // 5 ms
+constexpr REFERENCE_TIME kDeviceBuffer = 10'000'000;   // 1 s of device buffering (100 ns units)
 // Age of the first sample of a block when it is sent: buffering + device period + limiter.
-constexpr int64_t kLatencyTicks = (int64_t)((kTargetAhead / kRate + 0.010 + (double)kLook / kRate) * kTicksPerSecond);
+// The user delay is deliberately not included: it shifts the sound and its timestamps together.
+constexpr int64_t kLatencyTicks = (int64_t)((kBaseAhead / kRate + 0.010 + (double)kLook / kRate) * kTicksPerSecond);
 
 const GUID kSubtypeFloat = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 const PROPERTYKEY kFriendlyName = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
@@ -89,12 +95,14 @@ void StoreMin(std::atomic<float>& a, float v) {
     while (v < cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
 }
 
-// A device can hand us NaN or infinity (seen with buggy drivers); one such sample would poison
-// the whole mix. Tested on the bit pattern because fast-math may drop a floating-point test.
-inline float Finite(float v) {
+// A device can hand us NaN, infinity or absurd values (seen with buggy drivers); one such sample
+// would poison the whole mix. Tested on the bit pattern because fast-math may drop a float test;
+// then bounded to ±16 (24 dB above full scale), far beyond anything legitimate.
+inline float Sane(float v) {
     uint32_t bits;
     std::memcpy(&bits, &v, sizeof(bits));
-    return (bits & 0x7F800000u) == 0x7F800000u ? 0.0f : v;
+    if ((bits & 0x7F800000u) == 0x7F800000u) return 0.0f;
+    return std::clamp(v, -16.0f, 16.0f);
 }
 
 std::wstring DeviceName(IMMDevice* dev) {
@@ -155,7 +163,7 @@ bool OpenDevice(IMMDeviceEnumerator* en, AudioKind kind, const std::wstring& id,
     wf.SubFormat = kSubtypeFloat;
     DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     if (kind == AudioKind::Output) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-    if (FAILED(c->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2'000'000, 0, &wf.Format, nullptr))) return false;
+    if (FAILED(c->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, kDeviceBuffer, 0, &wf.Format, nullptr))) return false;
     ComPtr<IAudioCaptureClient> cc;
     if (FAILED(c->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(cc.GetAddressOf())))) return false;
     if (FAILED(c->Start())) return false;
@@ -179,35 +187,39 @@ struct Source {
     std::atomic<float> peakL{ 0.0f }, peakR{ 0.0f };
     std::atomic<bool>  open{ false };
     std::atomic<bool>  lost{ false };       // set by the mix thread when the device stopped answering
+    std::atomic<int64_t> adoptedAt{ 0 };    // QPC time the mix thread took the device over
 
     // device thread -> mix thread hand-over (guarded by Impl::devMx)
     bool hasPending = false, pendingClose = false;
     OpenedDevice pending;
 
-    // mix thread only
+    // mix thread only (no allocation once constructed)
     ComPtr<IAudioClient>        client;
     ComPtr<IAudioCaptureClient> cap;
-    int nch = 0;
-    std::vector<float> cl, cr;      // fold-down coefficients per input channel
-    std::vector<float> ring;        // interleaved stereo
-    int    count = 0;               // frames stored
-    double pos = kHist;             // fractional read position
-    bool   primed = false;
-    double fillAvg = kTargetAhead;
+    int   nch = 0;
+    float cl[64] = {}, cr[64] = {};         // fold-down coefficients per input channel
+    std::vector<float> ring;                // interleaved stereo
+    int    count = 0;                       // frames stored
+    double pos = kHist;                     // fractional read position
+    bool   primed = false, fadeIn = false;
+    double fillAvg = kBaseAhead;
+    double margin = 0;                      // extra safety earned by underruns on a jittery device
+    int64_t lastPacket = -1000;             // block index of the last packet received
     float  faderCur = 1.0f, mixCur = 1.0f;
 
+    Source() : ring((size_t)kRingCap * 2, 0.0f) { ResetRing(); }
+
     void ResetRing() {
-        if (ring.size() != (size_t)kRingCap * 2) ring.assign((size_t)kRingCap * 2, 0.0f);
         std::fill(ring.begin(), ring.begin() + kHist * 2, 0.0f);
         count = kHist;
         pos = kHist;
         primed = false;
-        fillAvg = kTargetAhead;
+        fillAvg = kBaseAhead;
     }
 
     void BuildFoldDown(DWORD mask) {
-        cl.assign(nch, 0.0f);
-        cr.assign(nch, 0.0f);
+        std::fill(std::begin(cl), std::end(cl), 0.0f);
+        std::fill(std::begin(cr), std::end(cr), 0.0f);
         if (nch == 1) { cl[0] = cr[0] = 1.0f; return; }
         // No layout information (typical of multi-channel audio interfaces): the first pair is the
         // stereo signal, the other inputs are separate sources and must not bleed into it.
@@ -247,14 +259,14 @@ struct Source {
         if (!src) {
             std::memset(dst, 0, (size_t)frames * 2 * sizeof(float));
         } else if (nch == 2) {
-            std::memcpy(dst, src, (size_t)frames * 2 * sizeof(float));
+            for (int i = 0; i < frames * 2; i++) dst[i] = Sane(src[i]);
         } else if (nch == 1) {
-            for (int i = 0; i < frames; i++) { dst[2 * i] = src[i]; dst[2 * i + 1] = src[i]; }
+            for (int i = 0; i < frames; i++) { const float v = Sane(src[i]); dst[2 * i] = v; dst[2 * i + 1] = v; }
         } else {
             for (int i = 0; i < frames; i++) {
                 float l = 0.0f, r = 0.0f;
                 const float* f = src + (size_t)i * nch;
-                for (int c = 0; c < nch; c++) { l += f[c] * cl[c]; r += f[c] * cr[c]; }
+                for (int c = 0; c < nch; c++) { const float v = Sane(f[c]); l += v * cl[c]; r += v * cr[c]; }
                 dst[2 * i] = l; dst[2 * i + 1] = r;
             }
         }
@@ -262,7 +274,7 @@ struct Source {
     }
 
     // Empties the device buffer. Returns false when the device went away.
-    bool Drain() {
+    bool Drain(int64_t block) {
         for (;;) {
             UINT32 packet = 0;
             HRESULT hr = cap->GetNextPacketSize(&packet);
@@ -276,30 +288,42 @@ struct Source {
             if (hr == AUDCLNT_S_BUFFER_EMPTY) return true;
             Push((flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : reinterpret_cast<const float*>(data), (int)frames);
             cap->ReleaseBuffer(frames);
+            if (frames) lastPacket = block;
+            // samples were lost upstream: the fill level jumped, do not let the average chase it
+            if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) && primed) fillAvg = count - pos;
         }
     }
 
+    // An underrun while packets keep arriving means the device delivers in bursts larger than our
+    // safety margin: earn 10 ms more (up to 90 ms). Silence on a loopback device is not that.
+    void Underrun(int64_t block) {
+        if (block - lastPacket <= 2) margin = std::min(margin + kBlock, kMaxMargin);
+        ResetRing();
+    }
+
     // Produces one block of interleaved stereo re-timed to the stream clock. False = nothing to play.
-    bool Produce(float* out) {
+    bool Produce(float* out, double target, bool catchingUp, int64_t block) {
+        target += margin;
         double ahead = count - pos;
         if (!primed) {
-            if (ahead < kTargetAhead) return false;
-            if (ahead > kTargetAhead + 2400) pos = count - kTargetAhead;
+            if (ahead < target) return false;
+            if (ahead > target + 2400) pos = count - target;
             primed = true;
+            fadeIn = true;
             fillAvg = count - pos;
-        } else if (ahead > kMaxAhead) {
-            pos = count - kTargetAhead;     // far too much buffered: jump back to nominal latency
-            fillAvg = kTargetAhead;
+        } else if (ahead > target + kRate * 0.3) {
+            pos = count - target;           // far too much buffered: jump back to nominal latency
+            fillAvg = target;
         }
         ahead = count - pos;
-        fillAvg += (ahead - fillAvg) * 0.005;
-        const double ratio = 1.0 + std::clamp((fillAvg - kTargetAhead) / (kRate * 8.0), -0.003, 0.003);
+        if (!catchingUp) fillAvg += (ahead - fillAvg) * 0.005;     // a burst is not a trend
+        const double ratio = 1.0 + std::clamp((fillAvg - target) / (kRate * 8.0), -0.003, 0.003);
         bool ranDry = false;
         const int needed = (int)std::ceil(pos + kBlock * ratio) + kHalf + 1;
         if (needed > count) {
             // Ran dry. Normal for loopback when nothing is playing. Play out what is left, padded
-            // with silence, rather than cutting the tail of the sound.
-            if (count - pos <= kHalf) { ResetRing(); return false; }
+            // with silence and faded, rather than cutting the tail of the sound.
+            if (count - pos <= kHalf) { Underrun(block); return false; }
             Push(nullptr, needed - count);
             ranDry = true;
         }
@@ -320,10 +344,18 @@ struct Source {
                 l += s[2 * j] * c;
                 r += s[2 * j + 1] * c;
             }
-            out[2 * i] = Finite(l);
-            out[2 * i + 1] = Finite(r);
+            out[2 * i] = l;
+            out[2 * i + 1] = r;
         }
-        if (ranDry) { ResetRing(); return true; }
+        if (fadeIn) {
+            for (int i = 0; i < kFade; i++) { const float g = (float)(i + 1) / kFade; out[2 * i] *= g; out[2 * i + 1] *= g; }
+            fadeIn = false;
+        }
+        if (ranDry) {
+            for (int i = 0; i < kBlock; i++) { const float g = 1.0f - (float)i / kBlock; out[2 * i] *= g; out[2 * i + 1] *= g; }
+            Underrun(block);
+            return true;
+        }
         pos = p;
         const int adv = (int)pos - kHist;
         if (adv > 0) {
@@ -332,6 +364,15 @@ struct Source {
             pos -= adv;
         }
         return true;
+    }
+
+    // After a stall: whatever piled up in the device buffer is late; go back to nominal latency.
+    void Resync(double target) {
+        target += margin;
+        if (primed && count - pos > target) {
+            pos = count - target;
+            fillAvg = target;
+        }
     }
 };
 
@@ -381,6 +422,28 @@ struct Limiter {
     }
 };
 
+// Wakes the device thread as soon as Windows reports a device change (plugged, unplugged,
+// default changed) instead of waiting for the next poll or retry.
+class DeviceNotifier final : public IMMNotificationClient {
+public:
+    HANDLE wake = nullptr;
+    std::atomic<bool> changed{ false };
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (riid == IID_IUnknown || riid == __uuidof(IMMNotificationClient)) { *out = this; return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }     // owned by the engine, never freed by COM
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { Signal(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { Signal(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { Signal(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override { Signal(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+private:
+    void Signal() { changed = true; if (wake) SetEvent(wake); }
+};
+
 } // namespace
 
 std::vector<AudioDeviceInfo> EnumerateAudioDevices(AudioKind kind) {
@@ -420,8 +483,9 @@ struct AudioEngine::Impl {
 
     // hand-over between the device thread and the mix thread
     std::mutex devMx;
-    std::vector<OpenedDevice> graveyard;        // devices to stop and release, off the mix thread
+    std::vector<OpenedDevice> graveyard;        // devices to stop and release, on the device thread
     std::atomic<bool> anyWanted{ false };
+    std::atomic<int>  delayFrames{ 0 };
 
     std::mutex sendMx;
     omt_send_t* sender = nullptr;
@@ -430,17 +494,27 @@ struct AudioEngine::Impl {
 
     std::atomic<float> masterL{ 0.0f }, masterR{ 0.0f }, limiterMin{ 1.0f };
 
-    HANDLE stopEvent = nullptr, deviceWake = nullptr;
+    HANDLE stopMix = nullptr, stopDevice = nullptr, deviceWake = nullptr, deviceDone = nullptr;
     std::thread mixThread, deviceThread;
+    DeviceNotifier notifier;
 
     // ---------------------------------------------------------------- device thread
+
+    void Release(std::vector<OpenedDevice>& list) {
+        for (auto& d : list) {
+            if (d.client) d.client->Stop();
+            d.cap.Reset();
+            d.client.Reset();
+        }
+        list.clear();
+    }
 
     void DeviceThread() {
         SetThreadDescription(GetCurrentThread(), L"FluxOMT audio devices");
         const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
         {
             ComPtr<IMMDeviceEnumerator> en;
-            CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
+            bool registered = false;
             struct State {
                 std::wstring id = L"off";
                 std::wstring openId;
@@ -449,10 +523,24 @@ struct AudioEngine::Impl {
                 int64_t nextAttempt = 0;
             } st[kAudioStrips];
             const int64_t freq = QpcFreq();
-            HANDLE handles[2] = { stopEvent, deviceWake };
+            HANDLE handles[2] = { stopDevice, deviceWake };
+            auto backOff = [&](State& t, int64_t now) {
+                t.failures = std::min(t.failures + 1, 5);
+                t.nextAttempt = now + freq * std::min(10, 1 << (t.failures - 1));      // 1, 2, 4, 8 then every 10 s
+            };
 
             for (;;) {
                 if (WaitForMultipleObjects(2, handles, FALSE, 1000) == WAIT_OBJECT_0) break;
+
+                // the enumerator can fail at logon or after an audio service restart: retry
+                if (!en) {
+                    CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
+                    if (en) registered = SUCCEEDED(en->RegisterEndpointNotificationCallback(&notifier));
+                }
+                const int64_t now = QpcNow();
+                // a device appeared, disappeared or became the default: retry everything now
+                if (notifier.changed.exchange(false))
+                    for (auto& t : st) if (!t.opened) { t.failures = 0; t.nextAttempt = 0; }
 
                 std::vector<OpenedDevice> trash;
                 {
@@ -465,11 +553,15 @@ struct AudioEngine::Impl {
                     for (int i = 0; i < kAudioStrips; i++) want[i] = src[i].wantId;
                 }
                 bool any = false;
-                const int64_t now = QpcNow();
                 for (int i = 0; i < kAudioStrips && en; i++) {
                     Source& s = src[i];
                     State& t = st[i];
-                    if (s.lost.exchange(false)) t.opened = false;       // unplugged: reopen when it returns
+                    if (s.lost.exchange(false)) {
+                        // unplugged or invalidated: reopen when it returns. A device lost right after
+                        // being taken over is failing, not unplugged: back off instead of looping.
+                        t.opened = false;
+                        if (now - s.adoptedAt.load() < freq * 2) backOff(t, now);
+                    }
                     if (want[i] != t.id) {
                         t.id = want[i];
                         t.opened = false; t.failures = 0; t.nextAttempt = 0;
@@ -496,34 +588,44 @@ struct AudioEngine::Impl {
                         if (OpenDevice(en.Get(), s.kind, t.id, od)) {
                             t.openId = od.openId;
                             t.opened = true;
-                            t.failures = 0;
                             std::lock_guard<std::mutex> lock(devMx);
                             if (s.hasPending) trash.push_back(std::move(s.pending));
                             s.pending = std::move(od);
                             s.hasPending = true;
                             s.pendingClose = false;
                         } else {
-                            // back off: 1, 2, 4, 8 then every 10 s
-                            t.failures = std::min(t.failures + 1, 5);
-                            t.nextAttempt = now + freq * std::min(10, 1 << (t.failures - 1));
+                            backOff(t, now);
                         }
+                    } else if (t.opened && now >= t.nextAttempt + freq * 30) {
+                        t.failures = 0;     // healthy for a while: forget past failures
                     }
                 }
                 anyWanted.store(any, std::memory_order_relaxed);
-                for (auto& d : trash) {
-                    if (d.client) d.client->Stop();
-                    d.cap.Reset();
-                    d.client.Reset();
+                Release(trash);
+            }
+
+            // shutdown: the mix thread is gone; release everything it handed back, on this thread
+            {
+                std::lock_guard<std::mutex> lock(devMx);
+                for (auto& s : src) {
+                    if (s.hasPending) graveyard.push_back(std::move(s.pending));
+                    s.pending = OpenedDevice();
+                    s.hasPending = s.pendingClose = false;
                 }
             }
+            Release(graveyard);
+            if (en && registered) en->UnregisterEndpointNotificationCallback(&notifier);
         }
         if (com) CoUninitialize();
+        SetEvent(deviceDone);
     }
 
     // ---------------------------------------------------------------- mix thread
 
     void MixThread() {
         SetThreadDescription(GetCurrentThread(), L"FluxOMT audio");
+        const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        _mm_setcsr(_mm_getcsr() | 0x8040);      // flush denormals to zero: decaying tails stay cheap
         DWORD taskIndex = 0;
         HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
         if (!mmcss) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -531,25 +633,32 @@ struct AudioEngine::Impl {
         PreciseTimer timer;
         Limiter limiter;
         const int64_t freq = QpcFreq();
+        const int64_t blockQpc = freq * kBlock / kRate;
         const int64_t t0 = QpcNow();
         int64_t  n = 0;
         uint32_t seenAttach = 0;
         int64_t  tsBase = 0, tsBlock0 = 0;
         int      connections = 0;
-        std::vector<OpenedDevice> dead;     // devices dropped here, waiting to be handed to the device thread
+        bool     resync = false;
+        std::vector<OpenedDevice> dead;     // dropped here, handed to the device thread for release
+        dead.reserve(kAudioStrips * 2);
+        std::vector<float> planar((size_t)kMaxBurst * kBlock * 2);
         float tmp[kBlock * 2];
         float mixL[kBlock], mixR[kBlock];
-        float planar[kBlock * 2];
 
         for (;;) {
             // split so the product cannot overflow, whatever the uptime
             const int64_t target = t0 + (n / kBlocksPerSecond) * freq + (n % kBlocksPerSecond) * kBlock * freq / kRate;
-            if (!timer.WaitUntil(target, stopEvent)) break;
+            if (!timer.WaitUntil(target, stopMix)) break;
             const int64_t now = QpcNow();
             if (now - target > freq / 4) {      // long stall: resynchronise, never burst
                 n += (now - target) * kRate / freq / kBlock;
+                resync = true;
                 continue;
             }
+            // a short delay is caught up in one go, as a single larger frame
+            const int blocks = 1 + (int)std::min<int64_t>(kMaxBurst - 1, std::max<int64_t>(0, (now - target) / blockQpc));
+            const bool catchingUp = blocks > 1;
 
             // --- adopt or drop devices prepared by the device thread (never blocks)
             if (devMx.try_lock()) {
@@ -568,7 +677,9 @@ struct AudioEngine::Impl {
                         s.nch = s.pending.nch;
                         s.BuildFoldDown(s.pending.mask);
                         s.ResetRing();
-                        s.pending = OpenedDevice();
+                        s.margin = 0;
+                        s.pending.openId.clear();
+                        s.adoptedAt = now;
                         s.open = true;
                     }
                     s.hasPending = false;
@@ -580,12 +691,11 @@ struct AudioEngine::Impl {
                 devMx.unlock();
             }
 
-            // --- capture + mix
-            std::memset(mixL, 0, sizeof(mixL));
-            std::memset(mixR, 0, sizeof(mixR));
+            // --- capture
+            const double baseTarget = kBaseAhead + delayFrames.load(std::memory_order_relaxed);
             for (auto& s : src) {
                 if (!s.client) continue;
-                if (!s.Drain()) {
+                if (!s.Drain(n)) {
                     // unplugged or invalidated: let the device thread dispose of it and retry
                     OpenedDevice old;
                     old.client = std::move(s.client);
@@ -596,34 +706,47 @@ struct AudioEngine::Impl {
                     SetEvent(deviceWake);
                     continue;
                 }
-                const float g1 = s.gain.load(std::memory_order_relaxed);
-                const float m1 = s.muted.load(std::memory_order_relaxed) ? 0.0f : 1.0f;
-                if (!s.Produce(tmp)) { s.faderCur = g1; s.mixCur = m1; continue; }
-                const float g0 = s.faderCur, m0 = s.mixCur;
-                float pl = 0.0f, pr = 0.0f;
-                for (int i = 0; i < kBlock; i++) {
-                    const float t = (float)(i + 1) / kBlock;
-                    const float gf = g0 + (g1 - g0) * t;
-                    const float gm = m0 + (m1 - m0) * t;
-                    const float l = tmp[2 * i] * gf, r = tmp[2 * i + 1] * gf;
-                    pl = std::max(pl, std::fabs(l));
-                    pr = std::max(pr, std::fabs(r));
-                    mixL[i] += l * gm;
-                    mixR[i] += r * gm;
-                }
-                s.faderCur = g1; s.mixCur = m1;
-                StoreMax(s.peakL, pl);
-                StoreMax(s.peakR, pr);
+                if (resync) s.Resync(baseTarget);
             }
+            resync = false;
 
+            // --- mix, block by block
             float ml = 0.0f, mr = 0.0f, lim = 1.0f;
-            for (int i = 0; i < kBlock; i++) {
-                float l = mixL[i], r = mixR[i];
-                lim = std::min(lim, limiter.Process(l, r));
-                planar[i] = l;
-                planar[kBlock + i] = r;
-                ml = std::max(ml, std::fabs(l));
-                mr = std::max(mr, std::fabs(r));
+            const int total = blocks * kBlock;
+            for (int b = 0; b < blocks; b++) {
+                std::memset(mixL, 0, sizeof(mixL));
+                std::memset(mixR, 0, sizeof(mixR));
+                for (auto& s : src) {
+                    if (!s.client) continue;
+                    const float g1 = s.gain.load(std::memory_order_relaxed);
+                    const float m1 = s.muted.load(std::memory_order_relaxed) ? 0.0f : 1.0f;
+                    if (!s.Produce(tmp, baseTarget, catchingUp, n + b)) { s.faderCur = g1; s.mixCur = m1; continue; }
+                    const float g0 = s.faderCur, m0 = s.mixCur;
+                    float pl = 0.0f, pr = 0.0f;
+                    for (int i = 0; i < kBlock; i++) {
+                        const float t = (float)(i + 1) / kBlock;
+                        const float gf = g0 + (g1 - g0) * t;
+                        const float gm = m0 + (m1 - m0) * t;
+                        const float l = tmp[2 * i] * gf, r = tmp[2 * i + 1] * gf;
+                        pl = std::max(pl, std::fabs(l));
+                        pr = std::max(pr, std::fabs(r));
+                        mixL[i] += l * gm;
+                        mixR[i] += r * gm;
+                    }
+                    s.faderCur = g1; s.mixCur = m1;
+                    StoreMax(s.peakL, pl);
+                    StoreMax(s.peakR, pr);
+                }
+                float* outL = planar.data() + (size_t)b * kBlock;
+                float* outR = planar.data() + total + (size_t)b * kBlock;
+                for (int i = 0; i < kBlock; i++) {
+                    float l = std::clamp(mixL[i], -64.0f, 64.0f), r = std::clamp(mixR[i], -64.0f, 64.0f);
+                    lim = std::min(lim, limiter.Process(l, r));
+                    outL[i] = l;
+                    outR[i] = r;
+                    ml = std::max(ml, std::fabs(l));
+                    mr = std::max(mr, std::fabs(r));
+                }
             }
             StoreMax(masterL, ml);
             StoreMax(masterR, mr);
@@ -640,7 +763,7 @@ struct AudioEngine::Impl {
                         if (tsBase < 0) tsBase = 0;
                         connections = 0;
                     }
-                    if (n % 10 == 0 || connections == 0) connections = omt_send_connections(sender);
+                    if (n % 10 < blocks || connections == 0) connections = omt_send_connections(sender);
                     if (connections > 0) {
                         OMTMediaFrame f{};
                         f.Type = OMTFrameType_Audio;
@@ -648,28 +771,31 @@ struct AudioEngine::Impl {
                         f.Codec = OMTCodec_FPA1;
                         f.SampleRate = kRate;
                         f.Channels = 2;
-                        f.SamplesPerChannel = kBlock;
-                        f.Data = planar;
-                        f.DataLength = sizeof(planar);
+                        f.SamplesPerChannel = total;
+                        f.Data = planar.data();
+                        f.DataLength = total * 2 * (int)sizeof(float);
                         omt_send(sender, &f);
                     }
                 }
             }
-            n++;
+            n += blocks;
         }
-        // hand everything still open to whoever cleans up after both threads have stopped
-        std::lock_guard<std::mutex> lock(devMx);
-        for (auto& s : src) {
-            if (s.client) {
-                OpenedDevice old;
-                old.client = std::move(s.client);
-                old.cap = std::move(s.cap);
-                graveyard.push_back(std::move(old));
+        // hand everything still open back for release on the device thread
+        {
+            std::lock_guard<std::mutex> lock(devMx);
+            for (auto& s : src) {
+                if (s.client) {
+                    OpenedDevice old;
+                    old.client = std::move(s.client);
+                    old.cap = std::move(s.cap);
+                    graveyard.push_back(std::move(old));
+                }
+                s.open = false;
             }
-            s.open = false;
+            for (auto& d : dead) graveyard.push_back(std::move(d));
         }
-        for (auto& d : dead) graveyard.push_back(std::move(d));
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+        if (com) CoUninitialize();
     }
 };
 
@@ -678,43 +804,44 @@ AudioEngine::AudioEngine() : d_(new Impl()) {
 }
 AudioEngine::~AudioEngine() {
     Stop();
-    delete d_;
+    delete d_;      // null when the device thread had to be abandoned (see Stop)
 }
 
 bool AudioEngine::Start() {
-    if (d_->mixThread.joinable()) return true;
+    if (!d_ || d_->mixThread.joinable()) return true;
     InitSinc();
-    d_->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    d_->stopMix = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    d_->stopDevice = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     d_->deviceWake = CreateEventW(nullptr, FALSE, TRUE, nullptr);
-    d_->deviceThread = std::thread([this] { d_->DeviceThread(); });
-    d_->mixThread = std::thread([this] { d_->MixThread(); });
+    d_->deviceDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    d_->notifier.wake = d_->deviceWake;
+    d_->deviceThread = std::thread([d = d_] { d->DeviceThread(); });
+    d_->mixThread = std::thread([d = d_] { d->MixThread(); });
     return true;
 }
 
 void AudioEngine::Stop() {
-    if (!d_->mixThread.joinable()) return;
-    SetEvent(d_->stopEvent);
+    if (!d_ || !d_->mixThread.joinable()) return;
+    // the mix thread first: it hands its devices back; then the device thread releases them
+    SetEvent(d_->stopMix);
     d_->mixThread.join();
+    SetEvent(d_->stopDevice);
+    // A device can block the device thread inside a driver call for a long time (a Bluetooth
+    // headset reconnecting). Never hang the application on it: after 3 s, abandon the thread
+    // and its state rather than freeing memory it may still touch.
+    if (WaitForSingleObject(d_->deviceDone, 3000) != WAIT_OBJECT_0) {
+        d_->deviceThread.detach();
+        d_ = nullptr;
+        return;
+    }
     d_->deviceThread.join();
-    // both threads are gone: release what is left (COM is initialised on the caller's thread)
-    for (auto& s : d_->src) {
-        if (s.hasPending) d_->graveyard.push_back(std::move(s.pending));
-        s.pending = OpenedDevice();
-        s.hasPending = s.pendingClose = false;
-    }
-    for (auto& dev : d_->graveyard) {
-        if (dev.client) dev.client->Stop();
-        dev.cap.Reset();
-        dev.client.Reset();
-    }
-    d_->graveyard.clear();
-    CloseHandle(d_->stopEvent);
-    CloseHandle(d_->deviceWake);
-    d_->stopEvent = d_->deviceWake = nullptr;
+    for (HANDLE h : { d_->stopMix, d_->stopDevice, d_->deviceWake, d_->deviceDone }) CloseHandle(h);
+    d_->stopMix = d_->stopDevice = d_->deviceWake = d_->deviceDone = nullptr;
+    d_->notifier.wake = nullptr;
 }
 
 void AudioEngine::SetDevice(int strip, const std::wstring& id) {
-    if (strip < 0 || strip >= kAudioStrips) return;
+    if (!d_ || strip < 0 || strip >= kAudioStrips) return;
     {
         std::lock_guard<std::mutex> lock(d_->cfgMx);
         d_->src[strip].wantId = id;
@@ -722,34 +849,41 @@ void AudioEngine::SetDevice(int strip, const std::wstring& id) {
     if (d_->deviceWake) SetEvent(d_->deviceWake);
 }
 void AudioEngine::SetGain(int strip, float linear) {
-    if (strip >= 0 && strip < kAudioStrips) d_->src[strip].gain = linear;
+    if (d_ && strip >= 0 && strip < kAudioStrips) d_->src[strip].gain = linear;
 }
 void AudioEngine::SetMuted(int strip, bool muted) {
-    if (strip >= 0 && strip < kAudioStrips) d_->src[strip].muted = muted;
+    if (d_ && strip >= 0 && strip < kAudioStrips) d_->src[strip].muted = muted;
+}
+void AudioEngine::SetDelay(int ms) {
+    if (d_) d_->delayFrames = std::clamp(ms * kRate / 1000, 0, kMaxDelay);
 }
 
 void AudioEngine::Attach(void* sender, int64_t originQpc) {
+    if (!d_) return;
     std::lock_guard<std::mutex> lock(d_->sendMx);
     d_->sender = static_cast<omt_send_t*>(sender);
     d_->origin = originQpc;
     d_->attachGen++;
 }
 void AudioEngine::Detach() {
+    if (!d_) return;
     std::lock_guard<std::mutex> lock(d_->sendMx);
     d_->sender = nullptr;
 }
 
 void AudioEngine::ReadStripPeak(int strip, float& left, float& right) {
     left = right = 0.0f;
-    if (strip < 0 || strip >= kAudioStrips) return;
+    if (!d_ || strip < 0 || strip >= kAudioStrips) return;
     left = d_->src[strip].peakL.exchange(0.0f);
     right = d_->src[strip].peakR.exchange(0.0f);
 }
 void AudioEngine::ReadMasterPeak(float& left, float& right) {
+    left = right = 0.0f;
+    if (!d_) return;
     left = d_->masterL.exchange(0.0f);
     right = d_->masterR.exchange(0.0f);
 }
-float AudioEngine::ReadLimiterGain() { return d_->limiterMin.exchange(1.0f); }
+float AudioEngine::ReadLimiterGain() { return d_ ? d_->limiterMin.exchange(1.0f) : 1.0f; }
 bool AudioEngine::StripOpen(int strip) const {
-    return strip >= 0 && strip < kAudioStrips && d_->src[strip].open.load();
+    return d_ && strip >= 0 && strip < kAudioStrips && d_->src[strip].open.load();
 }

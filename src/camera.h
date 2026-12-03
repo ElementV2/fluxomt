@@ -11,8 +11,14 @@ struct CameraInfo {
 };
 std::vector<CameraInfo> EnumerateCameras();     // needs COM on the calling thread
 
-// Pixel layouts the VMX encoder accepts directly.
-enum class PixFmt { UYVY, YUY2, NV12, YV12, I420, BGRX };     // YV12 = planes Y,V,U ; I420 = planes Y,U,V
+// Pixel layouts the VMX encoder accepts directly. YV12 = planes Y,V,U ; I420 = planes Y,U,V.
+enum class PixFmt { UYVY, YUY2, NV12, YV12, I420, BGRX };
+
+struct CameraFrame {
+    int width = 0, height = 0, stride = 0;
+    PixFmt fmt = PixFmt::YUY2;
+    int colorSpace = 0;         // 601 or 709; 0 = decide from the height
+};
 
 class CameraCapture {
 public:
@@ -20,20 +26,24 @@ public:
     ~CameraCapture();
 
     // Opens the device and starts streaming, preferring its largest mode that reaches the
-    // requested frame rate. Must be called (and closed) on a COM thread.
+    // requested frame rate. Only ids of devices currently enumerated are accepted.
+    // Open and Close may block for a while: call them from a worker thread with COM initialised.
     bool Open(const std::wstring& id, int fpsN, int fpsD);
     void Close();
     bool IsOpen() const;
 
+    // When false, frames are counted but not copied (nobody is watching).
+    void SetWanted(bool wanted);
+
     // Swaps the newest frame into `buf` (tightly packed rows) when one arrived since the last call.
-    bool Latest(std::vector<uint8_t>& buf, int& width, int& height, int& stride, PixFmt& fmt);
+    bool Latest(std::vector<uint8_t>& buf, CameraFrame& frame);
 
     // QPC time of the last frame delivered by the device (0 if none yet).
     int64_t LastFrameTime() const;
 
     // Diagnostics: the step of Open() that failed, and the format in use once open.
-    const std::wstring& Error() const;
-    void Format(int& width, int& height, PixFmt& fmt) const;
+    std::wstring Error() const;
+    CameraFrame Format() const;
 
 private:
     struct Impl;
