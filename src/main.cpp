@@ -1,69 +1,36 @@
-// FluxOMT - user interface and application glue.
-//
-// The whole panel is drawn with Direct2D in a single typeface (Bahnschrift, the DIN face that
-// ships with Windows): square geometry, hairline rules, no stock controls except two borderless
-// text fields. Drop-down lists are our own popup so they match the rest pixel for pixel.
+// FluxOMT - main window and application glue. The interface is built from the controls in ui.h
+// (Direct2D / DirectWrite, no UI framework); the engines are in video.cpp, audio.cpp, camera.cpp.
 #include "common.h"
 #include "audio.h"
+#include "camera.h"
+#include "obs.h"
+#include "ui.h"
 #include "video.h"
 #include "libomt.h"
 
 #include <objbase.h>
-#include <commctrl.h>
-#include <d2d1.h>
-#include <dwmapi.h>
-#include <dwrite_1.h>
 #include <mmsystem.h>
 #include <shlobj.h>
-#include <windowsx.h>
 #include <algorithm>
 #include <cmath>
-#include <cwchar>
+#include <cstdio>
 
 namespace {
 
-// ------------------------------------------------------------------ design
+using ui::Font;
+using ui::Rect;
+using ui::Weight;
 
-const wchar_t* const kFont = L"Bahnschrift";
+constexpr float kFaderMinDb = -48.0f, kSilenceDb = -100.0f;
+constexpr int   kFaderSteps = 600;                 // 0.1 dB per step, 0 = silence
+constexpr int   kFaderUnity = 480;                 // 0 dB
+constexpr UINT_PTR kMeterTimer = 1, kStatsTimer = 2, kStartupTimer = 3;
 
-constexpr uint32_t kBg = 0x0A0A0A, kRaise = 0x161616, kLine = 0x262626, kLineHi = 0x3D3D3D;
-constexpr uint32_t kText = 0xF2F2F2, kSub = 0x8C8C8C, kFaint = 0x555555, kOff = 0x1C1C1C;
-constexpr uint32_t kWhite = 0xFFFFFF, kBlack = 0x000000, kLive = 0xE10600, kLiveHi = 0xFF2A1F;
-constexpr uint32_t kGreen = 0x2BD46B, kAmber = 0xF5B800, kRed = 0xFF3B30;
-constexpr uint32_t kGreenDim = 0x12301F, kAmberDim = 0x3A2E0A, kRedDim = 0x3A1512;
-
-constexpr D2D1_COLOR_F Rgb(uint32_t c, float a = 1.0f) {
-    return D2D1_COLOR_F{ ((c >> 16) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, (c & 0xFF) / 255.0f, a };
-}
-constexpr COLORREF Gdi(uint32_t c) { return RGB((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF); }
-
-// layout grid (device independent pixels)
-constexpr float kW = 980.0f, kH = 548.0f;
-constexpr float kL0 = 24.0f, kL1 = 484.0f, kValX = 164.0f;     // left column, value column
-constexpr float kDivider = 508.0f;
-constexpr float kR0 = 532.0f, kR1 = 956.0f;                     // right column
-constexpr float kHeader = 52.0f, kRowH = 38.0f, kRows0 = 92.0f, kStripH = 88.0f;
-constexpr int   kSegments = 64;
-constexpr float kMeterX0 = kR0 + 40.0f, kMeterX1 = kMeterX0 + kSegments * 5.0f;
-constexpr float kFaderMinDb = -48.0f, kFaderMaxDb = 12.0f, kSilenceDb = -100.0f;
-constexpr float kItemH = 30.0f;
-constexpr int   kMaxVisibleItems = 12;
-
-float RowY(int i) { return kRows0 + i * kRowH; }
-float StripTop(int i) { return kRows0 + i * kStripH; }
-D2D1_RECT_F MuteRect(int i) { const float t = StripTop(i); return { kR0, t + 46, kR0 + 28, t + 74 }; }
-D2D1_RECT_F FaderHit(int i) { const float t = StripTop(i); return { kMeterX0 - 8, t + 61, kMeterX1 + 8, t + 80 }; }
-const D2D1_RECT_F kStartRect = { kL0, 336, kL1, 388 };
-const D2D1_RECT_F kCursorOn = { kValX, RowY(5) + 8, kValX + 84, RowY(5) + 30 };
-const D2D1_RECT_F kCursorOff = { kValX + 84, RowY(5) + 8, kValX + 168, RowY(5) + 30 };
-bool In(const D2D1_RECT_F& r, float x, float y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
-
-enum : int { IDC_NAME = 100, IDC_MBPS };
-enum : UINT_PTR { kTimerMeters = 1, kTimerStats = 2 };
-enum : UINT { kMsgAutoStart = WM_APP + 1 };
-enum SelId { SelDisplay, SelRes, SelFps, SelRate, SelDev0, SelCount = SelDev0 + kAudioStrips };
-
-const wchar_t* const kStripNames[kAudioStrips] = { L"SON DU PC", L"SON DU PC 2", L"MICRO", L"MICRO 2" };
+// window geometry, in device-independent pixels
+constexpr float kW = 910.0f, kH = 592.0f;
+constexpr float kLeft = 20.0f, kLeftW = 410.0f, kRight = 450.0f, kRightW = 440.0f;
+constexpr float kTop = 66.0f, kRow = 40.0f, kStateTop = 348.0f, kStateRow = 30.0f, kStrip = 80.0f;
+constexpr float kBarY = 546.0f;
 
 struct FpsOption { const wchar_t* label; int n, d; };
 const FpsOption kFps[] = {
@@ -77,93 +44,25 @@ const ResOption kRes[] = {
 };
 const wchar_t* const kRates[] = { L"Économique", L"Standard", L"Élevé", L"Maximum", L"Personnalisé" };
 constexpr int kRateCustom = 4;
-
-struct Style { IDWriteTextFormat* f = nullptr; float track = 0.0f; bool tabular = false; };
-
-struct Select {
-    D2D1_RECT_F r{};
-    std::vector<std::wstring> items;
-    int sel = 0;
-};
-
-struct Strip {
-    std::wstring devId;
-    std::vector<std::wstring> ids;
-    float gainDb = 0.0f;
-    bool  muted = false;
-    float level[2] = { kSilenceDb, kSilenceDb };
-    float hold[2] = { kSilenceDb, kSilenceDb };
-    int64_t holdAt[2] = {};
-};
-
-struct Popup {
-    HWND hwnd = nullptr;
-    ID2D1HwndRenderTarget* rt = nullptr;
-    ID2D1SolidColorBrush* brush = nullptr;
-    int owner = -1, hover = -1, scroll = 0, rows = 0;
-    bool closing = false;
-};
-
-struct App {
-    HINSTANCE inst = nullptr;
-    HWND  hwnd = nullptr;
-    float scale = 1.0f;
-    HFONT font = nullptr;
-    HBRUSH bgBrush = nullptr;
-
-    ID2D1Factory* d2d = nullptr;
-    IDWriteFactory* dw = nullptr;
-    ID2D1HwndRenderTarget* rt = nullptr;
-    ID2D1SolidColorBrush* brush = nullptr;
-    IDWriteTypography* tabular = nullptr;
-    IDWriteInlineObject* ellipsis = nullptr;
-    Style sBrand, sCaps, sBody, sNum, sSmall, sBig, sButton;
-
-    HWND hName = nullptr, hMbps = nullptr;
-    Select sel[SelCount];
-    Popup pop;
-
-    std::vector<DisplayInfo> displays;
-    std::wstring displayName;
-    bool cursor = true;
-    int  customMbps = 200;
-
-    Strip strips[kAudioStrips];
-    float master[2] = { kSilenceDb, kSilenceDb }, masterHold[2] = { kSilenceDb, kSilenceDb };
-    int64_t masterHoldAt[2] = {};
-    float limiterDb = 0.0f;
-
-    AudioEngine audio;
-    VideoEngine video;
-    omt_send_t* sender = nullptr;
-    bool live = false;
-    bool showInCapture = false;     // --show-in-capture: leave this window visible in the stream
-    int64_t liveSince = 0;
-    std::wstring address;
-
-    uint64_t lastFrames = 0, lastBytes = 0;
-    int64_t  lastStatsAt = 0;
-    double   fps = 0.0, mbps = 0.0;
-
-    int  dragStrip = -1;
-    int  hoverSel = -1, hoverMute = -1;
-    bool hoverStart = false, pressStart = false;
-    bool dirty = true;
-    int64_t lastMeterAt = 0;
-} g;
-
-// the render target currently being drawn to (main window or popup)
-ID2D1RenderTarget* R = nullptr;
-ID2D1SolidColorBrush* B = nullptr;
-
-// ------------------------------------------------------------------ helpers
-
-int Px(float dip) { return (int)std::lround(dip * g.scale); }
+const wchar_t* const kStripNames[kAudioStrips] = { L"Son du PC", L"Son du PC 2", L"Micro", L"Micro 2" };
 
 float DbToLinear(float db) { return db <= kSilenceDb + 1.0f ? 0.0f : std::pow(10.0f, db / 20.0f); }
 float LinearToDb(float v) { return v <= 1e-5f ? kSilenceDb : 20.0f * std::log10(v); }
-float FaderPos(float db) { return db <= kFaderMinDb ? 0.0f : std::clamp((db - kFaderMinDb) / (kFaderMaxDb - kFaderMinDb), 0.0f, 1.0f); }
-float FaderDb(float pos) { return pos <= 0.012f ? kSilenceDb : kFaderMinDb + std::clamp(pos, 0.0f, 1.0f) * (kFaderMaxDb - kFaderMinDb); }
+float FaderToDb(int v) { return v <= 0 ? kSilenceDb : kFaderMinDb + v / 10.0f; }
+int   DbToFader(float db) { return db < kFaderMinDb ? 0 : std::clamp((int)std::lround((db - kFaderMinDb) * 10.0f), 1, kFaderSteps); }
+
+// French number formatting: decimal comma.
+std::wstring Fr(double v, int decimals) {
+    wchar_t buf[48];
+    swprintf_s(buf, L"%.*f", decimals, v);
+    std::wstring s = buf;
+    std::replace(s.begin(), s.end(), L'.', L',');
+    return s;
+}
+std::wstring DbText(float db) {
+    if (db <= kSilenceDb + 1.0f) return L"−∞ dB";
+    return (db > 0.05f ? L"+" : db < -0.05f ? L"−" : L"") + Fr(std::fabs(db), 1) + L" dB";
+}
 
 std::string Utf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -179,15 +78,13 @@ std::wstring Wide(const char* s) {
     MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n);
     return w;
 }
-std::wstring WindowText(HWND h) {
-    const int n = GetWindowTextLengthW(h);
-    std::wstring s(n, L'\0');
-    if (n) GetWindowTextW(h, s.data(), n + 1);
+std::wstring Trim(std::wstring s) {
+    while (!s.empty() && s.back() == L' ') s.pop_back();
+    while (!s.empty() && s.front() == L' ') s.erase(s.begin());
     return s;
 }
-void Repaint() { InvalidateRect(g.hwnd, nullptr, FALSE); }
 
-// ------------------------------------------------------------------ settings
+// ------------------------------------------------------------------ settings (ini in %APPDATA%)
 
 std::wstring IniPath() {
     static std::wstring path;
@@ -201,922 +98,772 @@ std::wstring IniPath() {
     CoTaskMemFree(appdata);
     return path;
 }
-std::wstring IniGet(const wchar_t* sec, const wchar_t* key, const wchar_t* def) {
-    wchar_t buf[1024];
-    GetPrivateProfileStringW(sec, key, def, buf, ARRAYSIZE(buf), IniPath().c_str());
+std::wstring IniGet(const wchar_t* section, const std::wstring& key, const wchar_t* fallback) {
+    wchar_t buf[2048];
+    GetPrivateProfileStringW(section, key.c_str(), fallback, buf, ARRAYSIZE(buf), IniPath().c_str());
     return buf;
 }
-int IniGetInt(const wchar_t* sec, const wchar_t* key, int def) {
-    return (int)GetPrivateProfileIntW(sec, key, def, IniPath().c_str());
+int IniInt(const wchar_t* section, const std::wstring& key, int fallback) {
+    return (int)GetPrivateProfileIntW(section, key.c_str(), fallback, IniPath().c_str());
 }
-void IniSet(const wchar_t* sec, const wchar_t* key, const std::wstring& v) {
-    WritePrivateProfileStringW(sec, key, v.c_str(), IniPath().c_str());
+void IniSet(const wchar_t* section, const std::wstring& key, const std::wstring& value) {
+    WritePrivateProfileStringW(section, key.c_str(), value.c_str(), IniPath().c_str());
 }
-
-void SaveSettings() {
-    IniSet(L"video", L"name", WindowText(g.hName));
-    IniSet(L"video", L"display", g.displayName);
-    IniSet(L"video", L"resolution", std::to_wstring(g.sel[SelRes].sel));
-    IniSet(L"video", L"fps", std::to_wstring(g.sel[SelFps].sel));
-    IniSet(L"video", L"rate", std::to_wstring(g.sel[SelRate].sel));
-    IniSet(L"video", L"customMbps", std::to_wstring(g.customMbps));
-    IniSet(L"video", L"cursor", g.cursor ? L"1" : L"0");
-    for (int i = 0; i < kAudioStrips; i++) {
-        const std::wstring n = std::to_wstring(i);
-        IniSet(L"audio", (L"device" + n).c_str(), g.strips[i].devId.empty() ? L"default" : g.strips[i].devId);
-        IniSet(L"audio", (L"gain" + n).c_str(), std::to_wstring((int)std::lround(g.strips[i].gainDb * 10.0f)));
-        IniSet(L"audio", (L"mute" + n).c_str(), g.strips[i].muted ? L"1" : L"0");
+// Earlier builds stored paths with doubled backslashes.
+std::wstring Unescape(const std::wstring& s) {
+    std::wstring out;
+    for (size_t i = 0; i < s.size(); i++) {
+        out += s[i];
+        if (s[i] == L'\\' && i + 1 < s.size() && s[i + 1] == L'\\') i++;
     }
+    return out;
 }
 
-// ------------------------------------------------------------------ bitrate presets
+// ------------------------------------------------------------------ controls specific to this window
 
-int CurrentOutputHeight() {
-    const int r = g.sel[SelRes].sel;
-    if (r > 0 && r < (int)ARRAYSIZE(kRes)) return kRes[r].h;
-    for (const auto& d : g.displays)
-        if (d.deviceName == g.displayName) return d.height;
-    return g.displays.empty() ? 1080 : g.displays[0].height;
-}
-double CurrentFps() {
-    const int i = std::clamp(g.sel[SelFps].sel, 0, (int)ARRAYSIZE(kFps) - 1);
-    return (double)kFps[i].n / kFps[i].d;
-}
-// Targets follow the Open Media Transport quality tiers (defined at 60 fps), scaled to the frame rate.
-double PresetMbps(int preset) {
-    static const struct { int h; double lq, sq, hq; } table[] = {
-        { 4320, 400, 600, 1200 }, { 2160, 200, 300, 600 }, { 1440, 120, 300, 450 },
-        { 1080, 86, 200, 260 },   { 720, 45, 68, 136 },    { 0, 24, 36, 72 },
-    };
-    const int h = CurrentOutputHeight();
-    double v = 260;
-    for (const auto& row : table) {
-        if (h >= row.h) {
-            v = preset == 0 ? row.lq : preset == 1 ? row.sq : preset == 2 ? row.hq : row.hq * 2.0;
-            break;
+// Stereo level meter: two thin capsules with peak hold, green / yellow / red zones.
+struct Meter : ui::Control {
+    bool  active = true;
+    float level[2] = { kSilenceDb, kSilenceDb };
+    float hold[2] = { kSilenceDb, kSilenceDb };
+    int64_t holdAt[2] = { 0, 0 };
+
+    // Feeds one peak reading (linear) per channel; returns true when the picture changed.
+    bool feed(float left, float right, float dt, int64_t nowMs) {
+        const float in[2] = { left, right };
+        bool changed = false;
+        for (int c = 0; c < 2; c++) {
+            const float db = LinearToDb(in[c]);
+            const float lv = std::max(kSilenceDb, std::max(db, level[c] - 36.0f * dt));
+            float hd = hold[c];
+            if (db >= hd) { hd = db; holdAt[c] = nowMs; }
+            else if (nowMs - holdAt[c] > 1500) hd = std::max(kSilenceDb, hd - 36.0f * dt);
+            if (std::fabs(lv - level[c]) > 0.05f || std::fabs(hd - hold[c]) > 0.05f)
+                changed = changed || lv > -61.0f || level[c] > -61.0f || hd > -61.0f;
+            level[c] = lv;
+            hold[c] = hd;
         }
-    }
-    return v * CurrentFps() / 60.0;
-}
-void UpdateRateField() {
-    const int preset = g.sel[SelRate].sel;
-    if (preset != kRateCustom) SetWindowTextW(g.hMbps, std::to_wstring((int)std::lround(PresetMbps(preset))).c_str());
-    else SetWindowTextW(g.hMbps, std::to_wstring(g.customMbps).c_str());
-    EnableWindow(g.hMbps, preset == kRateCustom && !g.live);
-}
-
-// ------------------------------------------------------------------ lists
-
-void FillDisplays() {
-    g.displays = EnumerateDisplays();
-    Select& s = g.sel[SelDisplay];
-    s.items.clear();
-    s.sel = 0;
-    for (size_t i = 0; i < g.displays.size(); i++) {
-        s.items.push_back(g.displays[i].label);
-        if (g.displays[i].deviceName == g.displayName) s.sel = (int)i;
-    }
-    if (!g.displays.empty()) g.displayName = g.displays[s.sel].deviceName;
-}
-
-void FillDevices(int i) {
-    Strip& st = g.strips[i];
-    Select& s = g.sel[SelDev0 + i];
-    const AudioKind kind = StripKind(i);
-    const auto devices = EnumerateAudioDevices(kind);
-    const std::wstring def = DefaultAudioDeviceName(kind);
-    s.items.clear();
-    st.ids.clear();
-    st.ids.push_back(L"off");
-    s.items.push_back(L"Désactivé");
-    st.ids.push_back(L"");
-    s.items.push_back(def.empty() ? L"Par défaut" : L"Par défaut  —  " + def);
-    for (const auto& d : devices) {
-        st.ids.push_back(d.id);
-        s.items.push_back(d.name);
-    }
-    s.sel = -1;
-    for (size_t k = 0; k < st.ids.size(); k++)
-        if (st.ids[k] == st.devId) { s.sel = (int)k; break; }
-    if (s.sel < 0) {
-        st.ids.push_back(st.devId);
-        s.items.push_back(L"Périphérique déconnecté");
-        s.sel = (int)st.ids.size() - 1;
-    }
-}
-
-bool SelectEnabled(int id) { return id >= SelDev0 || !g.live; }
-
-void OnSelect(int id, int index) {
-    Select& s = g.sel[id];
-    if (index < 0 || index >= (int)s.items.size()) return;
-    s.sel = index;
-    if (id == SelDisplay) {
-        if (index < (int)g.displays.size()) g.displayName = g.displays[index].deviceName;
-    } else if (id >= SelDev0) {
-        const int i = id - SelDev0;
-        g.strips[i].devId = g.strips[i].ids[index];
-        g.audio.SetDevice(i, g.strips[i].devId);
-    }
-    UpdateRateField();
-    SaveSettings();
-    Repaint();
-}
-
-// ------------------------------------------------------------------ stream control
-
-void StopStream() {
-    if (!g.live) return;
-    g.audio.Detach();
-    g.video.Stop();
-    if (g.sender) omt_send_destroy(g.sender);
-    g.sender = nullptr;
-    g.live = false;
-    g.address.clear();
-    g.fps = g.mbps = 0.0;
-    SetThreadExecutionState(ES_CONTINUOUS);
-    SetWindowDisplayAffinity(g.hwnd, WDA_NONE);
-    EnableWindow(g.hName, TRUE);
-    UpdateRateField();
-    g.dirty = true;
-}
-
-void StartStream() {
-    if (g.live) return;
-    std::wstring name = WindowText(g.hName);
-    while (!name.empty() && name.back() == L' ') name.pop_back();
-    if (name.empty()) { name = L"FluxOMT"; SetWindowTextW(g.hName, name.c_str()); }
-
-    VideoConfig cfg;
-    cfg.displayName = g.displayName;
-    const int r = std::clamp(g.sel[SelRes].sel, 0, (int)ARRAYSIZE(kRes) - 1);
-    cfg.outW = kRes[r].w; cfg.outH = kRes[r].h;
-    const int f = std::clamp(g.sel[SelFps].sel, 0, (int)ARRAYSIZE(kFps) - 1);
-    cfg.fpsN = kFps[f].n; cfg.fpsD = kFps[f].d;
-    const int preset = g.sel[SelRate].sel;
-    if (preset == kRateCustom) {
-        g.customMbps = std::clamp(_wtoi(WindowText(g.hMbps).c_str()), 5, 4000);
-        cfg.mbps = g.customMbps;
-        cfg.minQuality = 40;
-    } else {
-        cfg.mbps = PresetMbps(preset);
-        cfg.dcShift = preset == 0 ? 3 : 0;
-    }
-    cfg.cursor = g.cursor;
-    SaveSettings();
-
-    g.sender = omt_send_create(Utf8(name).c_str(), OMTQuality_High);
-    if (!g.sender) {
-        MessageBoxW(g.hwnd, L"Impossible de créer l'émetteur OMT.\nVérifiez que les ports 6400 à 6600 sont libres.", L"FluxOMT", MB_ICONERROR);
-        return;
-    }
-    OMTSenderInfo info{};
-    strcpy_s(info.ProductName, "FluxOMT");
-    strcpy_s(info.Manufacturer, "FluxOMT");
-    strcpy_s(info.Version, "1.0.0");
-    omt_send_setsenderinformation(g.sender, &info);
-
-    const int64_t origin = QpcNow() + QpcFreq() / 20;
-    std::wstring error;
-    if (!g.video.Start(g.sender, cfg, origin, error)) {
-        omt_send_destroy(g.sender);
-        g.sender = nullptr;
-        MessageBoxW(g.hwnd, error.c_str(), L"FluxOMT", MB_ICONERROR);
-        return;
-    }
-    g.audio.Attach(g.sender, origin);
-
-    char addr[OMT_MAX_STRING_LENGTH] = {};
-    omt_send_getaddress(g.sender, addr, sizeof(addr));
-    g.address = Wide(addr);
-
-    g.live = true;
-    g.liveSince = QpcNow();
-    g.lastFrames = g.lastBytes = 0;
-    g.lastStatsAt = QpcNow();
-    g.fps = g.mbps = 0.0;
-    // Keep the PC awake, and keep this window out of the picture so its meters never show up
-    // in the stream nor wake the encoder on an otherwise still desktop.
-    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
-    if (!g.showInCapture) SetWindowDisplayAffinity(g.hwnd, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */);
-    EnableWindow(g.hName, FALSE);
-    UpdateRateField();
-    g.dirty = true;
-}
-
-// ------------------------------------------------------------------ drawing primitives
-
-void Fill(const D2D1_RECT_F& r, uint32_t color, float alpha = 1.0f) {
-    B->SetColor(Rgb(color, alpha));
-    R->FillRectangle(r, B);
-}
-void Frame(const D2D1_RECT_F& r, uint32_t color) {
-    Fill({ r.left, r.top, r.right, r.top + 1 }, color);
-    Fill({ r.left, r.bottom - 1, r.right, r.bottom }, color);
-    Fill({ r.left, r.top, r.left + 1, r.bottom }, color);
-    Fill({ r.right - 1, r.top, r.right, r.bottom }, color);
-}
-void HLine(float x0, float x1, float y, uint32_t color = kLine) { Fill({ x0, y, x1, y + 1 }, color); }
-void VLine(float x, float y0, float y1, uint32_t color = kLine) { Fill({ x, y0, x + 1, y1 }, color); }
-
-void Text(const std::wstring& s, const D2D1_RECT_F& r, const Style& st, uint32_t color,
-          DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING, float alpha = 1.0f) {
-    if (!st.f || s.empty() || r.right <= r.left) return;
-    ComPtr<IDWriteTextLayout> layout;
-    if (FAILED(g.dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), st.f, r.right - r.left, r.bottom - r.top, &layout))) return;
-    const DWRITE_TEXT_RANGE all = { 0, (UINT32)s.size() };
-    layout->SetTextAlignment(align);
-    if (st.track != 0.0f) {
-        ComPtr<IDWriteTextLayout1> l1;
-        if (SUCCEEDED(layout.As(&l1))) l1->SetCharacterSpacing(0.0f, st.track, 0.0f, all);
-    }
-    if (st.tabular && g.tabular) layout->SetTypography(g.tabular, all);
-    if (g.ellipsis) {
-        const DWRITE_TRIMMING trim = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-        layout->SetTrimming(&trim, g.ellipsis);
-    }
-    B->SetColor(Rgb(color, alpha));
-    R->DrawTextLayout({ r.left, r.top }, layout.Get(), B, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-}
-
-void Chevron(float cx, float cy, uint32_t color) {
-    R->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    B->SetColor(Rgb(color));
-    R->DrawLine({ cx - 4.0f, cy - 2.0f }, { cx, cy + 2.0f }, B, 1.3f);
-    R->DrawLine({ cx, cy + 2.0f }, { cx + 4.0f, cy - 2.0f }, B, 1.3f);
-    R->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-}
-
-void DrawSelect(int id) {
-    const Select& s = g.sel[id];
-    const bool enabled = SelectEnabled(id);
-    const bool open = g.pop.hwnd && g.pop.owner == id;
-    if (enabled && (g.hoverSel == id || open)) Fill({ s.r.left - 8, s.r.top + 1, s.r.right, s.r.bottom }, kRaise);
-    const std::wstring label = s.sel >= 0 && s.sel < (int)s.items.size() ? s.items[s.sel] : L"—";
-    const bool off = id >= SelDev0 && g.strips[id - SelDev0].devId == L"off";
-    Text(label, { s.r.left, s.r.top, s.r.right - 26, s.r.bottom }, g.sBody, !enabled ? kFaint : off ? kSub : kText);
-    if (enabled) Chevron(s.r.right - 12, (s.r.top + s.r.bottom) * 0.5f, open ? kText : kSub);
-}
-
-// Segmented LED-style meter: 64 cells over 60 dB, with a peak-hold cell.
-void Meter(float y0, float y1, float db, float holdDb, bool active) {
-    const float step = 60.0f / kSegments;
-    const int holdCell = holdDb > -59.5f ? std::clamp((int)((holdDb + 60.0f) / step), 0, kSegments - 1) : -1;
-    for (int k = 0; k < kSegments; k++) {
-        const float lower = -60.0f + k * step;
-        const int zone = lower >= -9.0f ? 2 : lower >= -20.0f ? 1 : 0;
-        const uint32_t lit[3] = { kGreen, kAmber, kRed };
-        const uint32_t dim[3] = { kGreenDim, kAmberDim, kRedDim };
-        const bool on = active && (db > lower || k == holdCell);
-        const float x = kMeterX0 + k * 5.0f;
-        Fill({ x, y0, x + 4.0f, y1 }, on ? lit[zone] : active ? dim[zone] : kOff);
-    }
-}
-
-// French number formatting: decimal comma.
-std::wstring Fr(const wchar_t* text) {
-    std::wstring s = text;
-    std::replace(s.begin(), s.end(), L'.', L',');
-    return s;
-}
-
-std::wstring DbText(float db) {
-    if (db <= kSilenceDb + 1.0f) return L"−∞ dB";
-    wchar_t buf[32];
-    swprintf_s(buf, L"%s%.1f dB", db > 0.05f ? L"+" : db < -0.05f ? L"−" : L"", std::fabs(db));
-    return Fr(buf);
-}
-
-// ------------------------------------------------------------------ main paint
-
-bool EnsureTarget() {
-    if (g.rt) return true;
-    RECT rc;
-    GetClientRect(g.hwnd, &rc);
-    const float dpi = 96.0f * g.scale;
-    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpi, dpi);
-    if (FAILED(g.d2d->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(g.hwnd,
-            D2D1::SizeU(rc.right - rc.left, rc.bottom - rc.top)), &g.rt))) return false;
-    g.rt->CreateSolidColorBrush(Rgb(kText), &g.brush);
-    return true;
-}
-void DiscardTarget() {
-    if (g.brush) { g.brush->Release(); g.brush = nullptr; }
-    if (g.rt) { g.rt->Release(); g.rt = nullptr; }
-}
-
-void Paint() {
-    if (!EnsureTarget()) return;
-    R = g.rt; B = g.brush;
-    R->BeginDraw();
-    R->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);      // everything is a crisp rectangle
-    R->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    R->Clear(Rgb(kBg));
-
-    // ---- header
-    Text(L"FLUXOMT", { kL0, 0, 200, kHeader }, g.sBrand, kText);
-    Text(g.live && !g.address.empty() ? g.address : L"Émetteur Open Media Transport",
-         { 150, 1, 720, kHeader }, g.sBody, kSub);
-    {
-        const D2D1_RECT_F tally = { kR1 - 172, 14, kR1, 38 };
-        if (g.live) {
-            Fill(tally, kLive);
-            const int64_t sec = (QpcNow() - g.liveSince) / QpcFreq();
-            wchar_t buf[48];
-            swprintf_s(buf, L"EN DIRECT   %02lld:%02lld:%02lld", sec / 3600, (sec / 60) % 60, sec % 60);
-            Text(buf, tally, { g.sCaps.f, g.sCaps.track, true }, kWhite, DWRITE_TEXT_ALIGNMENT_CENTER);
-        } else {
-            Frame(tally, kLineHi);
-            Text(L"HORS LIGNE", tally, g.sCaps, kSub, DWRITE_TEXT_ALIGNMENT_CENTER);
-        }
-    }
-    HLine(0, kW, kHeader);
-    VLine(kDivider, kHeader + 1, kH);
-
-    // ---- video
-    Text(L"VIDÉO", { kL0, 64, kL1, 88 }, g.sCaps, kText);
-    const wchar_t* labels[6] = { L"NOM DU FLUX", L"ÉCRAN", L"RÉSOLUTION", L"IMAGES / S", L"DÉBIT", L"CURSEUR" };
-    for (int i = 0; i < 6; i++) {
-        HLine(kL0, kL1, RowY(i));
-        Text(labels[i], { kL0, RowY(i), kValX - 8, RowY(i) + kRowH }, g.sCaps, kSub);
-    }
-    HLine(kL0, kL1, RowY(6));
-    for (int id = SelDisplay; id <= SelRate; id++) DrawSelect(id);
-    {
-        const float y = RowY(4);
-        const bool custom = g.sel[SelRate].sel == kRateCustom && !g.live;
-        if (custom) Frame({ 356, y + 7, 418, y + 31 }, kLineHi);
-        Text(L"Mb/s", { 426, y, kL1, y + kRowH }, g.sBody, kSub);
-    }
-    {
-        const float a = g.live ? 0.35f : 1.0f;
-        const D2D1_RECT_F& on = g.cursor ? kCursorOn : kCursorOff;
-        const D2D1_RECT_F& off = g.cursor ? kCursorOff : kCursorOn;
-        Fill(on, kWhite, a);
-        Frame(off, kLine);
-        Text(L"AFFICHÉ", kCursorOn, g.sCaps, g.cursor ? kBlack : kSub, DWRITE_TEXT_ALIGNMENT_CENTER);
-        Text(L"MASQUÉ", kCursorOff, g.sCaps, g.cursor ? kSub : kBlack, DWRITE_TEXT_ALIGNMENT_CENTER);
+        return changed;
     }
 
-    // ---- start / stop
-    {
-        const uint32_t c = g.live ? (g.hoverStart ? kLiveHi : kLive) : (g.hoverStart ? 0xD6D6D6 : kWhite);
-        Fill(kStartRect, c, g.pressStart ? 0.8f : 1.0f);
-        Text(g.live ? L"ARRÊTER LE FLUX" : L"DÉMARRER LE FLUX", kStartRect, g.sButton, g.live ? kWhite : kBlack,
-             DWRITE_TEXT_ALIGNMENT_CENTER);
-    }
-
-    // ---- stream state
-    Text(L"ÉTAT DU FLUX", { kL0, 400, kL1, 424 }, g.sCaps, kText);
-    {
-        std::wstring v[6] = { L"—", L"—", L"—", L"—", L"—", L"—" };
-        if (g.live) {
-            wchar_t buf[64];
-            swprintf_s(buf, L"%.2f", g.fps); v[0] = Fr(buf);
-            swprintf_s(buf, L"%.0f Mb/s", g.mbps); v[1] = buf;
-            swprintf_s(buf, L"%.1f ms", g.video.stats.encodeMicros.load() / 1000.0); v[2] = Fr(buf);
-            v[3] = std::to_wstring(omt_send_connections(g.sender));
-            v[4] = std::to_wstring(g.video.stats.framesDropped.load() + g.video.stats.ticksLate.load());
-            const int w = g.video.stats.width.load(), h = g.video.stats.height.load();
-            if (w > 0) { swprintf_s(buf, L"%d × %d", w, h); v[5] = buf; }
-        }
-        const wchar_t* caps[6] = { L"IMAGES / S", L"DÉBIT", L"ENCODAGE", L"CONNEXIONS", L"IMAGES PERDUES", L"SORTIE" };
-        const float cw = (kL1 - kL0) / 3.0f;
-        for (int i = 0; i < 6; i++) {
-            const float x = kL0 + (i % 3) * cw, y = 428.0f + (i / 3) * 56.0f;
-            if (i % 3 == 0) HLine(kL0, kL1, y);
-            Text(caps[i], { x, y + 8, x + cw - 8, y + 24 }, g.sCaps, kSub);
-            Text(v[i], { x, y + 24, x + cw - 8, y + 52 }, g.sBig, g.live ? kText : kFaint);
-        }
-    }
-
-    // ---- audio
-    Text(L"AUDIO", { kR0, 64, kR1, 88 }, g.sCaps, kText);
-    Text(L"48 KHZ   STÉRÉO   LIMITEUR −1 DBFS", { kR0 + 80, 64, kR1, 88 }, g.sCaps, kFaint, DWRITE_TEXT_ALIGNMENT_TRAILING);
-    for (int i = 0; i < kAudioStrips; i++) {
-        const Strip& s = g.strips[i];
-        const float t = StripTop(i);
-        const bool enabled = s.devId != L"off";
-        const bool active = enabled && g.audio.StripOpen(i) && !s.muted;
-        HLine(kR0, kR1, t);
-        Text(kStripNames[i], { kR0, t + 6, kR0 + 108, t + 38 }, g.sCaps, enabled ? kText : kFaint);
-        DrawSelect(SelDev0 + i);
-
-        const D2D1_RECT_F mr = MuteRect(i);
-        if (s.muted) Fill(mr, kLive);
-        else { if (g.hoverMute == i) Fill(mr, kRaise); Frame(mr, enabled ? kLineHi : kLine); }
-        Text(L"M", mr, g.sCaps, s.muted ? kWhite : enabled ? kText : kFaint, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-        Meter(t + 46, t + 52, s.level[0], s.hold[0], active);
-        Meter(t + 55, t + 61, s.level[1], s.hold[1], active);
-
-        const float cy = t + 70;
-        const float tx = std::round(kMeterX0 + (kMeterX1 - kMeterX0 - 1) * FaderPos(s.gainDb));
-        const float zx = std::round(kMeterX0 + (kMeterX1 - kMeterX0 - 1) * FaderPos(0.0f));
-        Fill({ kMeterX0, cy, kMeterX1 - 1, cy + 1 }, kLineHi);
-        if (enabled) Fill({ kMeterX0, cy, tx, cy + 1 }, kText);
-        Fill({ zx, cy - 4, zx + 1, cy + 5 }, kFaint);
-        Fill({ tx - 3, cy - 7, tx + 3, cy + 8 }, enabled ? kWhite : kFaint);
-
-        Text(DbText(s.gainDb), { kMeterX1, t + 46, kR1, t + 74 }, g.sNum, enabled ? kText : kFaint, DWRITE_TEXT_ALIGNMENT_TRAILING);
-    }
-    {
-        const float t = StripTop(kAudioStrips);
-        HLine(kR0, kR1, t);
-        Text(L"MIX", { kR0, t + 10, kR0 + 36, t + 34 }, g.sCaps, kText);
-        Meter(t + 14, t + 20, g.master[0], g.masterHold[0], true);
-        Meter(t + 23, t + 29, g.master[1], g.masterHold[1], true);
-        const bool limiting = g.limiterDb < -0.3f;
-        wchar_t buf[32];
-        swprintf_s(buf, L"LIM −%.1f", std::fabs(g.limiterDb));
-        Text(limiting ? Fr(buf) : L"LIM", { kMeterX1, t + 10, kR1, t + 34 }, { g.sCaps.f, g.sCaps.track, true },
-             limiting ? kAmber : kFaint, DWRITE_TEXT_ALIGNMENT_TRAILING);
-        const int marks[] = { -60, -50, -40, -30, -20, -9, 0 };
-        for (int m : marks) {
-            const float x = kMeterX0 + (kMeterX1 - kMeterX0 - 1) * ((m + 60) / 60.0f);
-            Fill({ std::round(x), t + 33, std::round(x) + 1, t + 37 }, kFaint);
-            swprintf_s(buf, L"%d", m);
-            Text(buf, { x - 20, t + 38, x + 21, t + 54 }, g.sSmall, kSub, DWRITE_TEXT_ALIGNMENT_CENTER);
-        }
-    }
-
-    if (R->EndDraw() == D2DERR_RECREATE_TARGET) DiscardTarget();
-}
-
-// ------------------------------------------------------------------ popup list
-
-void ClosePopup() {
-    Popup& p = g.pop;
-    if (!p.hwnd) return;
-    p.closing = true;
-    HWND h = p.hwnd;
-    p.hwnd = nullptr;
-    if (GetCapture() == h) ReleaseCapture();
-    if (p.brush) { p.brush->Release(); p.brush = nullptr; }
-    if (p.rt) { p.rt->Release(); p.rt = nullptr; }
-    DestroyWindow(h);
-    p.owner = -1;
-    p.closing = false;
-    Repaint();
-}
-
-int PopupHit(int xPx, int yPx) {
-    const Popup& p = g.pop;
-    RECT rc;
-    GetClientRect(p.hwnd, &rc);
-    if (xPx < 0 || yPx < 0 || xPx >= rc.right || yPx >= rc.bottom) return -1;
-    const int row = (int)((yPx / g.scale - 1.0f) / kItemH);
-    const int idx = p.scroll + row;
-    return row >= 0 && row < p.rows && idx < (int)g.sel[p.owner].items.size() ? idx : -1;
-}
-
-void PaintPopup() {
-    Popup& p = g.pop;
-    RECT rc;
-    GetClientRect(p.hwnd, &rc);
-    if (!p.rt) {
-        const float dpi = 96.0f * g.scale;
-        const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpi, dpi);
-        if (FAILED(g.d2d->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(p.hwnd,
-                D2D1::SizeU(rc.right, rc.bottom)), &p.rt))) return;
-        p.rt->CreateSolidColorBrush(Rgb(kText), &p.brush);
-    }
-    R = p.rt; B = p.brush;
-    const float w = rc.right / g.scale, h = rc.bottom / g.scale;
-    R->BeginDraw();
-    R->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-    R->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    R->Clear(Rgb(0x111111));
-    const Select& s = g.sel[p.owner];
-    for (int row = 0; row < p.rows; row++) {
-        const int idx = p.scroll + row;
-        if (idx >= (int)s.items.size()) break;
-        const float y = 1.0f + row * kItemH;
-        const bool hot = idx == p.hover;
-        if (hot) Fill({ 1, y, w - 1, y + kItemH }, kWhite);
-        if (idx == s.sel) Fill({ 10, y + kItemH / 2 - 2, 14, y + kItemH / 2 + 2 }, hot ? kBlack : kText);
-        Text(s.items[idx], { 24, y, w - 12, y + kItemH }, g.sBody, hot ? kBlack : kText);
-    }
-    if ((int)s.items.size() > p.rows) {     // scroll position
-        const float track = h - 2.0f, len = track * p.rows / s.items.size();
-        const float top = 1.0f + (track - len) * p.scroll / (float)(s.items.size() - p.rows);
-        Fill({ w - 4, top, w - 2, top + len }, kFaint);
-    }
-    Frame({ 0, 0, w, h }, kLineHi);
-    if (R->EndDraw() == D2DERR_RECREATE_TARGET) {
-        p.brush->Release(); p.brush = nullptr;
-        p.rt->Release(); p.rt = nullptr;
-    }
-}
-
-LRESULT CALLBACK PopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    Popup& p = g.pop;
-    switch (msg) {
-    case WM_MOUSEACTIVATE:
-        return MA_NOACTIVATE;
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        BeginPaint(hwnd, &ps);
-        if (p.hwnd == hwnd) PaintPopup();
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
-    case WM_MOUSEMOVE: {
-        if (p.hwnd != hwnd) break;
-        const int idx = PopupHit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        if (idx != p.hover) { p.hover = idx; InvalidateRect(hwnd, nullptr, FALSE); }
-        return 0;
-    }
-    case WM_LBUTTONDOWN:
-    case WM_RBUTTONDOWN: {
-        if (p.hwnd != hwnd) break;
-        const int idx = msg == WM_LBUTTONDOWN ? PopupHit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)) : -1;
-        const int owner = p.owner;
-        ClosePopup();
-        if (idx >= 0) OnSelect(owner, idx);
-        return 0;
-    }
-    case WM_MOUSEWHEEL: {
-        if (p.hwnd != hwnd) break;
-        const int count = (int)g.sel[p.owner].items.size();
-        const int next = std::clamp(p.scroll + (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? -2 : 2), 0, std::max(0, count - p.rows));
-        if (next != p.scroll) { p.scroll = next; InvalidateRect(hwnd, nullptr, FALSE); }
-        return 0;
-    }
-    case WM_CAPTURECHANGED:
-        if (p.hwnd == hwnd && !p.closing) ClosePopup();
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-void OpenPopup(int id) {
-    ClosePopup();
-    if (id == SelDisplay) FillDisplays();
-    if (id >= SelDev0) FillDevices(id - SelDev0);
-    const Select& s = g.sel[id];
-    if (s.items.empty()) return;
-    Popup& p = g.pop;
-    p.owner = id;
-    p.hover = s.sel;
-    p.rows = std::min((int)s.items.size(), kMaxVisibleItems);
-    p.scroll = std::clamp(s.sel - p.rows / 2, 0, (int)s.items.size() - p.rows);
-
-    // wide enough to show every entry in full
-    float widest = 0.0f;
-    for (const auto& item : s.items) {
-        ComPtr<IDWriteTextLayout> layout;
-        DWRITE_TEXT_METRICS tm{};
-        if (SUCCEEDED(g.dw->CreateTextLayout(item.c_str(), (UINT32)item.size(), g.sBody.f, 4000.0f, kItemH, &layout)) &&
-            SUCCEEDED(layout->GetMetrics(&tm)))
-            widest = std::max(widest, tm.widthIncludingTrailingWhitespace);
-    }
-    const int w = Px(std::clamp(widest + 48.0f, std::max(s.r.right - s.r.left + 8.0f, 200.0f), 640.0f));
-    const int h = Px(p.rows * kItemH + 2.0f);
-    POINT pt = { Px(s.r.left - 8.0f), Px(s.r.bottom) };
-    ClientToScreen(g.hwnd, &pt);
-    MONITORINFO mi{ sizeof(mi) };
-    if (GetMonitorInfoW(MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
-        if (pt.y + h > mi.rcWork.bottom) {
-            POINT top = { 0, Px(s.r.top) };
-            ClientToScreen(g.hwnd, &top);
-            pt.y = top.y - h;
-        }
-        if (pt.x + w > mi.rcWork.right) pt.x = mi.rcWork.right - w;
-    }
-    p.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"FluxOMTPopup", L"", WS_POPUP,
-                             pt.x, pt.y, w, h, g.hwnd, nullptr, g.inst, nullptr);
-    if (!p.hwnd) { p.owner = -1; return; }
-    const int square = 1;   // DWMWCP_DONOTROUND
-    DwmSetWindowAttribute(p.hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &square, sizeof(square));
-    if (g.live && !g.showInCapture) SetWindowDisplayAffinity(p.hwnd, 0x00000011);
-    ShowWindow(p.hwnd, SW_SHOWNOACTIVATE);
-    SetCapture(p.hwnd);
-    Repaint();
-}
-
-// ------------------------------------------------------------------ meters & stats
-
-void Ballistics(float peakLinear, float& level, float& hold, int64_t& holdAt, float dt, int64_t now) {
-    const float db = LinearToDb(peakLinear);
-    const float before = level, holdBefore = hold;
-    level = std::max(db, level - 36.0f * dt);
-    if (level < kSilenceDb) level = kSilenceDb;
-    if (db >= hold) { hold = db; holdAt = now; }
-    else if (now - holdAt > QpcFreq() * 3 / 2) hold = std::max(kSilenceDb, hold - 36.0f * dt);
-    if (std::fabs(level - before) > 0.05f || std::fabs(hold - holdBefore) > 0.05f) {
-        if (level > -61.0f || before > -61.0f || hold > -61.0f) g.dirty = true;
-    }
-}
-
-void UpdateMeters() {
-    const int64_t now = QpcNow();
-    const float dt = g.lastMeterAt ? std::min(0.25f, (float)(now - g.lastMeterAt) / QpcFreq()) : 0.033f;
-    g.lastMeterAt = now;
-    for (int i = 0; i < kAudioStrips; i++) {
-        float l, r;
-        g.audio.ReadStripPeak(i, l, r);
-        Strip& s = g.strips[i];
-        Ballistics(l, s.level[0], s.hold[0], s.holdAt[0], dt, now);
-        Ballistics(r, s.level[1], s.hold[1], s.holdAt[1], dt, now);
-    }
-    float l, r;
-    g.audio.ReadMasterPeak(l, r);
-    Ballistics(l, g.master[0], g.masterHold[0], g.masterHoldAt[0], dt, now);
-    Ballistics(r, g.master[1], g.masterHold[1], g.masterHoldAt[1], dt, now);
-    const float lim = LinearToDb(g.audio.ReadLimiterGain());
-    const float before = g.limiterDb;
-    g.limiterDb = std::min(lim, std::min(0.0f, g.limiterDb + 12.0f * dt));
-    if (std::fabs(before - g.limiterDb) > 0.05f) g.dirty = true;
-}
-
-void UpdateStats() {
-    if (!g.live) return;
-    const int64_t now = QpcNow();
-    const double dt = (double)(now - g.lastStatsAt) / QpcFreq();
-    if (dt < 0.2) return;
-    const uint64_t frames = g.video.stats.framesSent.load(), bytes = g.video.stats.bytesSent.load();
-    g.fps = (double)(frames - g.lastFrames) / dt;
-    g.mbps = (double)(bytes - g.lastBytes) * 8.0 / dt / 1'000'000.0;
-    g.lastFrames = frames; g.lastBytes = bytes; g.lastStatsAt = now;
-    g.dirty = true;
-}
-
-// ------------------------------------------------------------------ window
-
-void Layout() {
-    if (g.font) DeleteObject(g.font);
-    g.font = CreateFontW(-Px(14.0f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, kFont);
-    SendMessageW(g.hName, WM_SETFONT, (WPARAM)g.font, TRUE);
-    SendMessageW(g.hMbps, WM_SETFONT, (WPARAM)g.font, TRUE);
-    SetWindowPos(g.hName, nullptr, Px(kValX), Px(RowY(0) + 10), Px(kL1 - kValX), Px(19), SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(g.hMbps, nullptr, Px(362), Px(RowY(4) + 10), Px(50), Px(19), SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-void InitSelectRects() {
-    g.sel[SelDisplay].r = { kValX, RowY(1), kL1, RowY(1) + kRowH };
-    g.sel[SelRes].r     = { kValX, RowY(2), kL1, RowY(2) + kRowH };
-    g.sel[SelFps].r     = { kValX, RowY(3), kL1, RowY(3) + kRowH };
-    g.sel[SelRate].r    = { kValX, RowY(4), 344,  RowY(4) + kRowH };
-    for (int i = 0; i < kAudioStrips; i++) {
-        const float t = StripTop(i);
-        g.sel[SelDev0 + i].r = { kR0 + 116, t + 6, kR1, t + 38 };
-    }
-}
-
-void SetStripGain(int i, float db) {
-    Strip& s = g.strips[i];
-    if (db > kSilenceDb + 1.0f) db = std::clamp(db, kFaderMinDb, kFaderMaxDb);
-    if (std::fabs(db) < 0.35f) db = 0.0f;       // gentle snap to unity
-    s.gainDb = db;
-    g.audio.SetGain(i, DbToLinear(db));
-    g.dirty = true;
-}
-void DragFader(int i, float x) { SetStripGain(i, FaderDb((x - kMeterX0) / (kMeterX1 - kMeterX0 - 1))); }
-
-void OnCreate() {
-    g.bgBrush = CreateSolidBrush(Gdi(kBg));
-    g.hName = CreateWindowExW(0, WC_EDITW, nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                              0, 0, 10, 10, g.hwnd, (HMENU)(INT_PTR)IDC_NAME, g.inst, nullptr);
-    SendMessageW(g.hName, EM_SETLIMITTEXT, 60, 0);
-    g.hMbps = CreateWindowExW(0, WC_EDITW, nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER | ES_RIGHT,
-                              0, 0, 10, 10, g.hwnd, (HMENU)(INT_PTR)IDC_MBPS, g.inst, nullptr);
-    SendMessageW(g.hMbps, EM_SETLIMITTEXT, 4, 0);
-
-    InitSelectRects();
-    for (const auto& r : kRes) g.sel[SelRes].items.push_back(r.label);
-    for (const auto& f : kFps) g.sel[SelFps].items.push_back(f.label);
-    for (const auto* r : kRates) g.sel[SelRate].items.push_back(r);
-
-    SetWindowTextW(g.hName, IniGet(L"video", L"name", L"FluxOMT").c_str());
-    g.displayName = IniGet(L"video", L"display", L"");
-    g.sel[SelRes].sel = std::clamp(IniGetInt(L"video", L"resolution", 0), 0, (int)ARRAYSIZE(kRes) - 1);
-    g.sel[SelFps].sel = std::clamp(IniGetInt(L"video", L"fps", 0), 0, (int)ARRAYSIZE(kFps) - 1);
-    g.sel[SelRate].sel = std::clamp(IniGetInt(L"video", L"rate", 2), 0, kRateCustom);
-    g.customMbps = std::clamp(IniGetInt(L"video", L"customMbps", 200), 5, 4000);
-    g.cursor = IniGetInt(L"video", L"cursor", 1) != 0;
-    FillDisplays();
-    UpdateRateField();
-
-    const wchar_t* defaults[kAudioStrips] = { L"default", L"off", L"default", L"off" };
-    for (int i = 0; i < kAudioStrips; i++) {
-        const std::wstring n = std::to_wstring(i);
-        Strip& s = g.strips[i];
-        s.devId = IniGet(L"audio", (L"device" + n).c_str(), defaults[i]);
-        if (s.devId == L"default") s.devId.clear();
-        s.gainDb = IniGetInt(L"audio", (L"gain" + n).c_str(), 0) / 10.0f;
-        if (s.gainDb < kFaderMinDb) s.gainDb = kSilenceDb;
-        s.gainDb = std::min(s.gainDb, kFaderMaxDb);
-        s.muted = IniGetInt(L"audio", (L"mute" + n).c_str(), 0) != 0;
-        FillDevices(i);
-        g.audio.SetDevice(i, s.devId);
-        g.audio.SetGain(i, DbToLinear(s.gainDb));
-        g.audio.SetMuted(i, s.muted);
-    }
-    g.audio.Start();
-
-    Layout();
-    SetTimer(g.hwnd, kTimerMeters, 33, nullptr);
-    SetTimer(g.hwnd, kTimerStats, 500, nullptr);
-}
-
-LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_CREATE:
-        g.hwnd = hwnd;
-        OnCreate();
-        return 0;
-
-    case WM_ERASEBKGND:
-        return 1;
-
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        BeginPaint(hwnd, &ps);
-        Paint();
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
-
-    case WM_SIZE:
-        if (g.rt) g.rt->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)));
-        return 0;
-
-    case WM_DPICHANGED: {
-        ClosePopup();
-        g.scale = HIWORD(wp) / 96.0f;
-        const RECT* r = reinterpret_cast<const RECT*>(lp);
-        SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
-        DiscardTarget();
-        Layout();
-        Repaint();
-        return 0;
-    }
-
-    case WM_TIMER:
-        if (wp == kTimerMeters) UpdateMeters();
-        else if (wp == kTimerStats) UpdateStats();
-        if (g.dirty && !IsIconic(hwnd)) {
-            g.dirty = false;
-            Repaint();
-        }
-        return 0;
-
-    case WM_CTLCOLOREDIT:
-    case WM_CTLCOLORSTATIC: {
-        HDC dc = (HDC)wp;
-        SetTextColor(dc, Gdi(kText));
-        SetBkColor(dc, Gdi(kBg));
-        return (LRESULT)g.bgBrush;
-    }
-
-    case WM_COMMAND:
-        if (LOWORD(wp) == IDC_MBPS && HIWORD(wp) == EN_KILLFOCUS && g.sel[SelRate].sel == kRateCustom) {
-            g.customMbps = std::clamp(_wtoi(WindowText(g.hMbps).c_str()), 5, 4000);
-            SetWindowTextW(g.hMbps, std::to_wstring(g.customMbps).c_str());
-            SaveSettings();
-        }
-        return 0;
-
-    case WM_ACTIVATEAPP:
-        if (!wp) ClosePopup();
-        return 0;
-
-    case WM_KEYDOWN:
-        if (wp == VK_ESCAPE) ClosePopup();
-        return 0;
-
-    case WM_LBUTTONDOWN:
-    case WM_LBUTTONDBLCLK: {
-        const float x = GET_X_LPARAM(lp) / g.scale, y = GET_Y_LPARAM(lp) / g.scale;
-        SetFocus(hwnd);
-        if (In(kStartRect, x, y)) {
-            g.pressStart = true;
-            SetCapture(hwnd);
-        } else if ((In(kCursorOn, x, y) || In(kCursorOff, x, y)) && !g.live) {
-            g.cursor = In(kCursorOn, x, y);
-            SaveSettings();
-        } else {
-            for (int id = 0; id < SelCount; id++) {
-                const D2D1_RECT_F& r = g.sel[id].r;
-                if (SelectEnabled(id) && In({ r.left - 8, r.top, r.right, r.bottom }, x, y)) { OpenPopup(id); return 0; }
-            }
-            for (int i = 0; i < kAudioStrips; i++) {
-                if (In(MuteRect(i), x, y)) {
-                    g.strips[i].muted = !g.strips[i].muted;
-                    g.audio.SetMuted(i, g.strips[i].muted);
-                    SaveSettings();
-                } else if (In(FaderHit(i), x, y)) {
-                    if (msg == WM_LBUTTONDBLCLK) {
-                        SetStripGain(i, 0.0f);
-                        SaveSettings();
-                    } else {
-                        g.dragStrip = i;
-                        SetCapture(hwnd);
-                        DragFader(i, x);
-                    }
+    void paint(ui::Canvas& c) override {
+        const float barH = 4.0f, gap = 2.0f;
+        const ui::Color zone[3] = { ui::T.green, ui::T.yellow, ui::T.red };
+        const float zoneEnd[3] = { (60.0f - 20.0f) / 60.0f, (60.0f - 9.0f) / 60.0f, 1.0f };
+        for (int ch = 0; ch < 2; ch++) {
+            const Rect bar = { r.x, r.y + ch * (barH + gap), r.w, barH };
+            c.fillRound(bar, 2, ui::Fade(ui::T.track, active ? 1.0f : 0.5f));
+            if (!active) continue;
+            const float lvl = std::clamp((level[ch] + 60.0f) / 60.0f, 0.0f, 1.0f);
+            const float lit = bar.w * lvl;
+            if (lit >= 1.0f) {
+                // coloured zones with square joints, then a rounded cap at each end of the lit length
+                int last = 0;
+                float from = 0.0f;
+                for (int z = 0; z < 3 && from < lvl; z++) {
+                    const float to = std::min(lvl, zoneEnd[z]);
+                    const float x0 = std::max(bar.w * from, 2.0f), x1 = std::min(bar.w * to, lit - 2.0f);
+                    if (x1 > x0) c.fill({ bar.x + x0, bar.y, x1 - x0, barH }, zone[z]);
+                    last = z;
+                    from = zoneEnd[z];
                 }
+                const float cap = std::min(4.0f, lit);
+                c.fillRound({ bar.x, bar.y, cap, barH }, 2, zone[0]);
+                c.fillRound({ bar.x + lit - cap, bar.y, cap, barH }, 2, zone[last]);
+            }
+            if (hold[ch] > -59.0f) {
+                const float hp = std::clamp((hold[ch] + 60.0f) / 60.0f, 0.0f, 1.0f);
+                c.fillRound({ std::min(bar.x + bar.w - 2.0f, bar.x + bar.w * hp - 1.0f), bar.y, 2.0f, barH }, 1,
+                            zone[hp >= zoneEnd[1] ? 2 : hp >= zoneEnd[0] ? 1 : 0]);
             }
         }
-        Repaint();
-        return 0;
+    }
+};
+
+// Bottom-left status: a red dot when live, then the state, then the source or the reason it fails.
+struct Status : ui::Control {
+    bool live = false, warning = false;
+    std::wstring head, tail;
+    void paint(ui::Canvas& c) override {
+        const Font font{ 13.0f, Weight::Regular, true };
+        float x = r.x;
+        if (live) { c.circle(x + 5.0f, r.cy(), 4.5f, ui::T.red); x += 18.0f; }
+        c.text(head, { x, r.y, r.right() - x, r.h }, font, ui::T.secondary);
+        if (!tail.empty()) {
+            x += ui::TextWidth(head, font);
+            c.text(tail, { x, r.y, r.right() - x, r.h }, font, warning ? ui::T.yellow : ui::T.secondary);
+        }
+    }
+};
+
+// Formatted paragraph (<b>, <i>) for the help window.
+struct Paragraph : ui::Control {
+    std::wstring markup;
+    bool secondary = false;
+    Font font;
+    void paint(ui::Canvas& c) override { c.rich(markup, r, font, secondary ? ui::T.secondary : ui::T.text); }
+};
+
+// ------------------------------------------------------------------ main window
+
+class MainView : public ui::View {
+public:
+    MainView() : ui::View(nullptr, L"FluxOMT", kW, kH, true) {
+        build();
+        loadSettings();
+        audio_.Start();
+        setTimer(kMeterTimer, 33);
+        setTimer(kStatsTimer, 500);
+        setTimer(kStartupTimer, 700);
+    }
+    ~MainView() override {
+        stopStream();
+        audio_.Stop();
     }
 
-    case WM_MOUSEMOVE: {
-        const float x = GET_X_LPARAM(lp) / g.scale, y = GET_Y_LPARAM(lp) / g.scale;
-        if (g.dragStrip >= 0) {
-            DragFader(g.dragStrip, x);
-            Repaint();
-            return 0;
+    bool showInCapture = false;
+
+    void startStream() {
+        if (live_) return;
+        setFocus(nullptr);
+        std::wstring name = Trim(name_->text);
+        if (name.empty()) { name = L"FluxOMT"; name_->text = name; }
+
+        VideoConfig cfg;
+        if (sourceIsCamera()) {
+            cfg.cameraId = sourceValue();       // sent at the device's own resolution
+        } else {
+            cfg.displayName = sourceValue();
+            const ResOption& res = kRes[std::clamp(res_->current, 0, (int)std::size(kRes) - 1)];
+            cfg.outW = res.w; cfg.outH = res.h;
         }
-        int hoverSel = -1, hoverMute = -1;
-        for (int id = 0; id < SelCount; id++) {
-            const D2D1_RECT_F& r = g.sel[id].r;
-            if (SelectEnabled(id) && In({ r.left - 8, r.top, r.right, r.bottom }, x, y)) hoverSel = id;
+        const FpsOption& fps = kFps[std::clamp(fps_->current, 0, (int)std::size(kFps) - 1)];
+        cfg.fpsN = fps.n; cfg.fpsD = fps.d;
+        const int preset = rate_->current;
+        if (preset == kRateCustom) {
+            readCustomMbps();
+            cfg.mbps = customMbps_;
+            cfg.minQuality = 44;
+        } else {
+            cfg.mbps = presetMbps(preset);
+            cfg.dcShift = preset == 0 ? 3 : 0;
         }
-        for (int i = 0; i < kAudioStrips; i++)
-            if (In(MuteRect(i), x, y)) hoverMute = i;
-        const bool hoverStart = In(kStartRect, x, y);
-        if (hoverSel != g.hoverSel || hoverMute != g.hoverMute || hoverStart != g.hoverStart) {
-            g.hoverSel = hoverSel; g.hoverMute = hoverMute; g.hoverStart = hoverStart;
-            Repaint();
-            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
-            TrackMouseEvent(&tme);
+        cfg.cursor = cursor_->on && !sourceIsCamera();
+        saveSettings();
+
+        sender_ = omt_send_create(Utf8(name).c_str(), OMTQuality_High);
+        if (!sender_) {
+            ui::Alert(this, L"Impossible de créer l'émetteur OMT",
+                      L"Vérifiez que les ports 6400 à 6600 ne sont pas utilisés par une autre application.", { L"OK" });
+            return;
         }
-        return 0;
+        OMTSenderInfo info{};
+        strcpy_s(info.ProductName, "FluxOMT");
+        strcpy_s(info.Manufacturer, "FluxOMT");
+        strcpy_s(info.Version, "1.2.0");
+        omt_send_setsenderinformation(sender_, &info);
+
+        const int64_t origin = QpcNow() + QpcFreq() / 20;
+        std::wstring error;
+        if (!video_.Start(sender_, cfg, origin, error)) {
+            omt_send_destroy(sender_);
+            sender_ = nullptr;
+            ui::Alert(this, L"Le flux n'a pas pu démarrer", error, { L"OK" });
+            return;
+        }
+        audio_.Attach(sender_, origin);
+
+        char addr[OMT_MAX_STRING_LENGTH] = {};
+        omt_send_getaddress(sender_, addr, sizeof(addr));
+        address_ = Wide(addr);
+
+        live_ = true;
+        liveSince_ = QpcNow();
+        lastFrames_ = lastBytes_ = 0;
+        lastStatsAt_ = QpcNow();
+        // Keep the PC awake, and keep this window out of the picture so its meters never show up
+        // in the stream nor wake the encoder on an otherwise still desktop.
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        if (!showInCapture) SetWindowDisplayAffinity(hwnd(), 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */);
+        applyLiveState();
     }
 
-    case WM_MOUSELEAVE:
-        if (g.hoverSel >= 0 || g.hoverMute >= 0 || g.hoverStart) {
-            g.hoverSel = g.hoverMute = -1;
-            g.hoverStart = false;
-            Repaint();
-        }
-        return 0;
-
-    case WM_LBUTTONUP: {
-        const float x = GET_X_LPARAM(lp) / g.scale, y = GET_Y_LPARAM(lp) / g.scale;
-        if (g.dragStrip >= 0) {
-            g.dragStrip = -1;
-            ReleaseCapture();
-            SaveSettings();
-        } else if (g.pressStart) {
-            g.pressStart = false;
-            ReleaseCapture();
-            if (In(kStartRect, x, y)) {
-                if (g.live) StopStream(); else StartStream();
-            }
-        }
-        Repaint();
-        return 0;
+    void stopStream() {
+        if (!live_) return;
+        audio_.Detach();
+        video_.Stop();
+        if (sender_) omt_send_destroy(sender_);
+        sender_ = nullptr;
+        live_ = false;
+        address_.clear();
+        SetThreadExecutionState(ES_CONTINUOUS);
+        if (hwnd()) SetWindowDisplayAffinity(hwnd(), WDA_NONE);
+        applyLiveState();
     }
 
-    case WM_MOUSEWHEEL: {
-        if (g.pop.hwnd) return SendMessageW(g.pop.hwnd, msg, wp, lp);
-        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-        ScreenToClient(hwnd, &pt);
-        const float x = pt.x / g.scale, y = pt.y / g.scale;
+protected:
+    void onTimer(UINT_PTR id) override {
+        if (id == kMeterTimer) updateMeters();
+        else if (id == kStatsTimer) updateStats();
+        else if (id == kStartupTimer) { KillTimer(hwnd(), kStartupTimer); offerObsPlugin(); }
+    }
+    void onClosing() override {
+        stopStream();
+        saveSettings();
+    }
+
+private:
+    struct Strip {
+        ui::Label*      name = nullptr;
+        ui::PopUp*      device = nullptr;
+        ui::MuteButton* mute = nullptr;
+        Meter*          meter = nullptr;
+        ui::Slider*     fader = nullptr;
+        ui::Label*      db = nullptr;
+        std::wstring    devId;      // "off", "" (Windows default) or an endpoint id
+    };
+
+    // ---------------------------------------------------------------- construction
+
+    ui::PopUp* popUp(float rightEdge, float y, float maxText) {
+        auto* p = add(new ui::PopUp);
+        p->right = rightEdge;
+        p->maxText = maxText;
+        p->r = { rightEdge - 60.0f, y, 60.0f, 24.0f };
+        return p;
+    }
+
+    void build() {
+        const Font header{ 13.0f, Weight::Semibold };
+        const float rowRight = kLeft + kLeftW - 10.0f;
+
+        // ---- video
+        label(L"Vidéo", { kLeft + 6, kBar, 200, 26 }, header);
+        ui::Panel* video = panel({ kLeft, kTop, kLeftW, kRow * 6 });
+        for (int i = 1; i < 6; i++) video->separators.push_back(kTop + kRow * i);
+        const wchar_t* rows[6] = { L"Nom du flux", L"Source", L"Résolution", L"Images par seconde", L"Débit",
+                                   L"Afficher le pointeur de la souris" };
+        for (int i = 0; i < 6; i++) label(rows[i], { kLeft + 14, kTop + kRow * i, 240, kRow });
+
+        name_ = add(new ui::TextField);
+        name_->r = { rowRight - 210, kTop + 8, 210, 24 };
+        name_->committed = [this] { saveSettings(); };
+
+        source_ = popUp(rowRight, kTop + kRow + 8, 250);
+        source_->refresh = [this] { fillSources(); };
+        source_->activated = [this](int i) {
+            sourceId_ = source_->data[i];
+            updateSourceState();
+            updateRateField();
+            saveSettings();
+        };
+        res_ = popUp(rowRight, kTop + kRow * 2 + 8, 230);
+        for (const auto& r : kRes) res_->add(r.label);
+        res_->activated = [this](int) { updateRateField(); saveSettings(); };
+        fps_ = popUp(rowRight, kTop + kRow * 3 + 8, 230);
+        for (const auto& f : kFps) fps_->add(f.label);
+        fps_->activated = [this](int) { updateRateField(); saveSettings(); };
+
+        mbpsText_ = label(L"", { 0, kTop + kRow * 4, 10, kRow }, Font{ 13.0f, Weight::Regular, true }, true, ui::Align::Right);
+        mbpsField_ = add(new ui::TextField);
+        mbpsField_->numeric = true;
+        mbpsField_->alignRight = true;
+        mbpsField_->maxLength = 4;
+        mbpsField_->font = Font{ 13.0f, Weight::Regular, true };
+        mbpsField_->committed = [this] { readCustomMbps(); };
+        rate_ = popUp(rowRight, kTop + kRow * 4 + 8, 230);
+        for (const wchar_t* r : kRates) rate_->add(r);
+        rate_->activated = [this](int) { updateRateField(); saveSettings(); };
+        rate_->resized = [this] { layoutRate(); };
+
+        cursor_ = add(new ui::Switch);
+        cursor_->r = { rowRight - 34, kTop + kRow * 5 + 10, 34, 20 };
+        cursor_->toggled = [this](bool) { saveSettings(); };
+
+        // ---- stream state
+        label(L"État du flux", { kLeft + 6, kStateTop - 26, 200, 26 }, header);
+        ui::Panel* state = panel({ kLeft, kStateTop, kLeftW, kStateRow * 6 });
+        for (int i = 1; i < 6; i++) state->separators.push_back(kStateTop + kStateRow * i);
+        const wchar_t* captions[6] = { L"Images par seconde", L"Débit", L"Encodage", L"Connexions", L"Images perdues", L"Sortie" };
+        for (int i = 0; i < 6; i++) {
+            const float y = kStateTop + kStateRow * i;
+            label(captions[i], { kLeft + 14, y, 200, kStateRow });
+            stat_[i] = label(L"—", { kLeft + kLeftW - 14 - 180, y, 180, kStateRow }, Font{ 13.0f, Weight::Regular, true }, true, ui::Align::Right);
+        }
+
+        // ---- mixer
+        label(L"Audio", { kRight + 6, kBar, 200, 26 }, header);
+        ui::Panel* mixer = panel({ kRight, kTop, kRightW, kStrip * kAudioStrips + 40 });
+        for (int i = 1; i <= kAudioStrips; i++) mixer->separators.push_back(kTop + kStrip * i);
+        const float stripRight = kRight + kRightW - 10.0f;
+        const float levelX = kRight + 14 + 30 + 10, levelW = stripRight - 58 - 10 - levelX;
         for (int i = 0; i < kAudioStrips; i++) {
-            const float t = StripTop(i);
-            if (In({ kMeterX0 - 8, t + 40, kR1, t + kStripH }, x, y)) {
-                const float step = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1.0f : -1.0f;
-                const float cur = g.strips[i].gainDb <= kSilenceDb + 1.0f ? kFaderMinDb - 1.0f : g.strips[i].gainDb;
-                float next = std::round(cur) + step;
-                if (next < kFaderMinDb) next = kSilenceDb;
-                SetStripGain(i, next);
-                SaveSettings();
-                Repaint();
+            Strip& s = strip_[i];
+            const float top = kTop + kStrip * i;
+            s.name = label(kStripNames[i], { kRight + 14, top + 8, 150, 24 });
+            s.device = popUp(stripRight, top + 8, 260);
+            s.device->refresh = [this, i] { fillDevices(i); };
+            s.device->activated = [this, i](int index) {
+                strip_[i].devId = strip_[i].device->data[index];
+                audio_.SetDevice(i, strip_[i].devId);
+                updateStripState(i);
+                saveSettings();
+            };
+            s.mute = add(new ui::MuteButton);
+            s.mute->r = { kRight + 14, top + 40, 30, 24 };
+            s.mute->toggled = [this, i](bool on) {
+                audio_.SetMuted(i, on);
+                updateStripState(i);
+                saveSettings();
+            };
+            s.meter = add(new Meter);
+            s.meter->r = { levelX, top + 36, levelW, 10 };
+            s.fader = add(new ui::Slider);
+            s.fader->r = { levelX, top + 47, levelW, 22 };
+            s.fader->max = kFaderSteps;
+            s.fader->snap = kFaderUnity;
+            s.fader->value = kFaderUnity;
+            s.fader->changed = [this, i](int value) {
+                audio_.SetGain(i, DbToLinear(FaderToDb(value)));
+                strip_[i].db->text = DbText(FaderToDb(value));
+                strip_[i].db->repaint();
+            };
+            s.fader->released = [this] { saveSettings(); };
+            s.db = label(L"", { stripRight - 58, top + 36, 58, 33 }, Font{ 12.0f, Weight::Regular, true }, true, ui::Align::Right);
+        }
+        {
+            const float top = kTop + kStrip * kAudioStrips;
+            const std::wstring mix = L"Mix envoyé";
+            label(mix, { kRight + 14, top, 120, 40 });
+            const float x = kRight + 14 + ui::TextWidth(mix, Font{}) + 10;
+            masterMeter_ = add(new Meter);
+            masterMeter_->r = { x, top + 15, stripRight - 58 - 10 - x, 10 };
+            limiter_ = label(L"Limiteur", { stripRight - 58, top, 58, 40 }, Font{ 12.0f, Weight::Regular, true }, true, ui::Align::Right);
+        }
+        ui::Label* note = label(L"48 kHz, stéréo. Les sources « Par défaut » suivent le périphérique choisi dans Windows. "
+                                L"Un limiteur à −1 dBFS empêche le mix envoyé de saturer.",
+                                { kRight + 6, kTop + kStrip * kAudioStrips + 48, kRightW - 12, 32 }, Font{ 11.0f }, true);
+        note->wrap = true;
+
+        // ---- bottom bar
+        start_ = add(new ui::Button);
+        start_->kind = ui::Button::Primary;
+        start_->text = L"Démarrer le flux";
+        start_->r = { kW - 20 - 150, kBarY, 150, 28 };
+        start_->clicked = [this] { live_ ? stopStream() : startStream(); };
+        help_ = add(new ui::Button);
+        help_->text = L"Recevoir dans OBS ou vMix…";
+        const float helpW = help_->naturalWidth();
+        help_->r = { start_->r.x - 10 - helpW, kBarY, helpW, 28 };
+        help_->clicked = [this] { showReceiveDialog(); };
+        status_ = add(new Status);
+        status_->r = { kLeft + 6, kBarY, help_->r.x - kLeft - 20, 28 };
+    }
+
+    // The rate row: [value or field] [unit] [preset pop-up], laid out from the right.
+    void layoutRate() {
+        const float y = kTop + kRow * 4;
+        const bool custom = rate_->current == kRateCustom;
+        const float textW = ui::TextWidth(mbpsText_->text, mbpsText_->font);
+        mbpsText_->r = { rate_->r.x - 6 - textW, y, textW, kRow };
+        mbpsField_->visible = custom;
+        mbpsField_->r = { mbpsText_->r.x - 6 - 56, y + 8, 56, 24 };
+    }
+
+    // ---------------------------------------------------------------- settings
+
+    void loadSettings() {
+        loading_ = true;
+        const bool legacy = IniInt(L"app", L"format", 1) < 2;       // values written by earlier builds were escaped
+        name_->text = IniGet(L"video", L"name", L"FluxOMT");
+        sourceId_ = IniGet(L"video", L"source", L"");
+        if (legacy) sourceId_ = Unescape(sourceId_);
+        res_->select(std::clamp(IniInt(L"video", L"resolution", 0), 0, (int)std::size(kRes) - 1));
+        fps_->select(std::clamp(IniInt(L"video", L"fps", 0), 0, (int)std::size(kFps) - 1));
+        rate_->select(std::clamp(IniInt(L"video", L"rate", 2), 0, kRateCustom));
+        customMbps_ = std::clamp(IniInt(L"video", L"customMbps", 200), 5, 4000);
+        cursor_->set(IniInt(L"video", L"cursor", 1) != 0);
+        fillSources();
+        updateRateField();
+
+        const wchar_t* defaults[kAudioStrips] = { L"default", L"off", L"default", L"off" };
+        for (int i = 0; i < kAudioStrips; i++) {
+            Strip& st = strip_[i];
+            const std::wstring n = std::to_wstring(i);
+            st.devId = IniGet(L"audio", L"device" + n, defaults[i]);
+            if (st.devId == L"default") st.devId.clear();
+            const float db = IniInt(L"audio", L"gain" + n, 0) / 10.0f;
+            const bool muted = IniInt(L"audio", L"mute" + n, 0) != 0;
+            fillDevices(i);
+            audio_.SetDevice(i, st.devId);
+            st.fader->value = DbToFader(db);
+            st.db->text = DbText(FaderToDb(st.fader->value));
+            audio_.SetGain(i, DbToLinear(FaderToDb(st.fader->value)));
+            st.mute->on = muted;
+            audio_.SetMuted(i, muted);
+            updateStripState(i);
+        }
+        loading_ = false;
+        applyLiveState();
+    }
+
+    void saveSettings() {
+        if (loading_) return;       // nothing is written while the controls are being restored
+        IniSet(L"app", L"format", L"2");
+        IniSet(L"video", L"name", name_->text);
+        IniSet(L"video", L"source", sourceId_);
+        IniSet(L"video", L"resolution", std::to_wstring(res_->current));
+        IniSet(L"video", L"fps", std::to_wstring(fps_->current));
+        IniSet(L"video", L"rate", std::to_wstring(rate_->current));
+        IniSet(L"video", L"customMbps", std::to_wstring(customMbps_));
+        IniSet(L"video", L"cursor", cursor_->on ? L"1" : L"0");
+        for (int i = 0; i < kAudioStrips; i++) {
+            const Strip& st = strip_[i];
+            const std::wstring n = std::to_wstring(i);
+            IniSet(L"audio", L"device" + n, st.devId.empty() ? L"default" : st.devId);
+            IniSet(L"audio", L"gain" + n, std::to_wstring((int)std::lround(FaderToDb(st.fader->value) * 10.0f)));
+            IniSet(L"audio", L"mute" + n, st.mute->on ? L"1" : L"0");
+        }
+    }
+
+    // ---------------------------------------------------------------- lists
+
+    bool sourceIsCamera() const { return sourceId_.rfind(L"camera|", 0) == 0; }
+    std::wstring sourceValue() const {
+        const size_t bar = sourceId_.find(L'|');
+        return bar == std::wstring::npos ? std::wstring() : sourceId_.substr(bar + 1);
+    }
+
+    // Displays first, then every video capture device DirectShow knows about
+    // (webcams, capture cards, the virtual cameras of OBS and vMix).
+    void fillSources() {
+        displays_ = EnumerateDisplays();
+        const auto cameras = EnumerateCameras();
+        source_->clear();
+        for (const auto& d : displays_) source_->add(d.label, L"screen|" + d.deviceName);
+        for (const auto& c : cameras) source_->add(c.name, L"camera|" + c.id);
+        int sel = source_->find(sourceId_);
+        if (sel < 0 && sourceIsCamera()) {
+            source_->add(L"Périphérique vidéo déconnecté", sourceId_);
+            sel = (int)source_->items.size() - 1;
+        }
+        if (sel < 0) sel = 0;
+        if (!source_->items.empty()) {
+            source_->select(sel);
+            sourceId_ = source_->data[sel];
+        }
+        updateSourceState();
+    }
+
+    void updateSourceState() {
+        const bool camera = sourceIsCamera();
+        if (camera) res_->select(0);
+        res_->enabled = !live_ && !camera;
+        cursor_->enabled = !live_ && !camera;
+        repaint();
+    }
+
+    void fillDevices(int i) {
+        Strip& st = strip_[i];
+        const AudioKind kind = StripKind(i);
+        const auto devices = EnumerateAudioDevices(kind);
+        const std::wstring def = DefaultAudioDeviceName(kind);
+        st.device->clear();
+        st.device->add(L"Désactivé", L"off");
+        st.device->add(def.empty() ? L"Par défaut" : L"Par défaut — " + def, L"");
+        for (const auto& d : devices) st.device->add(d.name, d.id);
+        int sel = st.device->find(st.devId);
+        if (sel < 0) {
+            st.device->add(L"Périphérique déconnecté", st.devId);
+            sel = (int)st.device->items.size() - 1;
+        }
+        st.device->select(sel);
+    }
+
+    void updateStripState(int i) {
+        Strip& st = strip_[i];
+        const bool enabled = st.devId != L"off";
+        st.name->enabled = enabled;
+        st.mute->enabled = enabled;
+        st.fader->enabled = enabled;
+        st.db->enabled = enabled;
+        st.meter->active = enabled && !st.mute->on;
+        repaint();
+    }
+
+    // ---------------------------------------------------------------- bitrate
+
+    int outputHeight() const {
+        if (sourceIsCamera()) return 1080;      // the device decides; assume Full HD for the bitrate tier
+        const int r = res_->current;
+        if (r > 0 && r < (int)std::size(kRes)) return kRes[r].h;
+        const std::wstring name = sourceValue();
+        for (const auto& d : displays_)
+            if (d.deviceName == name) return d.height;
+        return displays_.empty() ? 1080 : displays_[0].height;
+    }
+    double currentFps() const {
+        const FpsOption& f = kFps[std::clamp(fps_->current, 0, (int)std::size(kFps) - 1)];
+        return (double)f.n / f.d;
+    }
+    // Targets follow the Open Media Transport quality tiers (defined at 60 fps), scaled to the frame rate.
+    double presetMbps(int preset) const {
+        static const struct { int h; double lq, sq, hq; } table[] = {
+            { 4320, 400, 600, 1200 }, { 2160, 200, 300, 600 }, { 1440, 120, 300, 450 },
+            { 1080, 86, 200, 260 },   { 720, 45, 68, 136 },    { 0, 24, 36, 72 },
+        };
+        const int h = outputHeight();
+        double v = 260;
+        for (const auto& row : table) {
+            if (h >= row.h) {
+                v = preset == 0 ? row.lq : preset == 1 ? row.sq : preset == 2 ? row.hq : row.hq * 2.0;
+                break;
             }
         }
-        return 0;
+        return v * currentFps() / 60.0;
+    }
+    void readCustomMbps() {
+        if (rate_->current != kRateCustom) return;
+        customMbps_ = std::clamp(_wtoi(mbpsField_->text.c_str()), 5, 4000);
+        mbpsField_->text = std::to_wstring(customMbps_);
+        saveSettings();
+        repaint();
+    }
+    // A preset shows its bitrate as plain text; "Personnalisé" turns it into an editable field.
+    void updateRateField() {
+        const int preset = rate_->current;
+        if (preset == kRateCustom) {
+            mbpsField_->text = std::to_wstring(customMbps_);
+            mbpsText_->text = L"Mb/s";
+        } else {
+            mbpsText_->text = std::to_wstring((int)std::lround(presetMbps(preset))) + L" Mb/s";
+        }
+        mbpsField_->enabled = !live_;
+        layoutRate();
+        repaint();
     }
 
-    case kMsgAutoStart:
-        StartStream();
-        Repaint();
-        return 0;
+    // ---------------------------------------------------------------- state
 
-    case WM_CLOSE:
-        ClosePopup();
-        StopStream();
-        SaveSettings();
-        DestroyWindow(hwnd);
-        return 0;
-
-    case WM_DESTROY:
-        KillTimer(hwnd, kTimerMeters);
-        KillTimer(hwnd, kTimerStats);
-        g.audio.Stop();
-        PostQuitMessage(0);
-        return 0;
+    void applyLiveState() {
+        name_->enabled = !live_;
+        for (ui::PopUp* p : { source_, fps_, rate_ }) p->enabled = !live_;
+        updateSourceState();
+        updateRateField();
+        start_->text = live_ ? L"Arrêter le flux" : L"Démarrer le flux";
+        start_->kind = live_ ? ui::Button::Destructive : ui::Button::Primary;
+        for (ui::Label* l : stat_) {
+            if (!live_) l->text = L"—";
+            l->secondary = !live_;
+        }
+        updateStatus();
+        repaint();
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
+
+    void updateStatus() {
+        status_->live = live_;
+        status_->warning = false;
+        if (!live_) { status_->head = L"Hors ligne"; status_->tail.clear(); return; }
+        const int64_t sec = (QpcNow() - liveSince_) / QpcFreq();
+        wchar_t buf[64];
+        swprintf_s(buf, L"En direct · %02lld:%02lld:%02lld · ", sec / 3600, (sec / 60) % 60, sec % 60);
+        status_->head = buf;
+        // when the source is not delivering, say why instead of repeating the source name
+        const std::wstring error = video_.CaptureError();
+        if (error.empty()) { status_->tail = address_; return; }
+        status_->warning = true;
+        status_->tail = error == L"display" ? L"écran introuvable"
+            : error == L"silent" ? L"la source n'envoie plus d'images"
+            : (error.find(L"800705AA") != std::wstring::npos || error.find(L"80070005") != std::wstring::npos)
+                ? L"source déjà utilisée par une autre application"
+            : L"source indisponible";
+    }
+
+    void updateMeters() {
+        if (minimized()) return;
+        const int64_t now = QpcNow() * 1000 / QpcFreq();
+        const float dt = lastMeterAt_ ? std::min(0.25f, (now - lastMeterAt_) / 1000.0f) : 0.033f;
+        lastMeterAt_ = now;
+        // each meter redraws only itself, and only when its picture changed
+        for (int i = 0; i < kAudioStrips; i++) {
+            float l, r;
+            audio_.ReadStripPeak(i, l, r);
+            if (strip_[i].meter->feed(l, r, dt, now)) strip_[i].meter->repaint();
+        }
+        float l, r;
+        audio_.ReadMasterPeak(l, r);
+        if (masterMeter_->feed(l, r, dt, now)) masterMeter_->repaint();
+
+        const float lim = LinearToDb(audio_.ReadLimiterGain());
+        limiterDb_ = std::min(lim, std::min(0.0f, limiterDb_ + 12.0f * dt));
+        const bool limiting = limiterDb_ < -0.3f;
+        const std::wstring text = limiting ? L"−" + Fr(std::fabs(limiterDb_), 1) + L" dB" : L"Limiteur";
+        if (text != limiter_->text) {
+            limiter_->text = text;
+            limiter_->secondary = !limiting;
+            limiter_->repaint();
+        }
+    }
+
+    void updateStats() {
+        if (!live_) return;
+        updateStatus();
+        const int64_t now = QpcNow();
+        const double dt = (double)(now - lastStatsAt_) / QpcFreq();
+        if (dt >= 0.2) {
+            const uint64_t frames = video_.stats.framesSent.load(), bytes = video_.stats.bytesSent.load();
+            const double fps = (frames - lastFrames_) / dt, mbps = (bytes - lastBytes_) * 8.0 / dt / 1'000'000.0;
+            lastFrames_ = frames; lastBytes_ = bytes; lastStatsAt_ = now;
+            const int connections = omt_send_connections(sender_);
+            stat_[0]->text = connections > 0 ? Fr(fps, 2) : L"—";
+            stat_[1]->text = connections > 0 ? Fr(mbps, 0) + L" Mb/s" : L"—";
+            stat_[2]->text = connections > 0 ? Fr(video_.stats.encodeMicros.load() / 1000.0, 1) + L" ms" : L"—";
+            stat_[3]->text = std::to_wstring(connections);
+            stat_[4]->text = std::to_wstring(video_.stats.framesDropped.load() + video_.stats.ticksLate.load());
+            const int w = video_.stats.width.load(), h = video_.stats.height.load();
+            stat_[5]->text = w > 0 ? std::to_wstring(w) + L" × " + std::to_wstring(h) : L"—";
+        }
+        repaint();
+    }
+
+    // ---------------------------------------------------------------- OBS / vMix
+
+    // Returns true when the plugin is in place afterwards.
+    bool installObsPlugin(ui::View* parent) {
+        switch (InstallObsPlugin(parent->hwnd())) {
+        case PluginInstall::Done:
+            ui::Alert(parent, L"Le plugin OMT est installé", DetectObs().running
+                ? L"Fermez puis relancez OBS pour qu'il le charge. « OMT Source » apparaîtra ensuite dans la liste des sources."
+                : L"Au prochain lancement d'OBS, « OMT Source » sera disponible dans la liste des sources.", { L"OK" });
+            return true;
+        case PluginInstall::Cancelled:
+            return false;
+        case PluginInstall::ObsLocksFile:
+            ui::Alert(parent, L"OBS utilise actuellement le plugin", L"Fermez OBS, puis relancez l'installation.", { L"OK" });
+            return false;
+        case PluginInstall::FilesMissing:
+            ui::Alert(parent, L"Fichiers du plugin introuvables",
+                      L"Le dossier « obs-plugin » et libvmx.dll doivent se trouver à côté de FluxOMT.exe.", { L"OK" });
+            return false;
+        default:
+            ui::Alert(parent, L"L'installation du plugin a échoué", L"", { L"OK" });
+            return false;
+        }
+    }
+
+    // On launch, offer to set up OBS if it is here without the OMT plugin.
+    void offerObsPlugin() {
+        if (IniInt(L"obs", L"dontAsk", 0) != 0) return;
+        const ObsInfo obs = DetectObs();
+        if (!obs.installed || !obs.compatible || obs.pluginInstalled) return;
+        bool never = false;
+        const int choice = ui::Alert(this, L"OBS Studio " + obs.version + L" est installé sans le plugin OMT",
+            L"Sans lui, OBS ne peut pas recevoir de flux OMT. Voulez-vous l'installer maintenant ?",
+            { L"Plus tard", L"Installer" }, 1, &never, L"Ne plus me le demander");
+        if (never) IniSet(L"obs", L"dontAsk", L"1");
+        if (choice == 1) installObsPlugin(this);
+    }
+
+    void showReceiveDialog() {
+        const float width = 532.0f, margin = 24.0f, textW = width - 2 * margin;
+        const std::wstring source = live_ && !address_.empty() ? address_ : L"NOM-DU-PC (" + Trim(name_->text) + L")";
+        const std::wstring paragraphs[] = {
+            L"Le flux apparaît sur le réseau local sous le nom <b>" + source + L"</b> dès que vous cliquez sur « Démarrer le flux ».",
+            L"<b>vMix</b> — version 29 ou plus récente, rien à installer",
+            L"1. Cliquez sur <i>Add Input</i>, puis ouvrez l'onglet <i>NDI / OMT / Desktop Capture</i>.\n"
+            L"2. Choisissez la source dans la liste OMT, puis validez.",
+            L"<b>OBS Studio</b> — version 31 ou plus récente",
+            L"1. Installez le plugin OMT avec le bouton ci-dessous, puis relancez OBS.\n"
+            L"2. Dans <i>Sources</i>, cliquez sur <b>+</b> et ajoutez une <i>OMT Source</i>.\n"
+            L"3. Choisissez la source dans la liste, puis validez.",
+            L"L'émetteur et le récepteur doivent être sur le même réseau local. Au premier démarrage du flux, "
+            L"autorisez FluxOMT dans le pare-feu Windows s'il le demande. Un réseau filaire Gigabit ou plus rapide est conseillé.",
+        };
+        const float gaps[] = { 0, 14, 4, 14, 4, 14 };
+
+        ui::View dlg(this, L"Recevoir le flux", width, 100, false);
+        float y = kBar + 4;
+        for (size_t i = 0; i < std::size(paragraphs); i++) {
+            y += gaps[i];
+            auto* p = dlg.add(new Paragraph);
+            p->markup = paragraphs[i];
+            const float h = ui::RichHeight(p->markup, p->font, textW);
+            p->r = { margin, y, textW, h };
+            y += h;
+        }
+        y += 16;
+        auto* status = dlg.add(new Paragraph);
+        status->secondary = true;
+        status->font = Font{ 12.0f };
+        auto* install = dlg.add(new ui::Button);
+        auto* close = dlg.add(new ui::Button);
+        close->text = L"Fermer";
+        close->kind = ui::Button::Primary;
+        close->clicked = [&dlg] { dlg.endModal(0); };
+        dlg.defaultAction = close->clicked;
+
+        // the status line and the button depend on what is installed; lay the bottom out again after an install
+        const float statusY = y;
+        auto refresh = [&] {
+            const ObsInfo obs = DetectObs();
+            if (!obs.installed) {
+                status->markup = L"OBS Studio n'est pas installé sur ce PC. Le plugin peut quand même être préinstallé : OBS le chargera une fois installé.";
+                install->text = L"Préinstaller le plugin OMT pour OBS";
+            } else if (!obs.compatible) {
+                status->markup = L"OBS Studio " + obs.version + L" est installé, mais le plugin OMT demande OBS 31 ou plus récent. Mettez OBS à jour.";
+                install->text = L"Installer quand même le plugin";
+            } else if (obs.pluginInstalled) {
+                status->markup = L"OBS Studio " + obs.version + L" : le plugin OMT est installé.";
+                install->text = L"Réinstaller le plugin OMT";
+            } else {
+                status->markup = L"OBS Studio " + obs.version + L" est installé sans le plugin OMT.";
+                install->text = L"Installer le plugin OMT pour OBS";
+            }
+            const float sh = ui::RichHeight(status->markup, status->font, textW);
+            status->r = { margin, statusY, textW, sh };
+            const float by = statusY + sh + 16;
+            install->r = { margin, by, install->naturalWidth(), 28 };
+            close->r = { width - margin - 90, by, 90, 28 };
+            dlg.resize(width, by + 28 + 20);
+            dlg.repaint();
+        };
+        install->clicked = [&] { installObsPlugin(&dlg); refresh(); };
+        refresh();
+        dlg.runModal();
+    }
+
+    // ---------------------------------------------------------------- data
+
+    ui::TextField* name_ = nullptr;
+    ui::PopUp*  source_ = nullptr;
+    ui::PopUp*  res_ = nullptr;
+    ui::PopUp*  fps_ = nullptr;
+    ui::PopUp*  rate_ = nullptr;
+    ui::TextField* mbpsField_ = nullptr;
+    ui::Label*  mbpsText_ = nullptr;
+    ui::Switch* cursor_ = nullptr;
+    ui::Button* start_ = nullptr;
+    ui::Button* help_ = nullptr;
+    ui::Label*  stat_[6] = {};
+    Status*     status_ = nullptr;
+    Strip       strip_[kAudioStrips];
+    Meter*      masterMeter_ = nullptr;
+    ui::Label*  limiter_ = nullptr;
+
+    std::vector<DisplayInfo> displays_;
+    std::wstring sourceId_;             // "screen|<display>" or "camera|<device>"
+    bool loading_ = false;
+    int customMbps_ = 200;
+
+    AudioEngine audio_;
+    VideoEngine video_;
+    omt_send_t* sender_ = nullptr;
+    bool live_ = false;
+    std::wstring address_;
+    int64_t liveSince_ = 0, lastMeterAt_ = 0, lastStatsAt_ = 0;
+    float limiterDb_ = 0.0f;
+    uint64_t lastFrames_ = 0, lastBytes_ = 0;
+};
 
 // Scheduling: this process must keep its cadence even when minimised or when a game owns the GPU.
 void TuneProcess() {
@@ -1139,109 +886,45 @@ void TuneProcess() {
     }
 }
 
-Style MakeStyle(float size, DWRITE_FONT_WEIGHT weight, float track, bool tabular) {
-    Style st;
-    st.track = track;
-    st.tabular = tabular;
-    g.dw->CreateTextFormat(kFont, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"fr-fr", &st.f);
-    if (st.f) {
-        st.f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        st.f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    }
-    return st;
-}
-
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
+    const std::wstring cmd = GetCommandLineW();
+    if (cmd.find(L"--install-obs-plugin") != std::wstring::npos) return InstallObsPluginElevatedMain();
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (cmd.find(L"--list-sources") != std::wstring::npos) {
+        // prints the ids usable as video/source in settings.ini (redirect the output to read it)
+        for (const auto& d : EnumerateDisplays()) std::printf("screen|%ls\t%ls\n", d.deviceName.c_str(), d.label.c_str());
+        for (const auto& c : EnumerateCameras()) std::printf("camera|%ls\t%ls\n", c.id.c_str(), c.name.c_str());
+        return 0;
+    }
+
     HANDLE single = CreateMutexW(nullptr, TRUE, L"FluxOMT.SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (HWND other = FindWindowW(L"FluxOMTWindow", nullptr)) {
+        if (HWND other = FindWindowW(L"FluxOMTView", L"FluxOMT")) {
             ShowWindow(other, SW_RESTORE);
             SetForegroundWindow(other);
         }
         return 0;
     }
-    g.inst = inst;
-    g.showInCapture = wcsstr(GetCommandLineW(), L"--show-in-capture") != nullptr;
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     TuneProcess();
-
-    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g.d2d);
-    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&g.dw));
-    if (!g.d2d || !g.dw) return 1;
-    g.sBrand  = MakeStyle(15.0f, DWRITE_FONT_WEIGHT_BOLD, 3.2f, false);
-    g.sCaps   = MakeStyle(11.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.3f, false);
-    g.sBody   = MakeStyle(14.0f, DWRITE_FONT_WEIGHT_NORMAL, 0.0f, false);
-    g.sNum    = MakeStyle(13.0f, DWRITE_FONT_WEIGHT_NORMAL, 0.0f, true);
-    g.sSmall  = MakeStyle(10.5f, DWRITE_FONT_WEIGHT_NORMAL, 0.0f, true);
-    g.sBig    = MakeStyle(21.0f, DWRITE_FONT_WEIGHT_SEMI_LIGHT, 0.0f, true);
-    g.sButton = MakeStyle(13.0f, DWRITE_FONT_WEIGHT_BOLD, 2.4f, false);
-    if (SUCCEEDED(g.dw->CreateTypography(&g.tabular)))
-        g.tabular->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1 });
-    if (g.sBody.f) g.dw->CreateEllipsisTrimmingSign(g.sBody.f, &g.ellipsis);
-
-    WNDCLASSEXW wc{ sizeof(wc) };
-    wc.style = CS_DBLCLKS;
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = inst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
-    wc.hIconSm = wc.hIcon;
-    wc.lpszClassName = L"FluxOMTWindow";
-    RegisterClassExW(&wc);
-
-    WNDCLASSEXW pc{ sizeof(pc) };
-    pc.lpfnWndProc = PopupProc;
-    pc.hInstance = inst;
-    pc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    pc.lpszClassName = L"FluxOMTPopup";
-    RegisterClassExW(&pc);
-
-    g.scale = GetDpiForSystem() / 96.0f;
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT r = { 0, 0, Px(kW), Px(kH) };
-    AdjustWindowRectExForDpi(&r, style, FALSE, 0, GetDpiForSystem());
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"FluxOMT", style, CW_USEDEFAULT, CW_USEDEFAULT,
-                                r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
-    if (!hwnd) return 1;
-
-    // dark, square window chrome that matches the panel
-    const BOOL dark = TRUE;
-    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
-    const int square = 1;       // DWMWCP_DONOTROUND
-    DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &square, sizeof(square));
-    const COLORREF caption = Gdi(kBg), border = Gdi(kLine), captionText = Gdi(kSub);
-    DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, &border, sizeof(border));
-    DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
-    DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &captionText, sizeof(captionText));
-
-    const float actual = GetDpiForWindow(hwnd) / 96.0f;
-    if (std::fabs(actual - g.scale) > 0.01f) {
-        g.scale = actual;
-        RECT rr = { 0, 0, Px(kW), Px(kH) };
-        AdjustWindowRectExForDpi(&rr, style, FALSE, 0, GetDpiForWindow(hwnd));
-        SetWindowPos(hwnd, nullptr, 0, 0, rr.right - rr.left, rr.bottom - rr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        Layout();
-    }
-    ShowWindow(hwnd, show);
-    UpdateWindow(hwnd);
-
-    // "FluxOMT.exe --start" goes live immediately (handy for a shortcut in the Startup folder).
-    if (wcsstr(GetCommandLineW(), L"--start")) PostMessageW(hwnd, kMsgAutoStart, 0, 0);
-
-    MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (!IsDialogMessageW(hwnd, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+    if (!ui::Init()) {
+        MessageBoxW(nullptr, L"Direct2D est indisponible sur ce système.", L"FluxOMT", MB_ICONERROR);
+        return 1;
     }
 
+    int code = 0;
+    {
+        MainView window;
+        window.showInCapture = cmd.find(L"--show-in-capture") != std::wstring::npos;
+        window.show(show);
+        // "FluxOMT.exe --start" goes live immediately (handy for a shortcut in the Startup folder).
+        if (cmd.find(L"--start") != std::wstring::npos) window.startStream();
+        code = ui::Run();
+    }
     omt_shutdown();
     timeEndPeriod(1);
-    DiscardTarget();
     if (single) CloseHandle(single);
     CoUninitialize();
-    return 0;
+    return code;
 }

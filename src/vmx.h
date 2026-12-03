@@ -9,11 +9,16 @@ struct VmxSize { int width; int height; };
 
 constexpr int kVmxProfileOmtHq = 199;
 constexpr int kVmxColorSpaceBt709 = 709;
+constexpr int kVmxColorSpaceBt601 = 601;
 
 struct VmxApi {
     void* (*Create)(VmxSize, int profile, int colorSpace) = nullptr;
     void  (*Destroy)(void*) = nullptr;
     int   (*EncodeUYVY)(void*, uint8_t* src, int stride, int interlaced) = nullptr;
+    int   (*EncodeYUY2)(void*, uint8_t* src, int stride, int interlaced) = nullptr;
+    int   (*EncodeBGRX)(void*, uint8_t* src, int stride, int interlaced) = nullptr;
+    int   (*EncodeNV12)(void*, uint8_t* srcY, int strideY, uint8_t* srcUV, int strideUV, int interlaced) = nullptr;
+    int   (*EncodeYV12)(void*, uint8_t* srcY, int strideY, uint8_t* srcU, int strideU, uint8_t* srcV, int strideV, int interlaced) = nullptr;
     int   (*SaveTo)(void*, uint8_t* dst, int maxLen) = nullptr;
     int   (*GetQuality)(void*) = nullptr;
     void  (*SetQuality)(void*, int) = nullptr;
@@ -32,6 +37,10 @@ struct VmxApi {
         bool ok = bind(Create, "VMX_Create");
         ok &= bind(Destroy, "VMX_Destroy");
         ok &= bind(EncodeUYVY, "VMX_EncodeUYVY");
+        ok &= bind(EncodeYUY2, "VMX_EncodeYUY2");
+        ok &= bind(EncodeBGRX, "VMX_EncodeBGRX");
+        ok &= bind(EncodeNV12, "VMX_EncodeNV12");
+        ok &= bind(EncodeYV12, "VMX_EncodeYV12");
         ok &= bind(SaveTo, "VMX_SaveTo");
         ok &= bind(GetQuality, "VMX_GetQuality");
         ok &= bind(SetQuality, "VMX_SetQuality");

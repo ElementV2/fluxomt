@@ -1,5 +1,5 @@
-cmake_minimum_required(VERSION 3.20)
-project(FluxOMT VERSION 1.0.0 LANGUAGES CXX RC)
+cmake_minimum_required(VERSION 3.21)
+project(FluxOMT VERSION 1.2.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,8 +24,12 @@ add_custom_command(
 
 add_executable(FluxOMT WIN32
   src/main.cpp
+  src/ui.cpp
+  src/ui.h
   src/video.cpp
+  src/camera.cpp
   src/audio.cpp
+  src/obs.cpp
   src/app.rc
   ${GEN_DIR}/convert_vs.h
   ${GEN_DIR}/convert_ps.h)
@@ -37,17 +41,34 @@ target_compile_options(FluxOMT PRIVATE /W3 /utf-8 /permissive- /fp:fast
 target_link_options(FluxOMT PRIVATE /MANIFEST:NO
   $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO>)
 target_link_directories(FluxOMT PRIVATE third_party/omt)
-target_link_libraries(FluxOMT PRIVATE libomt d3d11 dxgi d2d1 dwrite dwmapi uxtheme avrt winmm ole32 comctl32)
+target_link_libraries(FluxOMT PRIVATE libomt d2d1 dwrite dwmapi d3d11 dxgi avrt winmm ole32 oleaut32 strmiids version)
 
+# What the exe needs next to it: the OMT libraries, and the OBS plugin the application can install.
 add_custom_command(TARGET FluxOMT POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     ${CMAKE_SOURCE_DIR}/third_party/omt/libomt.dll
     ${CMAKE_SOURCE_DIR}/third_party/omt/libvmx.dll
-    $<TARGET_FILE_DIR:FluxOMT>)
+    $<TARGET_FILE_DIR:FluxOMT>
+  COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:FluxOMT>/obs-plugin
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    ${CMAKE_SOURCE_DIR}/third_party/omt/obs-plugin/omtplugin.dll
+    $<TARGET_FILE_DIR:FluxOMT>/obs-plugin
+  VERBATIM)
 
-# --- omtprobe: command line receiver used to validate the stream (not shipped)
+# --- test tools, not shipped
+# omtprobe: command line receiver that measures a stream
 add_executable(omtprobe tools/omtprobe.cpp)
 target_include_directories(omtprobe PRIVATE third_party/omt)
 target_compile_definitions(omtprobe PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_directories(omtprobe PRIVATE third_party/omt)
 target_link_libraries(omtprobe PRIVATE libomt)
+
+# motion: on-screen animation to load capture and encoding
+add_executable(motion WIN32 tools/motion.cpp)
+
+# camtest: console check of the capture-device module
+add_executable(camtest tools/camtest.cpp src/camera.cpp)
+target_include_directories(camtest PRIVATE src)
+target_compile_definitions(camtest PRIVATE UNICODE _UNICODE)
+target_compile_options(camtest PRIVATE /utf-8)
+target_link_libraries(camtest PRIVATE ole32 oleaut32 strmiids)

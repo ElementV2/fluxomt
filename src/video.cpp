@@ -1,24 +1,28 @@
 // FluxOMT - video engine implementation.
 //
 // Two threads:
-//   * capture thread: paces the stream on an exact rational clock, pulls the newest desktop image
-//     from DXGI Desktop Duplication, converts it to UYVY on the GPU and maps the result.
-//   * encoder thread: VMX-encodes straight from the mapped GPU memory (zero copy) and hands the
-//     compressed frame to OMT. A slow encode or a network hiccup can therefore never disturb pacing.
+//   * capture thread: paces the stream on an exact rational clock and fetches the newest picture,
+//     either from DXGI Desktop Duplication (converted to UYVY on the GPU, then mapped) or from a
+//     DirectShow capture device.
+//   * encoder thread: VMX-encodes straight from that memory (no copy) and hands the compressed
+//     frame to OMT. A slow encode or a network hiccup can therefore never disturb pacing.
 //
 // When nothing changed on screen no GPU work and no encoding happens at all: the last compressed
 // frame is simply sent again, after the encoder has been given a few passes to converge to the
 // best quality the bitrate target allows.
 #include "video.h"
+#include "camera.h"
 #include "vmx.h"
 #include "libomt.h"
 
+#include <objbase.h>
 #include <d3d11.h>
 #include <dxgi1_5.h>
 #include <avrt.h>
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -38,6 +42,7 @@ struct Msg {
     uint8_t* data = nullptr;
     int      pitch = 0;
     int      w = 0, h = 0;
+    PixFmt   fmt = PixFmt::UYVY;
     int64_t  ts = 0;
 };
 
@@ -74,6 +79,15 @@ std::wstring MonitorFriendlyName(const wchar_t* gdiName) {
         if (DisplayConfigGetDeviceInfo(&tgt.header) == ERROR_SUCCESS) return tgt.monitorFriendlyDeviceName;
     }
     return {};
+}
+
+// libvmx only knows these quality levels; any other value snaps DOWN to the next one, which can
+// trap its rate control below the floor. Always hand it a real level.
+int SnapQualityFloor(int q) {
+    static const int levels[] = { 44, 48, 52, 56, 60, 64, 68, 72, 76, 78, 80 };
+    for (int l : levels)
+        if (l >= q) return l;
+    return 80;
 }
 
 } // namespace
@@ -115,6 +129,8 @@ struct VideoEngine::Impl {
     omt_send_t* sender = nullptr;
     VideoConfig cfg;
     int64_t     origin = 0;
+    int64_t     freq = 1;
+    int64_t     interval = 1;
     VmxApi      vmx;
 
     HANDLE      stopEvent = nullptr;
@@ -128,7 +144,10 @@ struct VideoEngine::Impl {
     bool                    encQuit = false;
     bool                    resetAck = false;
 
+    enum SlotState { Free, Pending, Busy } slotState[kSlots] = {};
+
     // Direct3D (capture thread only)
+    ComPtr<IDXGIFactory1>          factory;
     ComPtr<ID3D11Device>           dev;
     ComPtr<ID3D11DeviceContext>    ctx;
     ComPtr<IDXGIOutput>            output;
@@ -145,14 +164,13 @@ struct VideoEngine::Impl {
     ComPtr<ID3D11ShaderResourceView> deskSrv;
     int  texW = 0, texH = 0;
     DXGI_FORMAT texFmt = DXGI_FORMAT_UNKNOWN;
-    bool freshDup = false;
     int  dupFailures = 0;
     int64_t lastInitAttempt = 0;
+    int64_t refreshQpc = 0;         // display refresh period, in QPC units
 
     ComPtr<ID3D11Texture2D>        rt;
     ComPtr<ID3D11RenderTargetView> rtv;
     ComPtr<ID3D11Texture2D>        staging[kSlots];
-    enum SlotState { Free, Pending, Busy } slotState[kSlots] = {};
     int outW = 0, outH = 0;
 
     // pointer
@@ -161,6 +179,28 @@ struct VideoEngine::Impl {
     POINT curPos{};
     bool  curVisible = false;
     std::vector<uint8_t> shapeBuf;
+
+    // camera mode: frames live in plain memory
+    std::vector<uint8_t> cpuSlot[kSlots];
+
+    // why the source is not delivering, for the interface
+    std::mutex   errMx;
+    std::wstring captureError;
+    void SetError(const std::wstring& text) {
+        std::lock_guard<std::mutex> lock(errMx);
+        captureError = text;
+    }
+
+    // ---------------------------------------------------------------- clock
+
+    // Split so that neither product can overflow, whatever the uptime.
+    int64_t TickQpc(int64_t tick) const {
+        return origin + (tick / cfg.fpsN) * cfg.fpsD * freq + (tick % cfg.fpsN) * cfg.fpsD * freq / cfg.fpsN;
+    }
+    int64_t TimestampOf(int64_t tick) const {
+        return kTimestampBase + (tick / cfg.fpsN) * cfg.fpsD * kTicksPerSecond +
+               (tick % cfg.fpsN) * cfg.fpsD * kTicksPerSecond / cfg.fpsN;
+    }
 
     // ---------------------------------------------------------------- device
 
@@ -178,33 +218,35 @@ struct VideoEngine::Impl {
         blankSrv.Reset(); raster.Reset(); sampler.Reset(); cb.Reset(); ps.Reset(); vs.Reset();
         dup.Reset(); output.Reset();
         if (ctx) { ctx->ClearState(); ctx->Flush(); }
-        ctx.Reset(); dev.Reset();
+        ctx.Reset(); dev.Reset(); factory.Reset();
         outW = outH = texW = texH = 0;
         curVisible = false;
         stats->captureOk = false;
     }
 
     bool InitDevice() {
-        ComPtr<IDXGIFactory1> factory;
+        factory.Reset();
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
 
-        ComPtr<IDXGIAdapter1> adapter, firstAdapter;
-        ComPtr<IDXGIOutput> found, firstOutput;
+        ComPtr<IDXGIAdapter1> adapter;
+        ComPtr<IDXGIOutput> found;
         ComPtr<IDXGIAdapter1> a;
         for (UINT ai = 0; !found && factory->EnumAdapters1(ai, &a) != DXGI_ERROR_NOT_FOUND; ai++) {
             ComPtr<IDXGIOutput> o;
             for (UINT oi = 0; a->EnumOutputs(oi, &o) != DXGI_ERROR_NOT_FOUND; oi++) {
                 DXGI_OUTPUT_DESC desc{};
-                if (SUCCEEDED(o->GetDesc(&desc)) && desc.AttachedToDesktop) {
-                    if (!firstOutput) { firstOutput = o; firstAdapter = a; }
-                    if (cfg.displayName == desc.DeviceName) { found = o; adapter = a; break; }
+                if (SUCCEEDED(o->GetDesc(&desc)) && desc.AttachedToDesktop &&
+                    (cfg.displayName.empty() || cfg.displayName == desc.DeviceName)) {
+                    found = o; adapter = a;
+                    break;
                 }
                 o.Reset();
             }
             a.Reset();
         }
-        if (!found) { found = firstOutput; adapter = firstAdapter; }
-        if (!found) return false;
+        // The chosen display is gone (asleep, unplugged, KVM): never fall back to another screen,
+        // that would put the wrong picture on air. Keep the last image and wait for it to return.
+        if (!found) { factory.Reset(); return false; }
 
         // The duplication must live on the adapter that drives the display (matters on laptops).
         static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
@@ -215,36 +257,35 @@ struct VideoEngine::Impl {
         if (hr == E_INVALIDARG)   // pre-11.1 runtime
             hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels + 1, ARRAYSIZE(levels) - 1,
                                    D3D11_SDK_VERSION, &dev, &got, &ctx);
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) { dev.Reset(); ctx.Reset(); factory.Reset(); return false; }
 
         // Keep our (tiny) GPU workload ahead of a game that is saturating the GPU.
         ComPtr<IDXGIDevice> dxgiDev;
         if (SUCCEEDED(dev.As(&dxgiDev))) dxgiDev->SetGPUThreadPriority(7);
 
-        if (FAILED(dev->CreateVertexShader(g_convertVS, sizeof(g_convertVS), nullptr, &vs))) { ReleaseDevice(); return false; }
-        if (FAILED(dev->CreatePixelShader(g_convertPS, sizeof(g_convertPS), nullptr, &ps))) { ReleaseDevice(); return false; }
-
+        bool ok = SUCCEEDED(dev->CreateVertexShader(g_convertVS, sizeof(g_convertVS), nullptr, &vs)) &&
+                  SUCCEEDED(dev->CreatePixelShader(g_convertPS, sizeof(g_convertPS), nullptr, &ps));
         D3D11_BUFFER_DESC bd{};
         bd.ByteWidth = sizeof(ShaderParams);
         bd.Usage = D3D11_USAGE_DEFAULT;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        if (FAILED(dev->CreateBuffer(&bd, nullptr, &cb))) { ReleaseDevice(); return false; }
-
+        ok = ok && SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &cb));
         D3D11_SAMPLER_DESC sd{};
         sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.MaxLOD = D3D11_FLOAT32_MAX;
-        if (FAILED(dev->CreateSamplerState(&sd, &sampler))) { ReleaseDevice(); return false; }
-
+        ok = ok && SUCCEEDED(dev->CreateSamplerState(&sd, &sampler));
         D3D11_RASTERIZER_DESC rd{};
         rd.FillMode = D3D11_FILL_SOLID;
         rd.CullMode = D3D11_CULL_NONE;
         rd.DepthClipEnable = TRUE;
-        if (FAILED(dev->CreateRasterizerState(&rd, &raster))) { ReleaseDevice(); return false; }
-
-        const uint32_t zero = 0;
-        blankSrv = MakeTexture(1, 1, &zero);
-        if (!blankSrv) { ReleaseDevice(); return false; }
+        ok = ok && SUCCEEDED(dev->CreateRasterizerState(&rd, &raster));
+        if (ok) {
+            const uint32_t zero = 0;
+            blankSrv = MakeTexture(1, 1, &zero);
+            ok = blankSrv != nullptr;
+        }
+        if (!ok) { ReleaseDevice(); return false; }
 
         output = found;
         dupFailures = 0;
@@ -269,7 +310,10 @@ struct VideoEngine::Impl {
         DXGI_OUTDUPL_DESC dd{};
         dup->GetDesc(&dd);
         rotation = dd.Rotation;
-        freshDup = true;
+        refreshQpc = dd.ModeDesc.RefreshRate.Numerator
+            ? freq * dd.ModeDesc.RefreshRate.Denominator / dd.ModeDesc.RefreshRate.Numerator : 0;
+        // Geometry may have changed with the new duplication: take a fresh copy before rendering again.
+        desk.Reset(); deskSrv.Reset();
         dupFailures = 0;
         return true;
     }
@@ -333,13 +377,19 @@ struct VideoEngine::Impl {
     // ---------------------------------------------------------------- capture
 
     // Pulls whatever the desktop produced since the last tick. Returns true when the picture changed.
-    bool Sample(bool& deviceLost) {
+    // `presentAge` receives how long ago (QPC units) the newest desktop frame was presented, or -1.
+    bool Sample(bool& deviceLost, int64_t& presentAge) {
+        presentAge = -1;
         if (!dup) {
             const int64_t now = QpcNow();
-            if (now - lastInitAttempt < QpcFreq() / 4) return false;
+            if (now - lastInitAttempt < (dupFailures < 8 ? freq / 4 : freq)) return false;
             lastInitAttempt = now;
             if (!CreateDup()) {
-                if (dupFailures >= 8) deviceLost = true;   // display topology changed: start over
+                // Lock screen, UAC prompt and disconnected sessions refuse duplication for as long as
+                // they last: just keep waiting. Only a dead device or a changed display topology
+                // justifies rebuilding everything.
+                if (dev->GetDeviceRemovedReason() != S_OK || (dupFailures >= 4 && factory && !factory->IsCurrent()))
+                    deviceLost = true;
                 return false;
             }
         }
@@ -356,7 +406,8 @@ struct VideoEngine::Impl {
         }
 
         bool changed = false;
-        if (info.LastPresentTime.QuadPart != 0 || freshDup || !desk) {
+        if (info.LastPresentTime.QuadPart != 0 || !desk) {
+            if (info.LastPresentTime.QuadPart != 0) presentAge = QpcNow() - info.LastPresentTime.QuadPart;
             ComPtr<ID3D11Texture2D> tex;
             if (SUCCEEDED(res.As(&tex))) {
                 D3D11_TEXTURE2D_DESC td{};
@@ -379,7 +430,6 @@ struct VideoEngine::Impl {
                 if (desk) {
                     ctx->CopyResource(desk.Get(), tex.Get());
                     changed = true;
-                    freshDup = false;
                 }
             }
         }
@@ -512,7 +562,7 @@ struct VideoEngine::Impl {
         }
     }
 
-    // Asks the encoder to let go of every mapped slot and waits until it did.
+    // Asks the encoder to let go of every slot it holds and waits until it did.
     void DrainEncoder() {
         {
             std::unique_lock<std::mutex> lock(mx);
@@ -532,10 +582,6 @@ struct VideoEngine::Impl {
         cv.notify_one();
     }
 
-    int64_t TimestampOf(int64_t tick) const {
-        return kTimestampBase + tick * cfg.fpsD * kTicksPerSecond / cfg.fpsN;
-    }
-
     void CaptureThread() {
         SetThreadDescription(GetCurrentThread(), L"FluxOMT capture");
         DWORD taskIndex = 0;
@@ -543,67 +589,109 @@ struct VideoEngine::Impl {
         if (mmcss) AvSetMmThreadPriority(mmcss, AVRT_PRIORITY_HIGH);
         else SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
+        if (cfg.cameraId.empty()) ScreenLoop();
+        else CameraLoop();
+
+        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+    }
+
+    // Waits for the next tick; resynchronises after a stall. Returns false when asked to stop.
+    bool NextTick(PreciseTimer& timer, int64_t& tick, int64_t offset) {
+        const int64_t target = TickQpc(tick) + offset;
+        if (!timer.WaitUntil(target, stopEvent)) return false;
+        const int64_t late = QpcNow() - target;
+        if (late > interval * 2) {      // the system stalled: skip ahead instead of bursting
+            const int64_t skip = late / interval;
+            tick += skip;
+            stats->ticksLate += (uint64_t)skip;
+        }
+        return true;
+    }
+
+    void ScreenLoop() {
         PreciseTimer timer;
-        const int64_t freq = QpcFreq();
-        const int64_t interval = freq * cfg.fpsD / cfg.fpsN;
         int64_t tick = 0;
         int     pending = -1;
         int64_t pendingTs = 0;
-        bool    dirty = true;     // the desktop changed since the last frame we rendered
-        bool    haveFrame = false; // the encoder holds something it can repeat
+        bool    dirty = true;       // the desktop changed since the last frame we rendered
+        bool    haveFrame = false;  // the encoder holds something it can repeat
+
+        // When the stream rate is close to the display rate, sampling right at the instant the
+        // compositor presents makes ticks alternately see 0 and 2 new frames (visible stutter).
+        // We watch how old the newest frame is when we sample and, if we sit on that edge, move
+        // the sampling instant by half a frame. Timestamps stay on the tick grid.
+        int64_t sampleOffset = 0, lastShift = 0;
+        int     edgeHits = 0, edgeWindow = 0;
+        const int64_t guard = freq / 400;       // 2.5 ms
 
         for (;;) {
-            const int64_t target = origin + tick * cfg.fpsD * freq / cfg.fpsN;
-            if (!timer.WaitUntil(target, stopEvent)) break;
-            const int64_t late = QpcNow() - target;
-            if (late > interval * 2) {      // the system stalled: resynchronise instead of bursting
-                const int64_t skip = late / interval;
-                tick += skip;
-                stats->ticksLate += (uint64_t)skip;
-            }
-
+            if (!NextTick(timer, tick, sampleOffset)) break;
             CollectReturned();
-
             const bool hasReceivers = omt_send_connections(sender) > 0;
 
-            // 1. deliver what was rendered one tick ago (the GPU has had a full frame to finish it)
-            if (pending >= 0) {
+            // 1. sample the desktop first, as close to the tick as possible
+            bool deviceLost = false;
+            if (!dev) {
+                const int64_t now = QpcNow();
+                if (now - lastInitAttempt > freq / 2) {
+                    lastInitAttempt = now;
+                    SetError(InitDevice() ? L"" : L"display");
+                }
+            }
+            if (dev) {
+                int64_t age = -1;
+                if (Sample(deviceLost, age)) dirty = true;
+                if (age >= 0 && refreshQpc > 0 && refreshQpc * 4 >= interval * 3) {
+                    if (age < guard || age > refreshQpc - guard) edgeHits++;
+                    if (++edgeWindow >= 30) {
+                        const int64_t now = QpcNow();
+                        // 20 of 30 only happens when the phase really sits on the edge; scattered
+                        // desktop updates land there about a third of the time and must not trigger it.
+                        if (edgeHits >= 20 && now - lastShift > freq * 2) {
+                            sampleOffset = sampleOffset ? 0 : interval / 2;
+                            lastShift = now;
+                        }
+                        edgeHits = edgeWindow = 0;
+                    }
+                }
+            }
+
+            // 2. deliver what was rendered one tick ago (the GPU has had a full frame to finish it)
+            if (pending >= 0 && ctx) {
                 D3D11_MAPPED_SUBRESOURCE map{};
-                if (SUCCEEDED(ctx->Map(staging[pending].Get(), 0, D3D11_MAP_READ, 0, &map))) {
+                const HRESULT hr = ctx->Map(staging[pending].Get(), 0, D3D11_MAP_READ, 0, &map);
+                if (SUCCEEDED(hr)) {
                     slotState[pending] = Busy;
                     Msg m;
                     m.type = MsgType::New; m.slot = pending;
                     m.data = static_cast<uint8_t*>(map.pData); m.pitch = (int)map.RowPitch;
-                    m.w = outW; m.h = outH; m.ts = pendingTs;
+                    m.w = outW; m.h = outH; m.fmt = PixFmt::UYVY; m.ts = pendingTs;
                     Post(m);
                     haveFrame = true;
                 } else {
                     slotState[pending] = Free;
                     dirty = true;
+                    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) deviceLost = true;
+                    if (hasReceivers && haveFrame && tick > 0) { Msg m; m.ts = TimestampOf(tick - 1); Post(m); }
                 }
                 pending = -1;
             } else if (hasReceivers && haveFrame && tick > 0) {
                 Msg m;
-                m.type = MsgType::Repeat; m.ts = TimestampOf(tick - 1);
+                m.ts = TimestampOf(tick - 1);
                 Post(m);
             }
 
-            // 2. sample the desktop
-            if (!dev) {
-                const int64_t now = QpcNow();
-                if (now - lastInitAttempt > freq / 2) {
-                    lastInitAttempt = now;
-                    InitDevice();
-                }
-            }
-            if (dev) {
-                bool deviceLost = false;
-                if (Sample(deviceLost)) dirty = true;
-                if (deviceLost) {
-                    ReleaseDevice();
-                    dirty = true;
-                } else if (dirty && hasReceivers && desk) {
-                    // With nobody connected we keep tracking the desktop but spend nothing on rendering.
+            // 3. render the new picture for the next tick
+            if (deviceLost) {
+                ReleaseDevice();
+                pending = -1;
+                dirty = true;
+            } else if (dev && dirty) {
+                if (!hasReceivers) {
+                    // Nobody is watching: spend nothing on rendering, and make sure a receiver that
+                    // connects later starts from the current desktop rather than from an old frame.
+                    haveFrame = false;
+                } else if (desk) {
                     const int slot = Render();
                     if (slot >= 0) {
                         pending = slot;
@@ -616,7 +704,75 @@ struct VideoEngine::Impl {
             }
             tick++;
         }
-        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+    }
+
+    void CameraLoop() {
+        const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        {
+            CameraCapture cam;
+            PreciseTimer timer;
+            int64_t tick = 0, lastOpenAttempt = 0, openedAt = 0;
+            bool haveFrame = false;
+
+            for (;;) {
+                if (!NextTick(timer, tick, 0)) break;
+                {
+                    std::vector<int> r;
+                    { std::lock_guard<std::mutex> lock(mx); r.swap(returned); }
+                    for (int s : r) if (s >= 0 && s < kSlots) slotState[s] = Free;
+                }
+                const int64_t now = QpcNow();
+                if (!cam.IsOpen() && now - lastOpenAttempt > freq) {
+                    lastOpenAttempt = now;
+                    if (cam.Open(cfg.cameraId, cfg.fpsN, cfg.fpsD)) { openedAt = now; SetError(L""); }
+                    else SetError(cam.Error());
+                }
+                // A device that stops delivering (unplugged, driver reset) is reopened.
+                if (cam.IsOpen()) {
+                    const int64_t last = cam.LastFrameTime();
+                    if (now - (last ? last : openedAt) > freq * 3) {
+                        cam.Close();
+                        stats->captureOk = false;
+                        SetError(L"silent");
+                    }
+                }
+
+                const bool hasReceivers = omt_send_connections(sender) > 0;
+                bool posted = false;
+                if (cam.IsOpen() && hasReceivers) {
+                    int slot = -1;
+                    for (int i = 0; i < kSlots; i++)
+                        if (slotState[i] == Free) { slot = i; break; }
+                    if (slot < 0) {
+                        stats->framesDropped++;
+                    } else {
+                        Msg m;
+                        if (cam.Latest(cpuSlot[slot], m.w, m.h, m.pitch, m.fmt)) {
+                            slotState[slot] = Busy;
+                            m.type = MsgType::New; m.slot = slot;
+                            m.data = cpuSlot[slot].data();
+                            m.ts = TimestampOf(tick);
+                            stats->width = m.w; stats->height = m.h;
+                            stats->captureOk = true;
+                            Post(m);
+                            haveFrame = true;
+                            posted = true;
+                        }
+                    }
+                } else if (!hasReceivers) {
+                    haveFrame = false;
+                }
+                if (!posted && hasReceivers && haveFrame) {
+                    Msg m;
+                    m.ts = TimestampOf(tick);
+                    Post(m);
+                }
+                tick++;
+            }
+            DrainEncoder();
+            cam.Close();
+        }
+        if (com) CoUninitialize();
     }
 
     // ---------------------------------------------------------------- encoder
@@ -627,38 +783,71 @@ struct VideoEngine::Impl {
 
         void* codec = nullptr;
         int   cw = 0, ch = 0;
-        std::vector<uint8_t> out;
+        int   badW = 0, badH = 0;       // dimensions libvmx refused, so we do not retry every frame
+        std::vector<uint8_t> out, tight;
         int   outLen = 0;
         int   held = -1;
         uint8_t* heldData = nullptr;
         int   heldPitch = 0;
+        PixFmt heldFmt = PixFmt::UYVY;
         bool  needEncode = false;   // the held picture has never been encoded
         bool  refine = false;       // still converging on a static picture
         bool  wentDown = false;
+        int   refinePasses = 0;
+        const bool screen = cfg.cameraId.empty();
 
         auto giveBack = [&](int slot) {
             std::lock_guard<std::mutex> lock(mx);
             returned.push_back(slot);
         };
         auto encode = [&]() {
+            uint8_t* src = heldData;
+            int pitch = heldPitch;
+            // libvmx mishandles one exact stride when the width is not a multiple of 64 (it allocates
+            // a scratch buffer, then neither fills nor frees it). Repack tightly in that one case.
+            const bool planar = heldFmt == PixFmt::NV12 || heldFmt == PixFmt::YV12 || heldFmt == PixFmt::I420;
+            const int bpp = heldFmt == PixFmt::BGRX ? 4 : planar ? 1 : 2;
+            if (!planar && (cw % 64) != 0 && pitch == ((cw + 63) & ~63) * bpp) {
+                const size_t row = (size_t)cw * bpp;
+                tight.resize(row * ch);
+                for (int y = 0; y < ch; y++) std::memcpy(tight.data() + row * y, src + (size_t)pitch * y, row);
+                src = tight.data();
+                pitch = (int)row;
+            }
             const int q0 = vmx.GetQuality(codec);
             const int64_t t0 = QpcNow();
-            int len = 0;
-            if (vmx.EncodeUYVY(codec, heldData, heldPitch, 0) == 0)
-                len = vmx.SaveTo(codec, out.data(), (int)out.size());
+            int rc = 1;
+            switch (heldFmt) {
+            case PixFmt::UYVY: rc = vmx.EncodeUYVY(codec, src, pitch, 0); break;
+            case PixFmt::YUY2: rc = vmx.EncodeYUY2(codec, src, pitch, 0); break;
+            case PixFmt::BGRX: rc = vmx.EncodeBGRX(codec, src, pitch, 0); break;
+            case PixFmt::NV12: rc = vmx.EncodeNV12(codec, src, pitch, src + (size_t)pitch * ch, pitch, 0); break;
+            case PixFmt::YV12:
+            case PixFmt::I420: {
+                uint8_t* p1 = src + (size_t)pitch * ch;                     // first chroma plane
+                uint8_t* p2 = p1 + (size_t)(pitch / 2) * (ch / 2);          // second chroma plane
+                const bool vFirst = heldFmt == PixFmt::YV12;
+                rc = vmx.EncodeYV12(codec, src, pitch, vFirst ? p2 : p1, pitch / 2, vFirst ? p1 : p2, pitch / 2, 0);
+                break;
+            }
+            }
+            const int len = rc == 0 ? vmx.SaveTo(codec, out.data(), (int)out.size()) : 0;
             const int us = (int)((QpcNow() - t0) * 1'000'000 / QpcFreq());
-            if (len <= 0) { needEncode = false; refine = false; return; }
+            if (len <= 0) { outLen = 0; needEncode = false; refine = false; return; }
             outLen = len;
             const int prev = stats->encodeMicros.load(std::memory_order_relaxed);
             stats->encodeMicros = prev ? (prev * 7 + us) / 8 : us;
             stats->quality = q0;
             stats->framesEncoded++;
             // SaveTo() retargets the quality for the next frame. On a static picture we keep
-            // re-encoding until it settles, so a still desktop ends up as sharp as the bitrate allows.
+            // re-encoding until it settles inside the bitrate target: stepping up while there is
+            // room, stepping down for as long as the frame is still too big.
             const int q1 = vmx.GetQuality(codec);
-            if (needEncode) { refine = true; wentDown = false; needEncode = false; }
-            if (q1 == q0 || wentDown) refine = false;
-            else if (q1 < q0) wentDown = true;
+            if (needEncode) { refine = true; wentDown = false; refinePasses = 0; needEncode = false; }
+            if (q1 == q0) refine = false;               // inside the target, or pinned at a limit
+            else if (q1 < q0) wentDown = true;          // too big: keep going down
+            else if (wentDown) refine = false;          // was too big, now under: this one is it
+            if (++refinePasses > 60) refine = false;
         };
         auto send = [&](int64_t ts) {
             if (outLen <= 0) return;
@@ -671,12 +860,13 @@ struct VideoEngine::Impl {
             f.Flags = OMTVideoFlags_None;
             f.FrameRateN = cfg.fpsN; f.FrameRateD = cfg.fpsD;
             f.AspectRatio = (float)cw / (float)ch;
-            f.ColorSpace = OMTColorSpace_BT709;
+            f.ColorSpace = (screen || ch >= 720) ? OMTColorSpace_BT709 : OMTColorSpace_BT601;
             f.Data = out.data();
             f.DataLength = outLen;
-            omt_send(sender, &f);
-            stats->framesSent++;
-            stats->bytesSent += (uint64_t)outLen;
+            if (omt_send(sender, &f) > 0) {
+                stats->framesSent++;
+                stats->bytesSent += (uint64_t)outLen;
+            }
         };
 
         for (;;) {
@@ -709,19 +899,25 @@ struct VideoEngine::Impl {
 
             if (m.type == MsgType::New) {
                 if (held >= 0) giveBack(held);
-                held = m.slot; heldData = m.data; heldPitch = m.pitch;
-                if (!codec || m.w != cw || m.h != ch) {
+                held = m.slot; heldData = m.data; heldPitch = m.pitch; heldFmt = m.fmt;
+                if ((!codec || m.w != cw || m.h != ch) && !(m.w == badW && m.h == badH)) {
                     if (codec) vmx.Destroy(codec);
                     cw = m.w; ch = m.h;
-                    codec = vmx.Create(VmxSize{ cw, ch }, kVmxProfileOmtHq, kVmxColorSpaceBt709);
-                    const double fps = (double)cfg.fpsN / cfg.fpsD;
-                    const double bytesPerFrame = cfg.mbps * 1'000'000.0 / 8.0 / fps;
-                    vmx.SetEncodingParameters(codec, (int)(bytesPerFrame * 0.95), (int)(bytesPerFrame * 1.05),
-                                              cfg.minQuality, cfg.dcShift);
-                    out.assign((size_t)cw * ch * 3 + 65536, 0);
                     outLen = 0;
+                    codec = vmx.Create(VmxSize{ cw, ch }, kVmxProfileOmtHq,
+                                       (screen || ch >= 720) ? kVmxColorSpaceBt709 : kVmxColorSpaceBt601);
+                    if (codec) {
+                        const double fps = (double)cfg.fpsN / cfg.fpsD;
+                        const double bytesPerFrame = cfg.mbps * 1'000'000.0 / 8.0 / fps;
+                        vmx.SetEncodingParameters(codec, (int)(bytesPerFrame * 0.95), (int)(bytesPerFrame * 1.05),
+                                                  SnapQualityFloor(cfg.minQuality), cfg.dcShift);
+                        out.assign((size_t)cw * ch * 3 + 65536, 0);
+                        badW = badH = 0;
+                    } else {
+                        badW = m.w; badH = m.h;
+                    }
                 }
-                needEncode = true;
+                needEncode = codec != nullptr && m.w == cw && m.h == ch;
             }
 
             if (codec && omt_send_connections(sender) > 0) {
@@ -734,6 +930,12 @@ struct VideoEngine::Impl {
         if (codec) vmx.Destroy(codec);
     }
 };
+
+std::wstring VideoEngine::CaptureError() const {
+    if (!d_) return {};
+    std::lock_guard<std::mutex> lock(d_->errMx);
+    return d_->captureError;
+}
 
 VideoEngine::VideoEngine() = default;
 VideoEngine::~VideoEngine() { Stop(); }
@@ -753,6 +955,8 @@ bool VideoEngine::Start(void* sender, const VideoConfig& cfg, int64_t originQpc,
     d->cfg = cfg;
     if (d->cfg.fpsN <= 0 || d->cfg.fpsD <= 0) { d->cfg.fpsN = 60; d->cfg.fpsD = 1; }
     d->origin = originQpc;
+    d->freq = QpcFreq();
+    d->interval = d->freq * d->cfg.fpsD / d->cfg.fpsN;
     d->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     d->encThread = std::thread([d] { d->EncodeThread(); });
     d->capThread = std::thread([d] { d->CaptureThread(); });
@@ -773,11 +977,7 @@ void VideoEngine::Stop() {
     d->cv.notify_all();
     d->cvAck.notify_all();
     if (d->encThread.joinable()) d->encThread.join();
-    {
-        // every slot is back now: unmap whatever is still mapped before releasing the device
-        std::lock_guard<std::mutex> lock(d->mx);
-        d->returned.clear();
-    }
+    // every slot is back now: unmap whatever is still mapped before releasing the device
     if (d->ctx) {
         for (int i = 0; i < kSlots; i++)
             if (d->slotState[i] == Impl::Busy && d->staging[i]) d->ctx->Unmap(d->staging[i].Get(), 0);

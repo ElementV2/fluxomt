@@ -54,6 +54,9 @@ int main(int argc, char** argv) {
     int64_t lastArrive = 0; double arrMin = 1e9, arrMax = 0, arrSum = 0, arrSq = 0;
     long long aSamples = 0; float aPeak = 0; double aSq = 0;
     bool dumped = false;
+    uint64_t lastHash = 0;
+    int distinct = 0;
+    const int dumpAt = argc > 4 ? atoi(argv[4]) : 30;      // which frame to save
     const int64_t deadline0 = Now() + (int64_t)(15 * freq);
 
     for (;;) {
@@ -75,7 +78,19 @@ int main(int argc, char** argv) {
             }
             lastArrive = t;
             vFrames++;
-            if (bmp && !dumped && vFrames == 30 && f->Data && f->Codec == OMTCodec_BGRA) {
+            if (f->Data && f->Codec == OMTCodec_BGRA) {
+                // cheap fingerprint of the picture: tells repeated frames from new ones
+                uint64_t hash = 1469598103934665603ull;
+                const uint8_t* px = (const uint8_t*)f->Data;
+                for (int y = 0; y < h; y += 37)
+                    for (int x = (y / 37) % 13; x < w; x += 41) {
+                        const uint32_t v = *(const uint32_t*)(px + (size_t)y * f->Stride + (size_t)x * 4) & 0x00FFFFFF;
+                        hash = (hash ^ v) * 1099511628211ull;
+                    }
+                if (hash != lastHash) distinct++;
+                lastHash = hash;
+            }
+            if (bmp && !dumped && vFrames == dumpAt && f->Data && f->Codec == OMTCodec_BGRA) {
                 SaveBmp(bmp, (const uint8_t*)f->Data, w, h, f->Stride);
                 dumped = true;
             }
@@ -97,6 +112,7 @@ int main(int argc, char** argv) {
     printf("\n--- video ---\n");
     printf("frames: %d in %.2f s  => %.3f fps (declared %d/%d = %.3f)\n", vFrames, elapsed, vFrames > 1 ? (vFrames - 1) / elapsed : 0.0,
            fpsN, fpsD, fpsD ? (double)fpsN / fpsD : 0.0);
+    printf("distinct pictures: %d of %d\n", distinct, vFrames);
     printf("size: %dx%d\n", w, h);
     if (vFrames > 1) {
         const int n = vFrames - 1;

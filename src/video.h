@@ -1,9 +1,11 @@
-// FluxOMT - video engine: DXGI desktop duplication -> GPU UYVY conversion -> VMX encode -> OMT.
+// FluxOMT - video engine: a display (DXGI desktop duplication, GPU UYVY conversion) or a capture
+// device (DirectShow) -> VMX encode -> OMT.
 #pragma once
 #include "common.h"
 
 struct VideoConfig {
     std::wstring displayName;   // GDI device name (\.\DISPLAY1); empty = first display
+    std::wstring cameraId;      // when set, capture this DirectShow device instead of a display
     int  outW = 0, outH = 0;    // 0 = native resolution
     int  fpsN = 60, fpsD = 1;
     double mbps = 260.0;        // target bitrate at the chosen frame rate
@@ -38,6 +40,9 @@ public:
     // `sender` is an omt_send_t*. `originQpc` is the shared A/V clock origin.
     bool Start(void* sender, const VideoConfig& cfg, int64_t originQpc, std::wstring& error);
     void Stop();
+    // Empty while the source delivers. Otherwise: "display" (screen not found), "silent" (the
+    // device stopped sending) or the failing step of the device open, with its error code.
+    std::wstring CaptureError() const;
     VideoStats stats;
 
 private:
