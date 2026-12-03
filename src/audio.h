@@ -1,0 +1,45 @@
+// FluxOMT - audio engine: an always-on OBS-style mixer.
+// Four strips (2 playback devices captured in loopback, 2 inputs), each with its own device,
+// fader, mute and meter, mixed to 48 kHz stereo float and sent over OMT while a stream is live.
+#pragma once
+#include "common.h"
+
+enum class AudioKind { Output, Input };
+
+constexpr int kAudioStrips = 4;
+inline AudioKind StripKind(int strip) { return strip < 2 ? AudioKind::Output : AudioKind::Input; }
+
+struct AudioDeviceInfo {
+    std::wstring id;
+    std::wstring name;
+};
+// Both need COM initialised on the calling thread.
+std::vector<AudioDeviceInfo> EnumerateAudioDevices(AudioKind kind);
+std::wstring DefaultAudioDeviceName(AudioKind kind);
+
+class AudioEngine {
+public:
+    AudioEngine();
+    ~AudioEngine();
+    bool Start();
+    void Stop();
+
+    // id: L"off" disables the strip, L"" follows the Windows default device, anything else is an endpoint id.
+    void SetDevice(int strip, const std::wstring& id);
+    void SetGain(int strip, float linear);
+    void SetMuted(int strip, bool muted);
+
+    // `sender` is an omt_send_t*. Audio is only sent between Attach and Detach.
+    void Attach(void* sender, int64_t originQpc);
+    void Detach();
+
+    // Peak (linear, post-fader) since the previous call.
+    void ReadStripPeak(int strip, float& left, float& right);
+    void ReadMasterPeak(float& left, float& right);
+    float ReadLimiterGain();            // lowest limiter gain since the previous call (1 = not limiting)
+    bool StripOpen(int strip) const;    // the strip's device is currently being captured
+
+private:
+    struct Impl;
+    Impl* d_ = nullptr;
+};

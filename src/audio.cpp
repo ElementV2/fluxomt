@@ -1,0 +1,611 @@
+// FluxOMT - audio engine implementation.
+//
+// One real-time thread, paced on the same clock as the video, does everything:
+//   capture (WASAPI shared mode, loopback for playback devices)
+//   -> stereo fold-down -> per-strip drift-compensating sinc resampler
+//   -> fader / mute (click-free ramps) -> sum -> look-ahead limiter -> OMT.
+//
+// Every sound card runs on its own crystal, so each strip is continuously re-timed to the
+// stream clock by a few ppm with a 32-tap windowed-sinc interpolator. That keeps audio and
+// video locked for hours without ever dropping or repeating samples (the usual source of clicks).
+#include "audio.h"
+#include "libomt.h"
+
+#include <objbase.h>
+#include <mmdeviceapi.h>
+#include <mmreg.h>
+#include <audioclient.h>
+#include <propidl.h>
+#include <propsys.h>
+#include <avrt.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <thread>
+
+namespace {
+
+constexpr int    kRate = 48000;
+constexpr int    kBlock = 480;                 // 10 ms
+constexpr int    kTaps = 32;
+constexpr int    kHalf = kTaps / 2;
+constexpr int    kHist = kHalf - 1;            // frames kept behind the read position
+constexpr int    kPhases = 256;
+constexpr int    kRingCap = kRate;             // 1 s
+constexpr double kTargetAhead = kBlock + 960;  // one block + 20 ms of safety
+constexpr float  kLimiterCeiling = 0.891f;     // -1 dBFS
+constexpr int    kLook = 96;                   // 2 ms look-ahead
+constexpr int    kWin = kLook + 1;
+// Age of the first sample of a block when it is sent: buffering + device period + limiter.
+constexpr int64_t kLatencyTicks = (int64_t)((kTargetAhead / kRate + 0.010 + (double)kLook / kRate) * kTicksPerSecond);
+
+const GUID kSubtypeFloat = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+const PROPERTYKEY kFriendlyName = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
+
+float g_sinc[kPhases + 1][kTaps];
+
+void InitSinc() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    const double pi = 3.14159265358979323846;
+    const double beta = 9.0;
+    auto bessel = [](double x) {
+        double sum = 1.0, term = 1.0;
+        for (int k = 1; k < 40; k++) {
+            term *= (x / (2.0 * k)) * (x / (2.0 * k));
+            sum += term;
+        }
+        return sum;
+    };
+    const double norm = bessel(beta);
+    for (int p = 0; p <= kPhases; p++) {
+        const double frac = (double)p / kPhases;
+        double h[kTaps], sum = 0.0;
+        for (int j = 0; j < kTaps; j++) {
+            const double t = (double)(j - kHist) - frac;
+            const double w = std::fabs(t) / kHalf;
+            const double win = w < 1.0 ? bessel(beta * std::sqrt(1.0 - w * w)) / norm : 0.0;
+            const double s = std::fabs(t) < 1e-12 ? 1.0 : std::sin(pi * t) / (pi * t);
+            h[j] = s * win;
+            sum += h[j];
+        }
+        for (int j = 0; j < kTaps; j++) g_sinc[p][j] = (float)(h[j] / sum);
+    }
+}
+
+void StoreMax(std::atomic<float>& a, float v) {
+    float cur = a.load(std::memory_order_relaxed);
+    while (v > cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
+}
+void StoreMin(std::atomic<float>& a, float v) {
+    float cur = a.load(std::memory_order_relaxed);
+    while (v < cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
+}
+
+std::wstring DeviceName(IMMDevice* dev) {
+    std::wstring name;
+    ComPtr<IPropertyStore> props;
+    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props))) {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        if (SUCCEEDED(props->GetValue(kFriendlyName, &v)) && v.vt == VT_LPWSTR && v.pwszVal) name = v.pwszVal;
+        PropVariantClear(&v);
+    }
+    return name;
+}
+
+struct Source {
+    AudioKind kind = AudioKind::Output;
+
+    // requested by the UI (guarded by Impl::cfgMx)
+    std::wstring wantId = L"off";
+
+    // shared
+    std::atomic<float> gain{ 1.0f };
+    std::atomic<bool>  muted{ false };
+    std::atomic<float> peakL{ 0.0f }, peakR{ 0.0f };
+    std::atomic<bool>  open{ false };
+
+    // audio thread only
+    std::wstring id = L"off";
+    std::wstring openId;
+    ComPtr<IAudioClient>        client;
+    ComPtr<IAudioCaptureClient> cap;
+    int nch = 0;
+    std::vector<float> cl, cr;      // fold-down coefficients per input channel
+    std::vector<float> ring;        // interleaved stereo
+    int    count = 0;               // frames stored
+    double pos = kHist;             // fractional read position
+    bool   primed = false;
+    double fillAvg = kTargetAhead;
+    float  faderCur = 1.0f, mixCur = 1.0f;
+    int64_t lastAttempt = 0;
+
+    void ResetRing() {
+        if (ring.size() != (size_t)kRingCap * 2) ring.assign((size_t)kRingCap * 2, 0.0f);
+        std::fill(ring.begin(), ring.begin() + kHist * 2, 0.0f);
+        count = kHist;
+        pos = kHist;
+        primed = false;
+        fillAvg = kTargetAhead;
+    }
+
+    void Close() {
+        if (client) client->Stop();
+        cap.Reset();
+        client.Reset();
+        open = false;
+        openId.clear();
+    }
+
+    void BuildFoldDown(DWORD mask) {
+        cl.assign(nch, 0.0f);
+        cr.assign(nch, 0.0f);
+        if (nch == 1) { cl[0] = cr[0] = 1.0f; return; }
+        if (nch == 2) { cl[0] = 1.0f; cr[1] = 1.0f; return; }
+        if (mask == 0) mask = nch == 4 ? 0x33 : nch == 6 ? 0x3F : nch == 8 ? 0x63F : 0x3;
+        const float c = 0.70710678f;
+        int ch = 0;
+        for (int bit = 0; bit < 18 && ch < nch; bit++) {
+            if (!(mask & (1u << bit))) continue;
+            switch (1u << bit) {
+            case 0x1:   cl[ch] = 1.0f; break;               // front left
+            case 0x2:   cr[ch] = 1.0f; break;               // front right
+            case 0x4:   cl[ch] = cr[ch] = c; break;         // centre
+            case 0x8:   break;                              // LFE
+            case 0x10:  cl[ch] = c; break;                  // back left
+            case 0x20:  cr[ch] = c; break;                  // back right
+            case 0x40:  cl[ch] = c; break;                  // front left of centre
+            case 0x80:  cr[ch] = c; break;                  // front right of centre
+            case 0x100: cl[ch] = cr[ch] = 0.5f; break;      // back centre
+            case 0x200: cl[ch] = c; break;                  // side left
+            case 0x400: cr[ch] = c; break;                  // side right
+            default: break;
+            }
+            ch++;
+        }
+    }
+
+    bool TryOpen(IMMDeviceEnumerator* en) {
+        Close();
+        ComPtr<IMMDevice> dev;
+        const EDataFlow flow = kind == AudioKind::Output ? eRender : eCapture;
+        HRESULT hr = id.empty() ? en->GetDefaultAudioEndpoint(flow, eConsole, &dev) : en->GetDevice(id.c_str(), &dev);
+        if (FAILED(hr) || !dev) return false;
+        DWORD state = 0;
+        if (FAILED(dev->GetState(&state)) || state != DEVICE_STATE_ACTIVE) return false;
+        LPWSTR wid = nullptr;
+        if (SUCCEEDED(dev->GetId(&wid)) && wid) { openId = wid; CoTaskMemFree(wid); }
+
+        ComPtr<IAudioClient> c;
+        if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(c.GetAddressOf())))) return false;
+        WAVEFORMATEX* mix = nullptr;
+        if (FAILED(c->GetMixFormat(&mix)) || !mix) return false;
+        const int channels = mix->nChannels;
+        DWORD mask = 0;
+        if (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix->cbSize >= 22)
+            mask = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(mix)->dwChannelMask;
+        CoTaskMemFree(mix);
+        if (channels < 1 || channels > 18) return false;
+
+        // Ask WASAPI for 48 kHz float with the device's own channel layout; Windows' high quality
+        // converter handles the sample rate, we do the fold-down to stereo ourselves.
+        WAVEFORMATEXTENSIBLE wf{};
+        wf.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+        wf.Format.nChannels = (WORD)channels;
+        wf.Format.nSamplesPerSec = kRate;
+        wf.Format.wBitsPerSample = 32;
+        wf.Format.nBlockAlign = (WORD)(channels * 4);
+        wf.Format.nAvgBytesPerSec = kRate * channels * 4;
+        wf.Format.cbSize = 22;
+        wf.Samples.wValidBitsPerSample = 32;
+        wf.dwChannelMask = mask ? mask : (channels == 1 ? 0x4u : channels == 2 ? 0x3u : 0u);
+        wf.SubFormat = kSubtypeFloat;
+        DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        if (kind == AudioKind::Output) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+        if (FAILED(c->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2'000'000, 0, &wf.Format, nullptr))) return false;
+        ComPtr<IAudioCaptureClient> cc;
+        if (FAILED(c->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(cc.GetAddressOf())))) return false;
+        if (FAILED(c->Start())) return false;
+
+        nch = channels;
+        BuildFoldDown(mask);
+        ResetRing();
+        client = c;
+        cap = cc;
+        open = true;
+        return true;
+    }
+
+    void Push(const float* src, int frames) {
+        if (frames <= 0) return;
+        if (frames > kRingCap / 2) { if (src) src += (size_t)(frames - kRingCap / 2) * nch; frames = kRingCap / 2; }
+        if (count + frames > kRingCap) {
+            const int drop = std::min(count, count + frames - kRingCap);
+            std::memmove(ring.data(), ring.data() + (size_t)drop * 2, (size_t)(count - drop) * 2 * sizeof(float));
+            count -= drop;
+            pos = std::max((double)kHist, pos - drop);
+        }
+        float* dst = ring.data() + (size_t)count * 2;
+        if (!src) {
+            std::memset(dst, 0, (size_t)frames * 2 * sizeof(float));
+        } else if (nch == 2) {
+            std::memcpy(dst, src, (size_t)frames * 2 * sizeof(float));
+        } else if (nch == 1) {
+            for (int i = 0; i < frames; i++) { dst[2 * i] = src[i]; dst[2 * i + 1] = src[i]; }
+        } else {
+            for (int i = 0; i < frames; i++) {
+                float l = 0.0f, r = 0.0f;
+                const float* f = src + (size_t)i * nch;
+                for (int c = 0; c < nch; c++) { l += f[c] * cl[c]; r += f[c] * cr[c]; }
+                dst[2 * i] = l; dst[2 * i + 1] = r;
+            }
+        }
+        count += frames;
+    }
+
+    // Empties the device buffer. Returns false when the device went away.
+    bool Drain() {
+        for (;;) {
+            UINT32 packet = 0;
+            HRESULT hr = cap->GetNextPacketSize(&packet);
+            if (FAILED(hr)) return false;
+            if (packet == 0) return true;
+            BYTE* data = nullptr;
+            UINT32 frames = 0;
+            DWORD flags = 0;
+            hr = cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+            if (FAILED(hr)) return false;
+            if (hr == AUDCLNT_S_BUFFER_EMPTY) return true;
+            Push((flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : reinterpret_cast<const float*>(data), (int)frames);
+            cap->ReleaseBuffer(frames);
+        }
+    }
+
+    // Produces one block of interleaved stereo re-timed to the stream clock. False = nothing to play.
+    bool Produce(float* out) {
+        double ahead = count - pos;
+        if (!primed) {
+            if (ahead < kTargetAhead) return false;
+            if (ahead > kTargetAhead + 2400) pos = count - kTargetAhead;
+            primed = true;
+            fillAvg = count - pos;
+        } else if (ahead > kTargetAhead + 4800) {
+            pos = count - kTargetAhead;     // far too much buffered (system stall): jump back to nominal latency
+            fillAvg = kTargetAhead;
+        }
+        ahead = count - pos;
+        fillAvg += (ahead - fillAvg) * 0.005;
+        const double ratio = 1.0 + std::clamp((fillAvg - kTargetAhead) / (kRate * 8.0), -0.003, 0.003);
+        if (pos + kBlock * ratio + kHalf + 1 > count) {
+            // Ran dry. Normal for loopback when nothing is playing: wait for sound to come back.
+            ResetRing();
+            return false;
+        }
+        const float* x = ring.data();
+        double p = pos;
+        for (int i = 0; i < kBlock; i++, p += ratio) {
+            const int ip = (int)p;
+            const float f = (float)(p - ip) * kPhases;
+            int ph = (int)f;
+            float a = f - (float)ph;
+            if (ph >= kPhases) { ph = kPhases - 1; a = 1.0f; }   // float rounding at the very end of a phase
+            const float* h0 = g_sinc[ph];
+            const float* h1 = g_sinc[ph + 1];
+            const float* s = x + (size_t)(ip - kHist) * 2;
+            float l = 0.0f, r = 0.0f;
+            for (int j = 0; j < kTaps; j++) {
+                const float c = h0[j] + (h1[j] - h0[j]) * a;
+                l += s[2 * j] * c;
+                r += s[2 * j + 1] * c;
+            }
+            out[2 * i] = l;
+            out[2 * i + 1] = r;
+        }
+        pos = p;
+        const int adv = (int)pos - kHist;
+        if (adv > 0) {
+            std::memmove(ring.data(), ring.data() + (size_t)adv * 2, (size_t)(count - adv) * 2 * sizeof(float));
+            count -= adv;
+            pos -= adv;
+        }
+        return true;
+    }
+};
+
+// Stereo-linked look-ahead peak limiter: instant, distortion-free attack (the gain is already
+// down when the peak arrives), smooth 200 ms release. Guarantees the mix never clips.
+struct Limiter {
+    float dl[kLook] = {}, dr[kLook] = {};
+    int   di = 0;
+    float envBuf[kWin], minBuf[kWin];
+    int   ei = 0, mi = 0;
+    double minSum = kWin;
+    float env = 1.0f;
+    int   quiet = 1 << 20;
+    float release = 1.0f - std::exp(-1.0f / (0.2f * kRate));
+
+    Limiter() {
+        for (auto& v : envBuf) v = 1.0f;
+        for (auto& v : minBuf) v = 1.0f;
+    }
+
+    float Process(float& l, float& r) {
+        const float peak = std::max(std::fabs(l), std::fabs(r));
+        const float g = peak > kLimiterCeiling ? kLimiterCeiling / peak : 1.0f;
+        env = std::min(g, env + (1.0f - env) * release);
+        float s = 1.0f;
+        if (env < 0.9999f) quiet = 0; else if (quiet < (1 << 20)) quiet++;
+        if (quiet <= 2 * kWin + 2) {
+            envBuf[ei] = env;
+            ei = (ei + 1) % kWin;
+            float m = envBuf[0];
+            for (int k = 1; k < kWin; k++) m = std::min(m, envBuf[k]);
+            minSum += (double)m - minBuf[mi];
+            minBuf[mi] = m;
+            mi = (mi + 1) % kWin;
+            s = (float)(minSum / kWin);
+        } else if (quiet == 2 * kWin + 3) {
+            for (auto& v : envBuf) v = 1.0f;
+            for (auto& v : minBuf) v = 1.0f;
+            minSum = kWin;
+        }
+        const float ol = dl[di] * s, orr = dr[di] * s;
+        dl[di] = l; dr[di] = r;
+        di = (di + 1) % kLook;
+        l = std::clamp(ol, -1.0f, 1.0f);
+        r = std::clamp(orr, -1.0f, 1.0f);
+        return s;
+    }
+};
+
+} // namespace
+
+std::vector<AudioDeviceInfo> EnumerateAudioDevices(AudioKind kind) {
+    std::vector<AudioDeviceInfo> out;
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) return out;
+    ComPtr<IMMDeviceCollection> coll;
+    if (FAILED(en->EnumAudioEndpoints(kind == AudioKind::Output ? eRender : eCapture, DEVICE_STATE_ACTIVE, &coll))) return out;
+    UINT n = 0;
+    coll->GetCount(&n);
+    for (UINT i = 0; i < n; i++) {
+        ComPtr<IMMDevice> dev;
+        if (FAILED(coll->Item(i, &dev))) continue;
+        LPWSTR wid = nullptr;
+        if (FAILED(dev->GetId(&wid)) || !wid) continue;
+        AudioDeviceInfo info;
+        info.id = wid;
+        CoTaskMemFree(wid);
+        info.name = DeviceName(dev.Get());
+        if (info.name.empty()) info.name = L"Périphérique audio";
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+
+std::wstring DefaultAudioDeviceName(AudioKind kind) {
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) return {};
+    ComPtr<IMMDevice> dev;
+    if (FAILED(en->GetDefaultAudioEndpoint(kind == AudioKind::Output ? eRender : eCapture, eConsole, &dev)) || !dev) return {};
+    return DeviceName(dev.Get());
+}
+
+struct AudioEngine::Impl {
+    Source src[kAudioStrips];
+    std::mutex cfgMx;
+    std::atomic<uint32_t> cfgVersion{ 1 };
+
+    std::mutex sendMx;
+    omt_send_t* sender = nullptr;
+    int64_t origin = 0;
+    uint32_t attachGen = 0;
+
+    std::atomic<float> masterL{ 0.0f }, masterR{ 0.0f }, limiterMin{ 1.0f };
+
+    HANDLE stopEvent = nullptr;
+    std::thread thread;
+
+    void Thread() {
+        SetThreadDescription(GetCurrentThread(), L"FluxOMT audio");
+        const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        DWORD taskIndex = 0;
+        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+        if (!mmcss) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        {
+            ComPtr<IMMDeviceEnumerator> en;
+            CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
+
+            PreciseTimer timer;
+            Limiter limiter;
+            const int64_t freq = QpcFreq();
+            const int64_t t0 = QpcNow();
+            int64_t  n = 0;
+            uint32_t seenCfg = 0, seenAttach = 0;
+            int64_t  tsBase = 0, tsBlock0 = 0;
+            int64_t  lastHousekeeping = 0;
+            float tmp[kBlock * 2];
+            float mixL[kBlock], mixR[kBlock];
+            float planar[kBlock * 2];
+
+            for (;;) {
+                const int64_t target = t0 + n * kBlock * freq / kRate;
+                if (!timer.WaitUntil(target, stopEvent)) break;
+                const int64_t now = QpcNow();
+                if (now - target > freq / 4) {      // long stall: resynchronise, never burst
+                    n += (now - target) * kRate / freq / kBlock;
+                    continue;
+                }
+
+                // --- device management
+                const uint32_t ver = cfgVersion.load(std::memory_order_acquire);
+                if (ver != seenCfg) {
+                    seenCfg = ver;
+                    std::lock_guard<std::mutex> lock(cfgMx);
+                    for (auto& s : src) {
+                        if (s.wantId != s.id) {
+                            s.Close();
+                            s.id = s.wantId;
+                            s.lastAttempt = 0;
+                            s.peakL = 0.0f; s.peakR = 0.0f;
+                        }
+                    }
+                    lastHousekeeping = 0;
+                }
+                if (en && now - lastHousekeeping > freq) {
+                    lastHousekeeping = now;
+                    for (auto& s : src) {
+                        if (s.id == L"off") continue;
+                        if (s.client && s.id.empty()) {
+                            // follow the Windows default device when the user switches it
+                            ComPtr<IMMDevice> def;
+                            LPWSTR wid = nullptr;
+                            if (SUCCEEDED(en->GetDefaultAudioEndpoint(s.kind == AudioKind::Output ? eRender : eCapture, eConsole, &def)) && def &&
+                                SUCCEEDED(def->GetId(&wid)) && wid) {
+                                if (s.openId != wid) s.Close();
+                                CoTaskMemFree(wid);
+                            }
+                        }
+                        if (!s.client) s.TryOpen(en.Get());
+                    }
+                }
+
+                // --- capture + mix
+                std::memset(mixL, 0, sizeof(mixL));
+                std::memset(mixR, 0, sizeof(mixR));
+                bool anyStrip = false;
+                for (auto& s : src) {
+                    if (s.id != L"off") anyStrip = true;
+                    if (!s.client) continue;
+                    if (!s.Drain()) { s.Close(); continue; }   // unplugged: housekeeping reopens it
+                    const float g1 = s.gain.load(std::memory_order_relaxed);
+                    const float m1 = s.muted.load(std::memory_order_relaxed) ? 0.0f : 1.0f;
+                    if (!s.Produce(tmp)) { s.faderCur = g1; s.mixCur = m1; continue; }
+                    const float g0 = s.faderCur, m0 = s.mixCur;
+                    float pl = 0.0f, pr = 0.0f;
+                    for (int i = 0; i < kBlock; i++) {
+                        const float t = (float)(i + 1) / kBlock;
+                        const float gf = g0 + (g1 - g0) * t;
+                        const float gm = m0 + (m1 - m0) * t;
+                        const float l = tmp[2 * i] * gf, r = tmp[2 * i + 1] * gf;
+                        pl = std::max(pl, std::fabs(l));
+                        pr = std::max(pr, std::fabs(r));
+                        mixL[i] += l * gm;
+                        mixR[i] += r * gm;
+                    }
+                    s.faderCur = g1; s.mixCur = m1;
+                    StoreMax(s.peakL, pl);
+                    StoreMax(s.peakR, pr);
+                }
+
+                float ml = 0.0f, mr = 0.0f, lim = 1.0f;
+                for (int i = 0; i < kBlock; i++) {
+                    float l = mixL[i], r = mixR[i];
+                    lim = std::min(lim, limiter.Process(l, r));
+                    planar[i] = l;
+                    planar[kBlock + i] = r;
+                    ml = std::max(ml, std::fabs(l));
+                    mr = std::max(mr, std::fabs(r));
+                }
+                StoreMax(masterL, ml);
+                StoreMax(masterR, mr);
+                StoreMin(limiterMin, lim);
+
+                // --- send
+                {
+                    std::lock_guard<std::mutex> lock(sendMx);
+                    if (sender && anyStrip) {
+                        if (attachGen != seenAttach) {
+                            seenAttach = attachGen;
+                            tsBlock0 = n;
+                            tsBase = (target - origin) * kTicksPerSecond / freq + kTimestampBase - kLatencyTicks;
+                            if (tsBase < 0) tsBase = 0;
+                        }
+                        OMTMediaFrame f{};
+                        f.Type = OMTFrameType_Audio;
+                        f.Timestamp = tsBase + (n - tsBlock0) * (kTicksPerSecond * kBlock / kRate);
+                        f.Codec = OMTCodec_FPA1;
+                        f.SampleRate = kRate;
+                        f.Channels = 2;
+                        f.SamplesPerChannel = kBlock;
+                        f.Data = planar;
+                        f.DataLength = sizeof(planar);
+                        omt_send(sender, &f);
+                    }
+                }
+                n++;
+            }
+            for (auto& s : src) s.Close();
+        }
+        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+        if (com) CoUninitialize();
+    }
+};
+
+AudioEngine::AudioEngine() : d_(new Impl()) {
+    for (int i = 0; i < kAudioStrips; i++) d_->src[i].kind = StripKind(i);
+}
+AudioEngine::~AudioEngine() {
+    Stop();
+    delete d_;
+}
+
+bool AudioEngine::Start() {
+    if (d_->thread.joinable()) return true;
+    InitSinc();
+    d_->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    d_->thread = std::thread([this] { d_->Thread(); });
+    return true;
+}
+
+void AudioEngine::Stop() {
+    if (!d_->thread.joinable()) return;
+    SetEvent(d_->stopEvent);
+    d_->thread.join();
+    CloseHandle(d_->stopEvent);
+    d_->stopEvent = nullptr;
+}
+
+void AudioEngine::SetDevice(int strip, const std::wstring& id) {
+    if (strip < 0 || strip >= kAudioStrips) return;
+    {
+        std::lock_guard<std::mutex> lock(d_->cfgMx);
+        d_->src[strip].wantId = id;
+    }
+    d_->cfgVersion.fetch_add(1, std::memory_order_release);
+}
+void AudioEngine::SetGain(int strip, float linear) {
+    if (strip >= 0 && strip < kAudioStrips) d_->src[strip].gain = linear;
+}
+void AudioEngine::SetMuted(int strip, bool muted) {
+    if (strip >= 0 && strip < kAudioStrips) d_->src[strip].muted = muted;
+}
+
+void AudioEngine::Attach(void* sender, int64_t originQpc) {
+    std::lock_guard<std::mutex> lock(d_->sendMx);
+    d_->sender = static_cast<omt_send_t*>(sender);
+    d_->origin = originQpc;
+    d_->attachGen++;
+}
+void AudioEngine::Detach() {
+    std::lock_guard<std::mutex> lock(d_->sendMx);
+    d_->sender = nullptr;
+}
+
+void AudioEngine::ReadStripPeak(int strip, float& left, float& right) {
+    left = right = 0.0f;
+    if (strip < 0 || strip >= kAudioStrips) return;
+    left = d_->src[strip].peakL.exchange(0.0f);
+    right = d_->src[strip].peakR.exchange(0.0f);
+}
+void AudioEngine::ReadMasterPeak(float& left, float& right) {
+    left = d_->masterL.exchange(0.0f);
+    right = d_->masterR.exchange(0.0f);
+}
+float AudioEngine::ReadLimiterGain() { return d_->limiterMin.exchange(1.0f); }
+bool AudioEngine::StripOpen(int strip) const {
+    return strip >= 0 && strip < kAudioStrips && d_->src[strip].open.load();
+}
