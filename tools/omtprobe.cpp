@@ -1,5 +1,5 @@
 // omtprobe - command line OMT receiver used to validate a FluxOMT stream.
-// Usage: omtprobe [address] [seconds] [frame.bmp]
+// Usage: omtprobe [address | auto | list] [seconds] [frame.bmp]
 // Prints frame cadence, timestamp regularity, audio levels, and can dump one decoded frame.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -33,6 +33,14 @@ int main(int argc, char** argv) {
     const double seconds = argc > 2 ? atof(argv[2]) : 5.0;
     const char* bmp = argc > 3 ? argv[3] : nullptr;
 
+    // "list": prints the sources discovered in two seconds, connects to none
+    if (address == "list") {
+        Sleep(2000);
+        int count = 0;
+        char** list = omt_discovery_getaddresses(&count);
+        for (int i = 0; i < count; i++) printf("found: %s\n", list[i]);
+        return 0;
+    }
     if (address.empty() || address == "auto") {
         address.clear();
         for (int tries = 0; tries < 50 && address.empty(); tries++) {
