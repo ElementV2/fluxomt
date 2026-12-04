@@ -386,7 +386,7 @@ struct Tile : ui::Control {
 
     bool interactive() const override { return true; }
     bool focusable() const override { return true; }
-    float focusRadius() const override { return 8.0f; }
+    float focusRadius() const override { return 0.0f; }
     void press(float x, float y) override;
     void drag(float x, float y) override;
     void release(float x, float y, bool inside) override;
@@ -638,11 +638,12 @@ public:
         scene.accent = ToD2D(ui::T.accent); scene.green = ToD2D(ui::T.green);
         scene.yellow = ToD2D(ui::T.yellow); scene.red = ToD2D(ui::T.red);
         const float s = scale();
+        const float ox = area_.x - framePad(), oy = area_.y - framePad();      // where the render window starts
         for (Tile* t : tiles_) {
             if (!t->visible) continue;
             TileView v;
-            v.rect = { (LONG)std::lround((t->r.x - area_.x) * s), (LONG)std::lround((t->r.y - area_.y) * s),
-                       (LONG)std::lround((t->r.right() - area_.x) * s), (LONG)std::lround((t->r.bottom() - area_.y) * s) };
+            v.rect = { (LONG)std::lround((t->r.x - ox) * s), (LONG)std::lround((t->r.y - oy) * s),
+                       (LONG)std::lround((t->r.right() - ox) * s), (LONG)std::lround((t->r.bottom() - oy) * s) };
             v.rx = t->rx;
             if (!t->address.empty()) SplitAddress(t->address, v.name, v.host);
             v.selected = t->selected; v.dropTarget = t->dropTarget; v.hovered = t->hovered;
@@ -864,13 +865,16 @@ private:
         mute_->r = { volume_->r.x - 6 - 28, 8, 28, 24 };
     }
 
+    // room around the mosaic for the frames drawn outside the tiles (none in full screen)
+    float framePad() const { return fullScreen() ? 0.0f : 5.0f; }
+
     const Layout& layout() const { return kLayouts[std::clamp(layout_->current, 0, (int)kLayouts.size() - 1)]; }
 
     // Lays the tiles out for the chosen layout (or one tile alone) and moves the render window.
     void applyLayout() {
         const Layout& l = layout();
         const bool fs = fullScreen();
-        const float top = fs ? 0.0f : kBar, margin = fs ? 0.0f : 10.0f, gap = fs ? 2.0f : 6.0f;
+        const float top = fs ? 0.0f : kBar, margin = fs ? 0.0f : 10.0f, gap = fs ? 2.0f : 8.0f;
         area_ = { margin, top, std::max(1.0f, width() - 2 * margin), std::max(1.0f, height() - top - margin) };
         if (solo_ >= (int)l.cells.size()) solo_ = -1;
         for (int i = 0; i < kMaxTiles; i++) {
@@ -888,9 +892,11 @@ private:
             t->r = { area_.x + c.x * (cw + gap), area_.y + c.y * (ch + gap), cw * c.w + gap * (c.w - 1), ch * c.h + gap * (c.h - 1) };
         }
         if (focused() && !focused()->visible) setFocus(nullptr);
-        const float s = scale();
-        SetWindowPos(canvas_, nullptr, (int)std::lround(area_.x * s), (int)std::lround(area_.y * s),
-                     std::max(1, (int)std::lround(area_.w * s)), std::max(1, (int)std::lround(area_.h * s)), SWP_NOZORDER | SWP_NOACTIVATE);
+        // the render window reaches a little past the tiles: the selection frame is drawn around them
+        const float s = scale(), pad = framePad();
+        SetWindowPos(canvas_, nullptr, (int)std::lround((area_.x - pad) * s), (int)std::lround((area_.y - pad) * s),
+                     std::max(1, (int)std::lround((area_.w + 2 * pad) * s)), std::max(1, (int)std::lround((area_.h + 2 * pad) * s)),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
         if (renderer_) renderer_->resized();
         syncReceivers();
         repaint();

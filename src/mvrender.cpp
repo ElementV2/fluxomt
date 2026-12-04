@@ -260,8 +260,8 @@ struct Renderer::Impl {
         const D2D1_RECT_F r = { (float)tv.rect.left, (float)tv.rect.top, (float)tv.rect.right, (float)tv.rect.bottom };
         const float w = r.right - r.left, h = r.bottom - r.top;
         if (w < 2 || h < 2) return;
-        const float radius = scene.square ? 0.0f : 8.0f * s;
-        FillRound(r, radius, Black());
+        // square, like the pictures they hold
+        FillRound(r, 0.0f, Black());
 
         const ReceiverInfo info = g ? g->info : ReceiverInfo{};
         const bool live = g && g->bitmap && info.state == ReceiverInfo::Live;
@@ -361,9 +361,9 @@ struct Renderer::Impl {
             }
         }
 
-        if (tv.dropTarget) StrokeRound(r, 1.5f * s, radius, scene.accent, 3.0f * s);
-        else if (tv.focusRing) StrokeRound(r, 1.5f * s, radius, scene.accent, 3.0f * s);
-        else if (tv.selected && !scene.square) StrokeRound(r, 1.0f * s, radius, D2D1::ColorF(scene.accent.r, scene.accent.g, scene.accent.b, 0.9f), 2.0f * s);
+        // the frames go around the tile, in the gap between tiles: nothing covers the picture
+        if (tv.dropTarget || tv.focusRing) StrokeRound(r, -2.5f * s, 0.0f, scene.accent, 3.0f * s);
+        else if (tv.selected && !scene.square) StrokeRound(r, -2.0f * s, 0.0f, scene.accent, 2.0f * s);
     }
 
     void Run() {
