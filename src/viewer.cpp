@@ -16,12 +16,15 @@
 #include "version.h"
 #include "libomt.h"
 
+#include <windowsx.h>
 #include <objbase.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
+#include <mutex>
 
 namespace {
 
@@ -32,6 +35,7 @@ using ui::Weight;
 
 constexpr UINT kMsgSources = WM_APP + 11;    // the list of sources changed
 constexpr UINT kMsgUpdate = WM_APP + 12;     // the check for a newer version finished
+constexpr UINT kMsgCloseOutput = WM_APP + 13; // the output on another screen asks to be closed
 constexpr UINT_PTR kSaveTimer = 1, kCursorTimer = 2, kInfoTimer = 3;
 constexpr int kMaxTiles = 16;
 constexpr int kMaxAutoFull = 4;              // "Auto" never puts more tiles than this in full quality
@@ -156,6 +160,204 @@ std::vector<Layout> MakeLayouts() {
 }
 const std::vector<Layout> kLayouts = MakeLayouts();
 
+// ------------------------------------------------------------------ screens
+
+// The name Windows shows in its display settings ("DELL U2720Q"), from the GDI device name.
+std::wstring MonitorFriendlyName(const wchar_t* gdiName) {
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS) return {};
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) != ERROR_SUCCESS) return {};
+    for (UINT32 i = 0; i < np; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
+        src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = sizeof(src);
+        src.header.adapterId = paths[i].sourceInfo.adapterId;
+        src.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS || wcscmp(src.viewGdiDeviceName, gdiName) != 0) continue;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tgt{};
+        tgt.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tgt.header.size = sizeof(tgt);
+        tgt.header.adapterId = paths[i].targetInfo.adapterId;
+        tgt.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&tgt.header) == ERROR_SUCCESS) return tgt.monitorFriendlyDeviceName;
+    }
+    return {};
+}
+
+struct Screen {
+    HMONITOR monitor = nullptr;
+    std::wstring device;            // "\\.\DISPLAY2": what is saved
+    std::wstring name;              // what the menu says
+    RECT rect{};
+    bool primary = false;
+};
+
+// The screens, left to right, each with its name and size.
+std::vector<Screen> EnumerateScreens() {
+    std::vector<Screen> out;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM p) -> BOOL {
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(m, &mi)) return TRUE;
+        Screen s;
+        s.monitor = m;
+        s.device = mi.szDevice;
+        s.rect = mi.rcMonitor;
+        s.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        s.name = MonitorFriendlyName(mi.szDevice);
+        reinterpret_cast<std::vector<Screen>*>(p)->push_back(std::move(s));
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&out));
+    std::sort(out.begin(), out.end(), [](const Screen& a, const Screen& b) {
+        return a.rect.left != b.rect.left ? a.rect.left < b.rect.left : a.rect.top < b.rect.top;
+    });
+    for (size_t i = 0; i < out.size(); i++) {
+        Screen& s = out[i];
+        if (s.name.empty()) s.name = L"Écran " + std::to_wstring(i + 1);
+        s.name += L"  —  " + std::to_wstring(s.rect.right - s.rect.left) + L" × " + std::to_wstring(s.rect.bottom - s.rect.top);
+    }
+    return out;
+}
+
+// What a receiver calls when it has a new picture: it wakes every display that shows it (the
+// mosaic, and the output on another screen).
+struct WakeHub {
+    std::mutex lock;
+    std::vector<std::function<void()>> wakers;
+    void wake() {
+        std::lock_guard<std::mutex> g(lock);
+        for (auto& w : wakers) w();
+    }
+    void set(std::vector<std::function<void()>> list) {
+        std::lock_guard<std::mutex> g(lock);
+        wakers = std::move(list);
+    }
+};
+
+// ------------------------------------------------------------------ output
+
+const wchar_t* const kOutputClass = L"FluxOMTMultiviewerOutput";
+
+// The selected source alone, over a whole screen: for a second screen in front of the director,
+// a projector, a confidence monitor. Nothing is drawn over the picture; the pointer disappears
+// when still. It opens without taking the focus from the mosaic, and a double-click or Escape
+// closes it.
+class OutputWindow {
+public:
+    std::function<void()> closeAsked;
+    std::function<void(WPARAM)> keyPressed;     // other keys: handled by the mosaic (1 to 9...)
+
+    explicit OutputWindow(const Screen& screen) : device_(screen.device) {
+        static bool registered = false;
+        HINSTANCE inst = GetModuleHandleW(nullptr);
+        if (!registered) {
+            WNDCLASSEXW wc{ sizeof(wc) };
+            wc.style = CS_DBLCLKS;
+            wc.lpfnWndProc = Proc;
+            wc.hInstance = inst;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.lpszClassName = kOutputClass;
+            registered = RegisterClassExW(&wc) != 0;
+        }
+        const RECT& r = screen.rect;
+        hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, kOutputClass, L"FluxOMT Multiviewer - sortie", WS_POPUP,
+                                r.left, r.top, r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, this);
+        renderer_ = std::make_unique<Renderer>(hwnd_);
+        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        lastMove_ = GetTickCount64();
+        SetTimer(hwnd_, 1, 500, nullptr);
+    }
+    ~OutputWindow() {
+        renderer_.reset();
+        if (hwnd_) DestroyWindow(hwnd_);
+    }
+    OutputWindow(const OutputWindow&) = delete;
+    OutputWindow& operator=(const OutputWindow&) = delete;
+
+    const std::wstring& device() const { return device_; }
+    std::function<void()> waker() const { return renderer_->waker(); }
+    float scale() const { return GetDpiForWindow(hwnd_) / 96.0f; }
+
+    // The scene, with one tile: placed here over the whole window.
+    void show(Scene scene) {
+        scene_ = std::move(scene);
+        present();
+    }
+
+private:
+    void present() {
+        RECT c{};
+        GetClientRect(hwnd_, &c);
+        for (TileView& t : scene_.tiles) t.rect = c;
+        renderer_->setScene(scene_);
+    }
+    void cursor(bool shown) {
+        hidden_ = !shown;
+        POINT p;
+        GetCursorPos(&p);
+        if (WindowFromPoint(p) == hwnd_) SetCursor(shown ? LoadCursorW(nullptr, IDC_ARROW) : nullptr);
+    }
+
+    static LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_NCCREATE) SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        auto* self = reinterpret_cast<OutputWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+        switch (msg) {
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: ValidateRect(hwnd, nullptr); return 0;
+        case WM_SIZE:
+            if (self->renderer_) { self->renderer_->resized(); self->present(); }
+            return 0;
+        case WM_DISPLAYCHANGE: case WM_DPICHANGED: {
+            // the screen changed size, or went away
+            if (WM_DPICHANGED == msg) self->scene_.scale = HIWORD(wp) / 96.0f;
+            for (const Screen& s : EnumerateScreens()) {
+                if (s.device != self->device_) continue;
+                SetWindowPos(hwnd, nullptr, s.rect.left, s.rect.top, s.rect.right - s.rect.left, s.rect.bottom - s.rect.top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                return 0;
+            }
+            if (self->closeAsked) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        case WM_CLOSE:
+            if (self->closeAsked) self->closeAsked();       // destroys this window
+            return 0;
+        case WM_LBUTTONDBLCLK: PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            else if (self->keyPressed) self->keyPressed(wp);
+            return 0;
+        case WM_MOUSEMOVE: {
+            const POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            if (p.x != self->lastPoint_.x || p.y != self->lastPoint_.y) {
+                self->lastPoint_ = p;
+                self->lastMove_ = GetTickCount64();
+                if (self->hidden_) self->cursor(true);
+            }
+            return 0;
+        }
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) { SetCursor(self->hidden_ ? nullptr : LoadCursorW(nullptr, IDC_ARROW)); return TRUE; }
+            break;
+        case WM_TIMER:
+            if (!self->hidden_ && GetTickCount64() - self->lastMove_ > 2500) self->cursor(false);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    HWND hwnd_ = nullptr;
+    std::wstring device_;
+    std::unique_ptr<Renderer> renderer_;
+    Scene scene_;
+    ULONGLONG lastMove_ = 0;
+    POINT lastPoint_{ -1, -1 };
+    bool hidden_ = false;
+};
+
 class MultiView;
 
 // ------------------------------------------------------------------ tile
@@ -174,6 +376,7 @@ struct Tile : ui::Control {
     int  quality = 0;               // 0: as the window's setting, 1: always the preview, 2: always full
     bool selected = false, dropTarget = false, dragging = false, solo = false;
     bool skipRelease = false;       // the release that ends a double-click
+    bool heardOnPress = false;      // selecting it on the press already switched the sound to it
     float pressX = 0, pressY = 0;
 
     Rect strip() const { return { r.x, r.bottom() - kStrip, r.w, kStrip }; }
@@ -252,7 +455,7 @@ public:
         full_ = add(new ui::Button);
         full_->text = L"Plein écran";
         full_->accName = L"Plein écran (F11)";
-        full_->clicked = [this] { toggleFullScreen(); };
+        full_->clicked = [this] { fullMenu(); };
 
         WNDCLASSEXW wc{ sizeof(wc) };
         wc.lpfnWndProc = CanvasProc;
@@ -262,12 +465,16 @@ public:
         RegisterClassExW(&wc);
         canvas_ = CreateWindowExW(0, kCanvasClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 16, 16, hwnd(), nullptr, wc.hInstance, nullptr);
         renderer_ = std::make_unique<Renderer>(canvas_);
+        wakers_->set({ renderer_->waker() });
 
         load();
         setResizable(480, 320);
         discovery_ = std::make_unique<Discovery>([this] { PostMessageW(hwnd(), kMsgSources, 0, 0); });
         setTimer(kInfoTimer, 250);
         if (Updater::DueForAutomaticCheck()) updater_.check(hwnd(), kMsgUpdate, false, 4000);
+        // the output comes back on its screen, if that screen is still there
+        const std::wstring screen = IniGet(L"output");
+        if (!screen.empty()) openOutput(screen);
     }
     ~MultiView() override { shutDown(); }
 
@@ -302,7 +509,16 @@ public:
     void select(int index) {
         bool changed = false;
         for (Tile* t : tiles_) if (t->selected != (t->index == index)) { t->selected = t->index == index; changed = true; }
-        if (changed) pushScene();
+        // the sound follows the selection: while a source is listened to, selecting another one
+        // plays that one instead
+        Tile* chosen = index >= 0 && index < kMaxTiles ? tiles_[index] : nullptr;
+        if (chosen && !chosen->listening && !chosen->address.empty()) {
+            for (Tile* t : tiles_) if (t->listening) { toggleListen(index); changed = true; break; }
+        }
+        if (!changed) return;
+        if (output_) refreshQuality();      // the output shows the selected source in full quality
+        pushScene();
+        scheduleSave();
     }
     void dragOver(int from, float x, float y) {
         Tile* over = tileAt(x, y);
@@ -423,6 +639,12 @@ public:
         if (on) {
             t->listening = true;
             if (t->rx) t->rx->setMonitor(monitor_);
+            // what is heard is the selected source
+            if (!t->selected) {
+                for (Tile* o : tiles_) o->selected = o == t;
+                if (output_) refreshQuality();
+                scheduleSave();
+            }
         }
         pushScene();
     }
@@ -452,6 +674,88 @@ public:
         }
         shown_ = signature();
         renderer_->setScene(std::move(scene));
+        pushOutput();
+    }
+
+    // ---- the output on another screen
+
+    Tile* selectedTile() const {
+        for (Tile* t : tiles_) if (t->selected) return t;
+        return nullptr;
+    }
+    // The selected source, alone and without anything over it.
+    void pushOutput() {
+        if (!output_) return;
+        Scene scene;
+        scene.scale = output_->scale();
+        scene.square = true;
+        scene.output = true;
+        scene.background = D2D1::ColorF(0, 0, 0, 1);
+        scene.accent = ToD2D(ui::T.accent); scene.green = ToD2D(ui::T.green);
+        scene.yellow = ToD2D(ui::T.yellow); scene.red = ToD2D(ui::T.red);
+        TileView v;
+        if (Tile* t = selectedTile(); t && t->rx) {
+            v.rx = t->rx;
+            SplitAddress(t->address, v.name, v.host);
+        }
+        scene.tiles.push_back(std::move(v));
+        output_->show(std::move(scene));
+    }
+    void openOutput(const std::wstring& device) {
+        for (const Screen& s : EnumerateScreens()) {
+            if (s.device != device) continue;
+            output_.reset();
+            output_ = std::make_unique<OutputWindow>(s);
+            output_->closeAsked = [this] { PostMessageW(hwnd(), kMsgCloseOutput, 0, 0); };   // not from inside its own window procedure
+            output_->keyPressed = [this](WPARAM vk) { onKey(vk, false, false); };
+            wakers_->set({ renderer_->waker(), output_->waker() });
+            refreshQuality();
+            pushOutput();
+            scheduleSave();
+            return;
+        }
+    }
+    void closeOutput() {
+        if (!output_) return;
+        wakers_->set({ renderer_->waker() });
+        output_.reset();
+        refreshQuality();
+        scheduleSave();
+    }
+    // The "Plein écran" button: the mosaic over its own screen, or the selected source over
+    // another screen.
+    void fullMenu() {
+        const HMONITOR mine = MonitorFromWindow(hwnd(), MONITOR_DEFAULTTONEAREST);
+        const std::vector<Screen> screens = EnumerateScreens();
+        constexpr int kMosaic = 1, kClose = 2, kScreen = 100;
+        std::vector<ui::MenuEntry> m;
+        ui::MenuEntry mosaic{ L"Mosaïque en plein écran (F11)" };
+        mosaic.id = kMosaic;
+        m.push_back(mosaic);
+        ui::MenuEntry on{ L"Source sélectionnée sur" };
+        for (size_t i = 0; i < screens.size(); i++) {
+            std::wstring tags;
+            if (screens[i].primary) tags = L"principal";
+            if (screens[i].monitor == mine) tags += (tags.empty() ? L"" : L", ") + std::wstring(L"celui du Multiviewer");
+            ui::MenuEntry e{ screens[i].name + (tags.empty() ? L"" : L"  (" + tags + L")"),
+                             output_ && output_->device() == screens[i].device };
+            e.id = kScreen + (int)i;
+            on.children.push_back(std::move(e));
+        }
+        m.push_back(std::move(on));
+        m.push_back({ L"", false, true, true });
+        ui::MenuEntry close{ L"Fermer la sortie", false, output_ != nullptr };
+        close.id = kClose;
+        m.push_back(close);
+        ui::ShowMenuAt(this, full_->r.x, full_->r.bottom() + 4, m, [this, screens](int id) {
+            if (id == kMosaic) toggleFullScreen();
+            else if (id == kClose) closeOutput();
+            else if (id >= kScreen && id - kScreen < (int)screens.size()) {
+                const std::wstring& device = screens[id - kScreen].device;
+                if (output_ && output_->device() == device) closeOutput();     // ticked: unticking closes it
+                else openOutput(device);
+            }
+        });
     }
 
 protected:
@@ -468,6 +772,7 @@ protected:
 
     bool onCommand(UINT msg, WPARAM wp, LPARAM) override {
         if (msg == kMsgSources) { autoFill(); return true; }
+        if (msg == kMsgCloseOutput) { closeOutput(); return true; }
         if (msg == kMsgUpdate) {
             if ((UpdateResult)wp == UpdateResult::Available && updater_.info().version != Updater::Skipped()) updatePending_ = true;
             return true;
@@ -477,6 +782,15 @@ protected:
 
     bool onKey(WPARAM vk, bool, bool) override {
         if (vk == VK_F11) { toggleFullScreen(); return true; }
+        // 1 to 9: selects that tile (and so what the output shows and what is heard)
+        const int digit = vk >= '1' && vk <= '9' ? (int)(vk - '1') : vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9 ? (int)(vk - VK_NUMPAD1) : -1;
+        if (digit >= 0 && !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000)) {
+            if (digit < (int)layout().cells.size()) {
+                if (solo_ >= 0 && solo_ != digit) { solo_ = digit; applyLayout(); }
+                select(digit);
+            }
+            return true;
+        }
         if (vk == 'M') {
             for (Tile* t : tiles_) if (t->selected && t->visible) { toggleListen(t->index); return true; }
         }
@@ -522,6 +836,7 @@ protected:
 private:
     // Stops the renderer and lets go of the receivers (closed in the background). Twice is fine.
     void shutDown() {
+        output_.reset();
         discovery_.reset();
         renderer_.reset();
         for (Tile* t : tiles_) {
@@ -622,7 +937,7 @@ private:
             }
             if (want && !t->rx) {
                 t->full = t->solo || t->quality == 2 || (t->quality == 0 && quality_->current == kQualityFull);
-                t->rx = std::make_shared<Receiver>(t->address, !t->full, renderer_->waker());
+                t->rx = std::make_shared<Receiver>(t->address, !t->full, [hub = wakers_] { hub->wake(); });
                 t->info = {};
                 if (t->listening) t->rx->setMonitor(monitor_);     // still the source being listened to
             }
@@ -640,7 +955,8 @@ private:
             if (!t->rx) continue;
             bool full = false;
             const int mode = t->quality == 1 ? kQualityPreview : t->quality == 2 ? kQualityFull : quality_->current;
-            if (paused_ || !t->visible) full = false;
+            if (output_ && t->selected) full = true;      // shown over a whole screen
+            else if (paused_ || !t->visible) full = false;
             else if (t->solo || mode == kQualityFull) full = true;
             else if (mode == kQualityAuto && t->info.sourceWidth > 0) {
                 // stays in full quality until the preview would be good enough again (no flip-flop)
@@ -696,6 +1012,8 @@ private:
             tiles_[i]->quality = std::clamp(IniInt(L"quality" + n, 0), 0, 2);
             tiles_[i]->pinInfo = IniInt(L"info" + n, 0) != 0;
         }
+        const int selected = IniInt(L"selected", -1);
+        if (selected >= 0 && selected < kMaxTiles) tiles_[selected]->selected = true;
     }
     // a slider is heard as even steps when the gain follows its square
     void applyVolume() {
@@ -708,6 +1026,9 @@ private:
         v.emplace_back(L"quality", std::to_wstring(quality_->current));
         v.emplace_back(L"volume", std::to_wstring(volume_->value));
         v.emplace_back(L"muted", mute_->on ? L"1" : L"0");
+        const Tile* selected = selectedTile();
+        v.emplace_back(L"selected", std::to_wstring(selected ? selected->index : -1));
+        v.emplace_back(L"output", output_ ? output_->device() : std::wstring());
         for (int i = 0; i < kMaxTiles; i++) {
             const std::wstring n = std::to_wstring(i + 1);
             v.emplace_back(L"tile" + n, Wide(tiles_[i]->address));
@@ -734,6 +1055,8 @@ private:
     std::shared_ptr<AudioMonitor> monitor_ = std::make_shared<AudioMonitor>();
     HWND canvas_ = nullptr;
     std::unique_ptr<Renderer> renderer_;
+    std::unique_ptr<OutputWindow> output_;          // the selected source over another screen
+    std::shared_ptr<WakeHub> wakers_ = std::make_shared<WakeHub>();
     std::unique_ptr<Discovery> discovery_;
     std::vector<std::string> menuAddresses_;
     Rect area_{ 0, 0, 1, 1 };      // where the mosaic is, in the window (DIPs)
@@ -753,7 +1076,9 @@ void Tile::press(float x, float y) {
     pressX = x; pressY = y;
     dragging = false;
     skipRelease = false;
+    const bool before = listening;
     owner->select(index);
+    heardOnPress = !before && listening;
 }
 void Tile::drag(float x, float y) {
     if (!dragging && (std::fabs(x - pressX) > 6 || std::fabs(y - pressY) > 6) && !address.empty() && !owner->inSolo()) dragging = true;
@@ -766,7 +1091,7 @@ void Tile::release(float x, float y, bool inside) {
     if (!inside) return;
     // a click on the meter listens to the source (or stops); on the rest of the name bar, or
     // anywhere on an empty tile, it chooses the source
-    if (!address.empty() && meterZone().contains(x, y)) owner->toggleListen(index);
+    if (!address.empty() && meterZone().contains(x, y)) { if (!heardOnPress) owner->toggleListen(index); }
     else if (address.empty() || strip().contains(x, y)) owner->chooseSource(index, x, y);
 }
 void Tile::doubleClick(float, float) {

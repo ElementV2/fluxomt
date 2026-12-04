@@ -32,7 +32,7 @@ D2D1_COLOR_F Black(float alpha = 1.0f) { return D2D1::ColorF(0.0f, 0.0f, 0.0f, a
 // What the renderer keeps for one receiver: its picture (CPU and GPU side) and what was last
 // drawn of its state, to tell whether a new frame is needed at all.
 struct TileGpu {
-    ReceivedPicture pic;
+    std::shared_ptr<const ReceivedPicture> pic;     // the picture on the bitmap (held: its buffer stays as it is)
     ComPtr<ID2D1Bitmap1> bitmap;
     int bitmapW = 0, bitmapH = 0;
     ReceiverInfo info;
@@ -281,7 +281,9 @@ struct Renderer::Impl {
         }
 
         const float cy = (r.top + r.bottom) * 0.5f;
-        if (!tv.rx) {
+        if (!tv.rx && scene.output) {
+            Text(L"Sélectionnez une source dans le Multiviewer", fmtStatus.Get(), { r.left, cy - 11 * s, r.right, cy + 11 * s }, White(0.55f));
+        } else if (!tv.rx) {
             Text(L"Aucune source", fmtStatus.Get(), { r.left, cy - 22 * s, r.right, cy }, White(0.75f));
             Text(L"Cliquez pour en choisir une", fmtHint.Get(), { r.left, cy + 2 * s, r.right, cy + 22 * s }, White(0.55f));
         } else if (!live) {
@@ -411,16 +413,18 @@ struct Renderer::Impl {
                 if (!tv.rx) continue;
                 TileGpu& g = gpu[tv.rx.get()];
                 g.seen = true;
-                if (tv.rx->latest(g.pic) && !g.pic.bgra.empty()) {
-                    if (!g.bitmap || g.bitmapW != g.pic.width || g.bitmapH != g.pic.height) {
+                std::shared_ptr<const ReceivedPicture> pic = tv.rx->latest();
+                if (pic && !pic->bgra.empty() && (!g.pic || pic->seq != g.pic->seq || !g.bitmap)) {
+                    g.pic = std::move(pic);
+                    if (!g.bitmap || g.bitmapW != g.pic->width || g.bitmapH != g.pic->height) {
                         g.bitmap.Reset();
                         const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
                             D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
-                        if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(g.pic.width, g.pic.height), nullptr, 0, &props, &g.bitmap))) {
-                            g.bitmapW = g.pic.width; g.bitmapH = g.pic.height;
+                        if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(g.pic->width, g.pic->height), nullptr, 0, &props, &g.bitmap))) {
+                            g.bitmapW = g.pic->width; g.bitmapH = g.pic->height;
                         }
                     }
-                    if (g.bitmap) g.bitmap->CopyFromMemory(nullptr, g.pic.bgra.data(), g.pic.stride);
+                    if (g.bitmap) g.bitmap->CopyFromMemory(nullptr, g.pic->bgra.data(), g.pic->stride);
                     uploads++;
                     changed = true;
                 }

@@ -88,12 +88,9 @@ void Receiver::setPreview(bool preview) {
     if (preview_.exchange(preview) != preview) flagsChanged_ = true;
 }
 
-bool Receiver::latest(ReceivedPicture& out) {
+std::shared_ptr<const ReceivedPicture> Receiver::latest() {
     std::lock_guard<std::mutex> lock(mx_);
-    if (!fresh_) return false;
-    std::swap(out, ready_);
-    fresh_ = false;
-    return true;
+    return ready_;
 }
 
 void Receiver::setMonitor(std::shared_ptr<AudioMonitor> monitor) {
@@ -115,7 +112,10 @@ void Receiver::loop() {
     int framesInWindow = 0;
     int64_t bytesAtWindow = 0;
     bool fullKnown = false;
-    ReceivedPicture back;           // filled here, without any lock, then exchanged with ready_
+    // Pictures are filled here without any lock, then published. A buffer is reused once nobody
+    // holds it (only this pool refers to it); a reader that keeps one simply makes a new one appear.
+    std::vector<std::shared_ptr<ReceivedPicture>> pool;
+    uint64_t seq = 0;
 
     while (!quit_) {
         const int64_t now = QpcNow();
@@ -144,17 +144,24 @@ void Receiver::loop() {
             const int w = f->Width, h = f->Height, row = w * 4;
             const bool isPreview = (f->Flags & OMTVideoFlags_Preview) != 0;
             const size_t bytes = (size_t)row * h;
+            std::shared_ptr<ReceivedPicture> back;
+            for (auto& p : pool) if (p.use_count() == 1) { back = p; break; }
+            if (!back) {
+                if (pool.size() >= 6) pool.erase(pool.begin());       // readers hold on to old ones: let those go with them
+                pool.push_back(std::make_shared<ReceivedPicture>());
+                back = pool.back();
+            }
             // a buffer left over from full quality is not kept for the small preview
-            if (back.bgra.capacity() > bytes * 4 + 65536) std::vector<uint8_t>().swap(back.bgra);
-            back.bgra.resize(bytes);
+            if (back->bgra.capacity() > bytes * 4 + 65536) std::vector<uint8_t>().swap(back->bgra);
+            back->bgra.resize(bytes);
             const uint8_t* src = static_cast<const uint8_t*>(f->Data);
-            if (f->Stride == row) std::memcpy(back.bgra.data(), src, bytes);
-            else for (int y = 0; y < h; y++) std::memcpy(back.bgra.data() + (size_t)row * y, src + (size_t)f->Stride * y, row);
-            back.width = w; back.height = h; back.stride = row;
+            if (f->Stride == row) std::memcpy(back->bgra.data(), src, bytes);
+            else for (int y = 0; y < h; y++) std::memcpy(back->bgra.data() + (size_t)row * y, src + (size_t)f->Stride * y, row);
+            back->width = w; back->height = h; back->stride = row;
+            back->seq = ++seq;
             {
                 std::lock_guard<std::mutex> lock(mx_);
-                std::swap(back, ready_);
-                fresh_ = true;
+                ready_ = std::move(back);
                 info_.state = ReceiverInfo::Live;
                 info_.preview = isPreview;
                 info_.frameRate = f->FrameRateD > 0 ? (float)f->FrameRateN / f->FrameRateD : 0.0f;

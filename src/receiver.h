@@ -15,6 +15,7 @@
 struct ReceivedPicture {
     std::vector<uint8_t> bgra;      // 32-bit BGRX rows, `stride` bytes apart
     int width = 0, height = 0, stride = 0;
+    uint64_t seq = 0;               // increases with every picture
 };
 
 struct ReceiverInfo {
@@ -40,9 +41,10 @@ public:
     const std::string& address() const { return address_; }
     void setPreview(bool preview);
     bool preview() const { return preview_.load(); }
-    // Exchanges `out` for the newest picture when there is one that was not taken yet (no copy:
-    // the buffers change hands). False: nothing new, `out` is untouched.
-    bool latest(ReceivedPicture& out);
+    // The newest picture (null before the first one). Several displays may hold it at once (the
+    // mosaic and the full-screen output): it is never changed once published, and its buffer is
+    // reused only when nobody holds it any more. Compare `seq` to tell a new one.
+    std::shared_ptr<const ReceivedPicture> latest();
     ReceiverInfo info();
     // The sound of this source goes to `monitor` as it arrives (null: nobody listens).
     void setMonitor(std::shared_ptr<AudioMonitor> monitor);
@@ -62,8 +64,7 @@ private:
     std::thread thread_;
 
     std::mutex mx_;
-    ReceivedPicture ready_;         // newest complete picture, waiting to be taken
-    bool fresh_ = false;
+    std::shared_ptr<ReceivedPicture> ready_;        // newest complete picture
     ReceiverInfo info_;
     std::shared_ptr<AudioMonitor> monitor_;
 };
