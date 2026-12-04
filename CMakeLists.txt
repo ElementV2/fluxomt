@@ -89,6 +89,8 @@ add_executable(FluxOMTMultiviewer WIN32
   src/viewer.cpp
   src/receiver.cpp
   src/receiver.h
+  src/mvrender.cpp
+  src/mvrender.h
   src/ui.cpp
   src/ui.h
   src/access.cpp
@@ -100,7 +102,8 @@ target_compile_options(FluxOMTMultiviewer PRIVATE /W3 /utf-8 /permissive- /fp:fa
 target_link_options(FluxOMTMultiviewer PRIVATE /MANIFEST:NO /guard:cf /CETCOMPAT /DEPENDENTLOADFLAG:0x800 /DELAYLOAD:libomt.dll
   $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO>)
 target_link_directories(FluxOMTMultiviewer PRIVATE third_party/omt)
-target_link_libraries(FluxOMTMultiviewer PRIVATE libomt delayimp d2d1 dwrite dwmapi ole32 oleaut32 oleacc imm32 advapi32)
+target_link_libraries(FluxOMTMultiviewer PRIVATE libomt delayimp d2d1 dwrite dwmapi d3d11 dxgi ole32 oleaut32 oleacc imm32
+  advapi32 shlwapi)
 add_custom_command(TARGET FluxOMTMultiviewer POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     ${CMAKE_SOURCE_DIR}/third_party/omt/libomt.dll
@@ -116,6 +119,12 @@ target_compile_definitions(omtprobe PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_directories(omtprobe PRIVATE third_party/omt)
 target_link_libraries(omtprobe PRIVATE libomt)
 
+add_executable(omtgen EXCLUDE_FROM_ALL tools/omtgen.cpp)
+target_include_directories(omtgen PRIVATE third_party/omt)
+target_compile_definitions(omtgen PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_link_directories(omtgen PRIVATE third_party/omt)
+target_link_libraries(omtgen PRIVATE libomt)
+
 add_executable(motion EXCLUDE_FROM_ALL WIN32 tools/motion.cpp)
 
 add_executable(camtest EXCLUDE_FROM_ALL tools/camtest.cpp src/camera.cpp)
@@ -125,4 +134,5 @@ target_compile_options(camtest PRIVATE /utf-8)
 target_link_libraries(camtest PRIVATE ole32 oleaut32 strmiids)
 
 add_executable(avsync EXCLUDE_FROM_ALL WIN32 tools/avsync.cpp)
-target_link_libraries(avsync PRIVATE winmm)
+target_compile_definitions(avsync PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(avsync PRIVATE winmm ole32)

@@ -10,52 +10,58 @@
 
 namespace {
 
-// Splits rows [0, rows) into bands and runs them on a few persistent worker threads (the caller
-// takes the first band). A 4K frame is then resized in a few milliseconds instead of tens.
+// Splits rows [0, rows) into bands and runs them on a few persistent worker threads. The caller
+// takes bands too, so the work never waits for a worker to be scheduled; small jobs (less than
+// two bands' worth of elements) run on the caller alone and wake nobody.
 class RowPool {
 public:
     static RowPool& Get() { static RowPool pool; return pool; }
-    void Run(int rows, const std::function<void(int, int)>& fn) {
-        const int bands = std::min(workers_ + 1, std::max(1, rows / 64));
+    void Run(int rows, size_t elements, const std::function<void(int, int)>& fn) {
+        const int bands = (int)std::min<size_t>({ (size_t)workers_ + 1, elements / kBandElements, (size_t)std::max(1, rows) });
         if (bands <= 1) { fn(0, rows); return; }
         std::lock_guard<std::mutex> one(run_);      // one job at a time
         std::unique_lock<std::mutex> lock(mx_);
-        job_ = &fn; rows_ = rows; bands_ = bands; next_ = 1; left_ = bands - 1; gen_++;
+        job_ = &fn; rows_ = rows; bands_ = bands; next_ = 0; left_ = bands;
         lock.unlock();
-        cv_.notify_all();
-        fn(0, rows / bands);
+        for (int i = 1; i < bands; i++) cv_.notify_one();
         lock.lock();
+        Pull(lock);
         done_.wait(lock, [&] { return left_ == 0; });
         job_ = nullptr;
     }
 private:
+    static constexpr size_t kBandElements = 200'000;
     RowPool() {
         workers_ = (int)std::clamp(std::thread::hardware_concurrency() / 2, 1u, 7u);
         for (int i = 0; i < workers_; i++) std::thread([this] { Loop(); }).detach();
     }
-    void Loop() {
-        SetThreadDescription(GetCurrentThread(), L"FluxOMT scaler");
-        uint64_t seen = 0;
-        std::unique_lock<std::mutex> lock(mx_);
-        for (;;) {
-            cv_.wait(lock, [&] { return gen_ != seen && next_ < bands_; });
+    // Takes bands until none is left. Called and returns with the lock held.
+    void Pull(std::unique_lock<std::mutex>& lock) {
+        while (job_ && next_ < bands_) {
             const int band = next_++;
-            if (next_ >= bands_) seen = gen_;
             const std::function<void(int, int)>* job = job_;
             const int y0 = (int)((int64_t)rows_ * band / bands_), y1 = (int)((int64_t)rows_ * (band + 1) / bands_);
             lock.unlock();
             (*job)(y0, y1);
             lock.lock();
-            if (--left_ == 0) done_.notify_one();
+            if (--left_ == 0) done_.notify_all();
+        }
+    }
+    void Loop() {
+        SetThreadDescription(GetCurrentThread(), L"FluxOMT scaler");
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);    // same as the thread it helps
+        std::unique_lock<std::mutex> lock(mx_);
+        for (;;) {
+            cv_.wait(lock, [&] { return job_ && next_ < bands_; });
+            Pull(lock);
         }
     }
     std::mutex mx_, run_;
     std::condition_variable cv_, done_;
     const std::function<void(int, int)>* job_ = nullptr;
     int workers_ = 1, rows_ = 0, bands_ = 0, next_ = 0, left_ = 0;
-    uint64_t gen_ = 0;
 };
-void ForRows(int rows, const std::function<void(int, int)>& fn) { RowPool::Get().Run(rows, fn); }
+void ForRows(int rows, size_t elements, const std::function<void(int, int)>& fn) { RowPool::Get().Run(rows, elements, fn); }
 
 // Halves the width: each output element is the average of two neighbours.
 void HalveWidth(const uint8_t* src, int sw, int sh, int sstride, int comps, std::vector<uint8_t>& out, int& ow, int& ostride) {
@@ -64,7 +70,7 @@ void HalveWidth(const uint8_t* src, int sw, int sh, int sstride, int comps, std:
     out.resize((size_t)ostride * sh);
     uint8_t* base = out.data();
     const int w = ow, os = ostride;
-    ForRows(sh, [&](int y0, int y1) {
+    ForRows(sh, (size_t)sh * ow * comps, [&](int y0, int y1) {
         for (int y = y0; y < y1; y++) {
             const uint8_t* s = src + (size_t)y * sstride;
             uint8_t* d = base + (size_t)y * os;
@@ -82,7 +88,7 @@ void HalveHeight(const uint8_t* src, int sw, int sh, int sstride, int comps, std
     out.resize((size_t)ostride * oh);
     uint8_t* base = out.data();
     const int os = ostride;
-    ForRows(oh, [&](int y0, int y1) {
+    ForRows(oh, (size_t)oh * ostride, [&](int y0, int y1) {
         for (int y = y0; y < y1; y++) {
             const uint8_t* a = src + (size_t)(2 * y) * sstride;
             const uint8_t* b = a + sstride;
@@ -138,7 +144,7 @@ void ScalePlane(const uint8_t* src, int sw, int sh, int sstride, int comps,
     const int x1off = cw > 1 ? comps : 0;
     const int* xiP = xi.data();
     const int* xfP = xf.data();
-    ForRows(dh, [&](int ya, int yb) {
+    ForRows(dh, (size_t)dh * dw * comps, [&](int ya, int yb) {
     for (int y = ya; y < yb; y++) {
         const double sy = std::clamp((y + 0.5) * ch / dh - 0.5, 0.0, (double)(ch - 1));
         int y0 = (int)sy;
@@ -168,6 +174,7 @@ bool ScaleFrame(const uint8_t* src, int sw, int sh, int sstride, PixFmt fmt, int
     const int rw = std::clamp((int)(sw * k + 0.5) & ~1, 2, dw), rh = std::clamp((int)(sh * k + 0.5) & ~1, 2, dh);
     const int ox = ((dw - rw) / 2) & ~1, oy = ((dh - rh) / 2) & ~1;
     static const uint8_t yBlack = 16, cBlack = 128;
+    const bool bars = rw != dw || rh != dh;     // the picture does not fill the frame: paint the rest black
 
     switch (fmt) {
     case PixFmt::NV12:
@@ -181,8 +188,10 @@ bool ScaleFrame(const uint8_t* src, int sw, int sh, int sstride, PixFmt fmt, int
         uint8_t* yDst = out.data();
         uint8_t* vDst = yDst + ySize;
         uint8_t* uDst = vDst + cSize;
-        std::memset(yDst, yBlack, ySize);
-        std::memset(vDst, cBlack, 2 * cSize);
+        if (bars) {
+            std::memset(yDst, yBlack, ySize);
+            std::memset(vDst, cBlack, 2 * cSize);
+        }
         ScalePlane(src, sw, sh, sstride, 1, yDst + (size_t)oy * dw + ox, rw, rh, dw);
         const uint8_t* chroma = src + (size_t)sstride * sh;
         const int cw = sw / 2, chh = sh / 2;
@@ -217,7 +226,7 @@ bool ScaleFrame(const uint8_t* src, int sw, int sh, int sstride, PixFmt fmt, int
         ys.resize((size_t)sw * sh); us.resize((size_t)(sw / 2) * sh); vs.resize((size_t)(sw / 2) * sh);
         const bool yuy2 = fmt == PixFmt::YUY2;
         uint8_t* yp = ys.data(); uint8_t* up = us.data(); uint8_t* vp = vs.data();
-        ForRows(sh, [&](int y0, int y1) {
+        ForRows(sh, (size_t)sh * sw * 2, [&](int y0, int y1) {
             for (int y = y0; y < y1; y++) {
                 const uint8_t* s = src + (size_t)y * sstride;
                 for (int x = 0; x < sw / 2; x++) {
@@ -235,11 +244,11 @@ bool ScaleFrame(const uint8_t* src, int sw, int sh, int sstride, PixFmt fmt, int
         ScalePlane(vs.data(), sw / 2, sh, sw / 2, 1, vd.data(), rw / 2, rh, rw / 2);
         out.resize((size_t)outStride * dh);
         const uint8_t black[4] = { cBlack, yBlack, cBlack, yBlack };
-        Fill(out.data(), dw / 2, dh, outStride, 4, black);
+        if (bars) Fill(out.data(), dw / 2, dh, outStride, 4, black);
         uint8_t* ob = out.data();
         const int ostr = outStride;
         const uint8_t* ydp = yd.data(); const uint8_t* udp = ud.data(); const uint8_t* vdp = vd.data();
-        ForRows(rh, [&](int y0, int y1) {
+        ForRows(rh, (size_t)rh * rw * 2, [&](int y0, int y1) {
             for (int y = y0; y < y1; y++) {
                 uint8_t* d = ob + (size_t)(y + oy) * ostr + (size_t)ox * 2;
                 for (int x = 0; x < rw / 2; x++) {
@@ -255,7 +264,8 @@ bool ScaleFrame(const uint8_t* src, int sw, int sh, int sstride, PixFmt fmt, int
     case PixFmt::BGRX: {
         outFmt = PixFmt::BGRX;
         outStride = dw * 4;
-        out.assign((size_t)outStride * dh, 0);
+        out.resize((size_t)outStride * dh);
+        if (bars) std::memset(out.data(), 0, out.size());
         ScalePlane(src, sw, sh, sstride, 4, out.data() + (size_t)oy * outStride + (size_t)ox * 4, rw, rh, outStride);
         return true;
     }

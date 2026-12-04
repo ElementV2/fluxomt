@@ -7,13 +7,13 @@
 #pragma once
 #include "common.h"
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 
 struct ReceivedPicture {
     std::vector<uint8_t> bgra;      // 32-bit BGRX rows, `stride` bytes apart
     int width = 0, height = 0, stride = 0;
-    uint64_t seq = 0;               // increases with every new picture
 };
 
 struct ReceiverInfo {
@@ -24,12 +24,13 @@ struct ReceiverInfo {
     float mbps = 0;                            // data received
     float peak[2] = {};                        // audio peak of the last moments, linear 0..1+
     bool  audio = false;                       // the source sends sound
+    bool  preview = true;                      // the pictures are the 1/8 preview
 };
 
 class Receiver {
 public:
-    // `wake` is called (from the receiving thread) when there is something new to show; it must
-    // be cheap: the caller coalesces it into one window message.
+    // `wake` is called from the receiving thread when there is something new to show. It must be
+    // cheap and must stay valid for as long as the receiver exists (it may be called late).
     Receiver(const std::string& address, bool preview, std::function<void()> wake);
     ~Receiver();
     Receiver(const Receiver&) = delete;
@@ -38,9 +39,16 @@ public:
     const std::string& address() const { return address_; }
     void setPreview(bool preview);
     bool preview() const { return preview_.load(); }
-    // Copies the newest picture into `out` when it is newer than out.seq. False: nothing new.
+    // Exchanges `out` for the newest picture when there is one that was not taken yet (no copy:
+    // the buffers change hands). False: nothing new, `out` is untouched.
     bool latest(ReceivedPicture& out);
     ReceiverInfo info();
+
+    // Closing a receiver waits for its thread and for libomt: never on the interface or render
+    // thread. Retire() asks it to stop at once and lets a background thread finish the job when
+    // nobody refers to it any more. WaitRetired() blocks until they are all gone (at exit).
+    static void Retire(std::shared_ptr<Receiver> receiver);
+    static void WaitRetired();
 
 private:
     void loop();
@@ -51,7 +59,8 @@ private:
     std::thread thread_;
 
     std::mutex mx_;
-    ReceivedPicture picture_;
+    ReceivedPicture ready_;         // newest complete picture, waiting to be taken
+    bool fresh_ = false;
     ReceiverInfo info_;
 };
 

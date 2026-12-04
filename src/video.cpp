@@ -32,7 +32,7 @@ namespace {
 
 constexpr int kSlots = 4;
 
-enum class MsgType { New, Repeat, Reset };
+enum class MsgType { New, Repeat, Reset, Idle };     // Idle: the last receiver left
 
 struct Msg {
     MsgType  type = MsgType::Repeat;
@@ -160,7 +160,10 @@ struct VideoEngine::Impl {
 
     enum SlotState { Free, Pending, Busy } slotState[kSlots] = {};
     std::atomic<bool> receivers{ false };       // updated once per tick by the capture thread
-    std::atomic<int>* delay = nullptr;          // picture delay in ms, owned by the VideoEngine
+    std::atomic<int64_t>* delay = nullptr;      // picture delay in 100 ns units, owned by the VideoEngine
+    int64_t nextPoll = 0;                       // capture thread: tick of the next look at the connections
+    bool    watched = false;
+    std::vector<int> scratch;                   // capture thread: swapped with `returned`, keeps its capacity
 
     // Direct3D (capture thread only)
     ComPtr<IDXGIFactory1>          factory;
@@ -214,12 +217,32 @@ struct VideoEngine::Impl {
     // ---------------------------------------------------------------- clock
 
     // Split so that neither product can overflow, whatever the uptime.
+    // Who is connected is asked about ten times a second: a call into libomt on every tick of the
+    // pacing thread is not needed. The sender thread is told when the last receiver leaves, so
+    // that nothing stale waits in its delay queue for the next one.
+    bool PollReceivers(int64_t tick) {
+        if (tick >= nextPoll) {
+            nextPoll = tick + std::max<int64_t>(1, cfg.fpsN / ((int64_t)cfg.fpsD * 10));
+            const bool now = omt_send_connections(sender) > 0;
+            if (watched && !now) { Msg m; m.type = MsgType::Idle; Post(m); }
+            watched = now;
+            receivers.store(now, std::memory_order_relaxed);
+        }
+        return watched;
+    }
+
     int64_t TickQpc(int64_t tick) const {
         return origin + (tick / cfg.fpsN) * cfg.fpsD * freq + (tick % cfg.fpsN) * cfg.fpsD * freq / cfg.fpsN;
     }
     int64_t TimestampOf(int64_t tick) const {
         return kTimestampBase + (tick / cfg.fpsN) * cfg.fpsD * kTicksPerSecond +
                (tick % cfg.fpsN) * cfg.fpsD * kTicksPerSecond / cfg.fpsN;
+    }
+
+    // The desktop sampled at a tick changed at some point since the previous tick: on average half
+    // an interval ago. Its timestamp says so, which keeps the picture lined up with the sound.
+    int64_t ScreenStamp(int64_t tick) const {
+        return TimestampOf(tick) - kTicksPerSecond * cfg.fpsD / cfg.fpsN / 2;
     }
 
     // ---------------------------------------------------------------- device
@@ -589,7 +612,8 @@ struct VideoEngine::Impl {
     }
 
     void CollectReturned() {
-        std::vector<int> r;
+        std::vector<int>& r = scratch;
+        r.clear();
         {
             std::lock_guard<std::mutex> lock(mx);
             r.swap(returned);
@@ -640,7 +664,7 @@ struct VideoEngine::Impl {
         const int64_t target = TickQpc(tick) + offset;
         if (!timer.WaitUntil(target, stopEvent)) return false;
         const int64_t late = QpcNow() - target;
-        if (late > interval * 2) {      // the system stalled: skip ahead instead of bursting
+        if (late >= interval) {         // the system stalled: skip ahead instead of sending ticks back to back
             const int64_t skip = late / interval;
             tick += skip;
             stats->ticksLate += (uint64_t)skip;
@@ -659,8 +683,7 @@ struct VideoEngine::Impl {
         for (;;) {
             if (!NextTick(timer, tick, phase.offset)) break;
             CollectReturned();
-            const bool hasReceivers = omt_send_connections(sender) > 0;
-            receivers.store(hasReceivers, std::memory_order_relaxed);
+            const bool hasReceivers = PollReceivers(tick);
 
             // 1. sample the desktop first, as close to the tick as possible
             bool deviceLost = false;
@@ -691,24 +714,24 @@ struct VideoEngine::Impl {
                     m.data = static_cast<uint8_t*>(map.pData); m.pitch = (int)map.RowPitch;
                     // delivered in the slot of the previous tick, even if the GPU made it a tick late:
                     // the repeat sent meanwhile already used the earlier timestamp
-                    m.w = outW; m.h = outH; m.fmt = PixFmt::UYVY; m.cs = 709; m.ts = TimestampOf(tick - 1);
+                    m.w = outW; m.h = outH; m.fmt = PixFmt::UYVY; m.cs = 709; m.ts = ScreenStamp(tick - 1);
                     Post(m);
                     haveFrame = true;
                     pending = -1;
                 } else if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
                     stillDrawing = true;
                     stats->framesRepeated++;
-                    if (hasReceivers && haveFrame && tick > 0) { Msg m; m.ts = TimestampOf(tick - 1); Post(m); }
+                    if (hasReceivers && haveFrame && tick > 0) { Msg m; m.ts = ScreenStamp(tick - 1); Post(m); }
                 } else {
                     slotState[pending] = Free;
                     pending = -1;
                     dirty = true;
                     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) deviceLost = true;
-                    if (hasReceivers && haveFrame && tick > 0) { Msg m; m.ts = TimestampOf(tick - 1); Post(m); }
+                    if (hasReceivers && haveFrame && tick > 0) { Msg m; m.ts = ScreenStamp(tick - 1); Post(m); }
                 }
             } else if (hasReceivers && haveFrame && tick > 0) {
                 Msg m;
-                m.ts = TimestampOf(tick - 1);
+                m.ts = ScreenStamp(tick - 1);
                 Post(m);
             }
 
@@ -741,6 +764,7 @@ struct VideoEngine::Impl {
     void CameraOpener(CameraCapture& cam) {
         SetThreadDescription(GetCurrentThread(), L"FluxOMT camera");
         const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        cam.SetAbort(stopEvent);
         int64_t openedAt = 0, nextAttempt = 0;
         int failures = 0;
         for (;;) {
@@ -782,18 +806,23 @@ struct VideoEngine::Impl {
         for (;;) {
             if (!NextTick(timer, tick, phase.offset)) break;
             {
-                std::vector<int> r;
+                std::vector<int>& r = scratch;
+                r.clear();
                 { std::lock_guard<std::mutex> lock(mx); r.swap(returned); }
                 for (int s : r) if (s >= 0 && s < kSlots) slotState[s] = Free;
             }
-            const bool hasReceivers = omt_send_connections(sender) > 0;
-            receivers.store(hasReceivers, std::memory_order_relaxed);
+            const bool hasReceivers = PollReceivers(tick);
             cam.SetWanted(hasReceivers);
 
             // follow the device's own frame period and keep the sampling instant off its edge
             const int64_t last = cam.LastFrameTime(), now = QpcNow();
             if (last && last != lastSeen) {
-                if (lastSeen && last - lastSeen < freq) period += (last - lastSeen - period) / 8;
+                if (lastSeen && last - lastSeen < freq) {
+                    // a tick can see two (or more) new frames at once: that gap spans as many periods
+                    const int64_t gap = last - lastSeen;
+                    const int64_t n = std::max<int64_t>(1, (gap + period / 2) / std::max<int64_t>(1, period));
+                    period += (gap / n - period) / 8;
+                }
                 lastSeen = last;
             }
             if (last) phase.feed(now - last, period, interval, freq);
@@ -869,18 +898,22 @@ struct VideoEngine::Impl {
         std::vector<uint8_t> own, scaled;
         // Picture delay ("Synchronisation" set to delay the image): copies of the raw frames wait
         // here, their timestamps moved by the same amount. Repeats of a picture share one copy.
+        // The queue runs on the stream clock (the timestamps of the ticks), not on the wall clock:
+        // exactly one frame leaves per tick, whatever the delay and however long an encode took.
         struct Delayed {
             std::shared_ptr<std::vector<uint8_t>> data;
-            int64_t ts = 0, due = 0;
+            int64_t ts = 0;         // timestamp it is sent with = the tick it is sent on
             int w = 0, h = 0, pitch = 0, cs = 709;
             PixFmt fmt = PixFmt::UYVY;
         };
         std::deque<Delayed> delayed;
         std::vector<std::shared_ptr<std::vector<uint8_t>>> pool;     // reused copies
         std::shared_ptr<std::vector<uint8_t>> heldCopy;               // copy of the held picture, if made
-        size_t delayedBytes = 0;
+        std::vector<uint8_t> kept;                                    // the picture, after its slot was taken back
         constexpr size_t kMaxDelayedBytes = 768ull << 20;
+        const int64_t halfTick = kTicksPerSecond * cfg.fpsD / cfg.fpsN / 2;
         int64_t lastSentTs = INT64_MIN;
+        int statsEvery = 0;
 
         auto giveBack = [&](int slot) {
             std::lock_guard<std::mutex> lock(mx);
@@ -916,34 +949,48 @@ struct VideoEngine::Impl {
             stats->encodeMicros = prev ? (prev * 7 + us) / 8 : us;
             stats->framesEncoded++;
             if (rc > 0) stats->framesSent++;
-            OMTStatistics vs{};
-            omt_send_getvideostatistics(sender, &vs);
-            stats->bytesSent = (uint64_t)vs.BytesSent;
+            if (++statsEvery >= 15) {       // the interface reads it twice a second
+                statsEvery = 0;
+                OMTStatistics vs{};
+                omt_send_getvideostatistics(sender, &vs);
+                stats->bytesSent = (uint64_t)vs.BytesSent;
+            }
         };
-        auto flushDelayed = [&]() {
-            const int64_t now = QpcNow();
-            while (!delayed.empty() && delayed.front().due <= now) {
+        auto dropDelayed = [&]() {
+            delayed.clear();
+            heldCopy.reset();
+            pool.clear();
+        };
+        // Sends what is due at stream time `now` (the timestamp of the tick being processed).
+        auto flushDelayed = [&](int64_t now) {
+            while (!delayed.empty() && delayed.front().ts <= now + halfTick) {
                 const Delayed& d = delayed.front();
-                transmit(d.data->data(), d.pitch, d.w, d.h, d.fmt, d.cs, d.ts);
-                delayedBytes -= d.data->size();
+                // long overdue (the stream stood still meanwhile): old pictures are not sent late
+                if (d.ts >= now - kTicksPerSecond / 4) transmit(d.data->data(), d.pitch, d.w, d.h, d.fmt, d.cs, d.ts);
                 delayed.pop_front();
             }
         };
         auto send = [&](int64_t ts) {
             if (!havePicture) return;
-            const int delayMs = delay ? std::clamp(delay->load(std::memory_order_relaxed), 0, 1000) : 0;
-            if (delayMs == 0 && delayed.empty()) { transmit(heldData, heldPitch, heldW, heldH, heldFmt, heldCs, ts); return; }
+            const int64_t wait = delay ? std::clamp<int64_t>(delay->load(std::memory_order_relaxed), 0, kTicksPerSecond) : 0;
+            if (wait == 0 && delayed.empty()) {
+                if (!pool.empty()) { heldCopy.reset(); pool.clear(); }      // the delay was switched off
+                transmit(heldData, heldPitch, heldW, heldH, heldFmt, heldCs, ts);
+                return;
+            }
             if (!heldCopy) {
                 const size_t bytes = FrameBytes(heldFmt, heldPitch, heldH);
-                if (delayedBytes + bytes > kMaxDelayedBytes) { stats->framesDropped++; flushDelayed(); return; }
-                for (auto& b : pool) if (b.use_count() == 1) { heldCopy = b; break; }
+                size_t inUse = 0;
+                for (auto& b : pool) {
+                    if (b.use_count() == 1) { if (!heldCopy) heldCopy = b; }
+                    else inUse += b->size();
+                }
+                if (inUse + bytes > kMaxDelayedBytes) { heldCopy.reset(); stats->framesDropped++; flushDelayed(ts); return; }
                 if (!heldCopy) { pool.push_back(std::make_shared<std::vector<uint8_t>>()); heldCopy = pool.back(); }
                 heldCopy->assign(heldData, heldData + bytes);
             }
-            delayedBytes += heldCopy->size();
-            delayed.push_back({ heldCopy, ts + (int64_t)delayMs * 10'000, QpcNow() + (int64_t)delayMs * freq / 1000,
-                                heldW, heldH, heldPitch, heldCs, heldFmt });
-            flushDelayed();
+            delayed.push_back({ heldCopy, ts + wait, heldW, heldH, heldPitch, heldCs, heldFmt });
+            flushDelayed(ts);
         };
 
         for (;;) {
@@ -956,7 +1003,7 @@ struct VideoEngine::Impl {
                 m = queue.front();
                 queue.pop_front();
                 // Running behind: jump to the newest picture rather than building up latency.
-                if (m.type != MsgType::Reset) {
+                if (m.type == MsgType::New || m.type == MsgType::Repeat) {
                     for (const Msg& q : queue) {
                         if (q.type == MsgType::New || (q.type == MsgType::Repeat && m.type == MsgType::Repeat)) { skip = true; break; }
                     }
@@ -965,19 +1012,25 @@ struct VideoEngine::Impl {
             }
             if (skip) { stats->framesDropped++; continue; }
             const bool watching = receivers.load(std::memory_order_relaxed);
-            if (!watching) {
-                for (const Delayed& d : delayed) delayedBytes -= d.data->size();
-                delayed.clear();
-            }
-            flushDelayed();
 
+            if (m.type == MsgType::Idle) { dropDelayed(); continue; }
             if (m.type == MsgType::Reset) {
-                release();
+                // The capture device is going away (display lost, mode change, stop) and wants its
+                // slot back. The picture stays on air from our own copy until a new one arrives.
+                if (havePicture && held >= 0) {
+                    const size_t bytes = FrameBytes(heldFmt, heldPitch, heldH);
+                    kept.assign(heldData, heldData + bytes);
+                    giveBack(held);
+                    held = -1;
+                    heldData = kept.data();
+                }
                 std::lock_guard<std::mutex> lock(mx);
                 resetAck = true;
                 cvAck.notify_all();
                 continue;
             }
+            if (!watching) dropDelayed();
+            else flushDelayed(m.ts);
 
             if (m.type == MsgType::New) {
                 release();
@@ -1047,7 +1100,7 @@ bool VideoEngine::Start(void* sender, const VideoConfig& cfg, int64_t originQpc,
     stats.framesSent = 0; stats.framesEncoded = 0; stats.framesDropped = 0; stats.framesRepeated = 0; stats.ticksLate = 0; stats.bytesSent = 0;
     stats.encodeMicros = 0; stats.width = 0; stats.height = 0; stats.captureOk = false;
     d->sender = static_cast<omt_send_t*>(sender);
-    d->delay = &delayMs_;
+    d->delay = &delay_;
     d->cfg = cfg;
     if (d->cfg.fpsN <= 0 || d->cfg.fpsD <= 0) { d->cfg.fpsN = 60; d->cfg.fpsD = 1; }
     d->origin = originQpc;

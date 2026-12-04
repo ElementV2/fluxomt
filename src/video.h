@@ -45,11 +45,11 @@ public:
     std::wstring CaptureError() const;
     // Delays the picture (and its timestamps) by `ms`, to line it up with a sound that reaches the
     // stream later (Bluetooth or processed microphone). Can change while live.
-    void SetDelay(int ms) { delayMs_.store(ms); }
+    void SetDelay(int64_t ticks) { delay_.store(ticks); }      // in 100 ns units, so a count of frames is exact
     VideoStats stats;
 
 private:
     struct Impl;
     Impl* d_ = nullptr;
-    std::atomic<int> delayMs_{ 0 };
+    std::atomic<int64_t> delay_{ 0 };
 };

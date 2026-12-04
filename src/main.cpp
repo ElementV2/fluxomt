@@ -30,7 +30,7 @@ using ui::Weight;
 constexpr float kFaderMinDb = -48.0f, kSilenceDb = -100.0f;
 constexpr int   kFaderSteps = 600;                 // 0.1 dB per step, 0 = silence
 constexpr int   kFaderUnity = 480;                 // 0 dB
-constexpr UINT_PTR kMeterTimer = 1, kStatsTimer = 2, kStartupTimer = 3, kSaveTimer = 4;
+constexpr UINT_PTR kMeterTimer = 1, kStatsTimer = 2, kStartupTimer = 3, kSaveTimer = 4, kTrayTimer = 5;
 constexpr UINT kMsgStart = WM_APP + 2;             // a second launch with --start asks this instance to go live
 constexpr UINT kMsgDevicesChanged = WM_APP + 3;    // the device lists were refreshed in the background
 constexpr UINT kMsgTray = WM_APP + 4;              // notification-area icon events
@@ -124,19 +124,24 @@ std::wstring IniPath() {
     CoTaskMemFree(appdata);
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     std::string bytes;
+    // A file that exists but could not be read whole (locked, damaged, huge) is left alone:
+    // rewriting it here would throw the settings away.
+    bool readable = f == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND;
     if (f != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER size{};
-        if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (1 << 20)) {
+        if (GetFileSizeEx(f, &size) && size.QuadPart < (1 << 20)) {
             bytes.resize((size_t)size.QuadPart);
             DWORD got = 0;
-            if (!ReadFile(f, bytes.data(), (DWORD)bytes.size(), &got, nullptr)) bytes.clear();
-            bytes.resize(got);
+            readable = bytes.empty() || (ReadFile(f, bytes.data(), (DWORD)bytes.size(), &got, nullptr) && got == bytes.size());
+            if (!readable) bytes.clear();
         }
         CloseHandle(f);
     }
     const bool unicode = bytes.size() >= 2 && (unsigned char)bytes[0] == 0xFF && (unsigned char)bytes[1] == 0xFE;
-    if (!unicode) {
+    if (!unicode && readable) {
         std::wstring text;
+        // a UTF-8 byte order mark must not end up in front of the first section name
+        if (bytes.size() >= 3 && (unsigned char)bytes[0] == 0xEF && (unsigned char)bytes[1] == 0xBB && (unsigned char)bytes[2] == 0xBF) bytes.erase(0, 3);
         if (!bytes.empty()) {
             const UINT cp = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), (int)bytes.size(), nullptr, 0) ? CP_UTF8 : CP_ACP;
             const int n = MultiByteToWideChar(cp, 0, bytes.data(), (int)bytes.size(), nullptr, 0);
@@ -213,6 +218,11 @@ public:
         { std::lock_guard<std::mutex> lock(mx_); wanted_ = true; }
         cv_.notify_all();
     }
+    // Nobody looks at the lists (window hidden): stop refreshing them every few seconds.
+    void SetIdle(bool idle) {
+        { std::lock_guard<std::mutex> lock(mx_); if (idle_ == idle) return; idle_ = idle; wanted_ = !idle; }
+        cv_.notify_all();
+    }
     Snapshot Get() {
         std::lock_guard<std::mutex> lock(mx_);
         return snapshot_;
@@ -248,7 +258,7 @@ private:
         for (;;) {
             {
                 std::unique_lock<std::mutex> lock(mx_);
-                cv_.wait_for(lock, std::chrono::seconds(3), [this] { return quit_ || wanted_; });
+                cv_.wait_for(lock, std::chrono::seconds(idle_ ? 3600 : 3), [this] { return quit_ || wanted_; });
                 if (quit_) break;
                 wanted_ = false;
             }
@@ -268,7 +278,7 @@ private:
     HWND notify_ = nullptr;
     std::mutex mx_;
     std::condition_variable cv_;
-    bool quit_ = false, wanted_ = false;
+    bool quit_ = false, wanted_ = false, idle_ = false;
     Snapshot snapshot_;
     std::thread thread_;
 };
@@ -372,6 +382,7 @@ public:
         build();
         loadSettings();
         audio_.Start();
+        RefreshAutostart();
         addTrayIcon();
         setTimer(kMeterTimer, 33);
         setTimer(kStatsTimer, 500);
@@ -379,7 +390,6 @@ public:
     }
     ~MainView() override {
         stopStream();
-        removeTrayIcon();
         audio_.Stop();
         devices_.Stop();
     }
@@ -402,6 +412,8 @@ public:
         ShowWindow(hwnd(), SW_SHOW);
         ShowWindow(hwnd(), SW_RESTORE);
         SetForegroundWindow(hwnd());
+        // what waited for the window to be on screen
+        if (offerPending_) { offerPending_ = false; setTimer(kStartupTimer, 500); }
     }
 
     void startStream() {
@@ -492,17 +504,28 @@ public:
 protected:
     void onTimer(UINT_PTR id) override {
         if (id == kMeterTimer) updateMeters();
-        else if (id == kStatsTimer) updateStats();
+        else if (id == kStatsTimer) {
+            if (startPending_ && ui::ModalDepth() == 0) { startPending_ = false; startStream(); }
+            updateStats();
+        }
         else if (id == kSaveTimer) { KillTimer(hwnd(), kSaveTimer); saveSettings(); }
         else if (id == kStartupTimer) {
             KillTimer(hwnd(), kStartupTimer);
             // never over another dialog, and never while live: the stream would show it
             if (ui::ModalDepth() > 0) { setTimer(kStartupTimer, 1000); return; }
+            // started hidden (launch with Windows): a dialog nobody sees would block the tray menu
+            // and a later "--start"; it waits until the window is opened
+            if (!IsWindowVisible(hwnd())) { offerPending_ = true; return; }
             if (!live_ && !startRequested_) offerObsPlugin();
         }
+        else if (id == kTrayTimer) addTrayIcon();
     }
     bool onCommand(UINT msg, WPARAM wp, LPARAM lp) override {
-        if (msg == kMsgStart) { if (ui::ModalDepth() == 0) startStream(); return true; }
+        if (msg == kMsgStart) {
+            // a dialog is open: go live as soon as it closes (checked by the statistics timer)
+            if (ui::ModalDepth() == 0) startStream(); else startPending_ = true;
+            return true;
+        }
         if (msg == kMsgDevicesChanged) {
             if (!ui::MenuOpen()) {
                 fillSources();
@@ -520,6 +543,7 @@ protected:
         return true;
     }
     void onClosing() override {
+        removeTrayIcon();       // while the window still exists: the shell identifies the icon by it
         stopStream();
         saveSettings();
     }
@@ -737,7 +761,7 @@ private:
     void applySync() {
         const int ms = syncDir_->current == SyncNone ? 0 : (int)std::lround(syncMs());
         audio_.SetDelay(syncDir_->current == SyncSound ? ms : 0);
-        video_.SetDelay(syncDir_->current == SyncPicture ? ms : 0);
+        video_.SetDelay(syncDir_->current == SyncPicture ? (int64_t)std::llround(syncMs() * 10'000.0) : 0);
     }
     // The value as typed, and its equivalent in the other unit beside it.
     void updateSync() {
@@ -774,6 +798,8 @@ private:
     }
     // Switching units keeps the same delay: 50 ms at 60 fps becomes 3 frames, and back.
     void changeSyncUnit(int unit) {
+        if (unit == syncUnitShown_) return;     // the same unit picked again: nothing to convert
+        syncUnitShown_ = unit;
         const double fps = syncFps();
         syncValue_ = unit == UnitFrames ? (int)std::lround(syncValue_ * fps / 1000.0)
                                         : (int)std::lround(syncValue_ * 1000.0 / fps);
@@ -816,6 +842,7 @@ private:
         const int legacy = IniInt(L"audio", L"delay", 0);
         syncDir_->select(std::clamp(IniInt(L"audio", L"syncSide", legacy > 0 ? SyncSound : SyncNone), 0, 2));
         syncUnit_->select(std::clamp(IniInt(L"audio", L"syncUnit", UnitMs), 0, 1));
+        syncUnitShown_ = syncUnit_->current;
         syncValue_ = IniInt(L"audio", L"syncValue", legacy);
         updateSync();
         loading_ = false;
@@ -941,10 +968,12 @@ private:
                                       GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
         wcscpy_s(nid.szTip, live_ ? L"FluxOMT — en direct" : L"FluxOMT — hors ligne");
         Shell_NotifyIconW(NIM_DELETE, &nid);
-        Shell_NotifyIconW(NIM_ADD, &nid);
+        const bool added = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
         nid.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        if (added) Shell_NotifyIconW(NIM_SETVERSION, &nid);
         if (nid.hIcon) DestroyIcon(nid.hIcon);
+        // at sign-in the shell may not be ready yet: without the icon a hidden window is unreachable
+        if (added) KillTimer(hwnd(), kTrayTimer); else setTimer(kTrayTimer, 2000);
     }
     void updateTrayTip() {
         NOTIFYICONDATAW nid = trayData(NIF_TIP | NIF_SHOWTIP);
@@ -958,11 +987,9 @@ private:
         Shell_NotifyIconW(NIM_DELETE, &nid);
     }
     void trayEvent(UINT event, WPARAM anchor) {
-        if (event == NIN_SELECT || event == NIN_KEYSELECT || event == WM_LBUTTONUP) {
-            if (IsWindowVisible(hwnd()) && !minimized() && GetForegroundWindow() == hwnd()) hideToTray();
-            else restoreFromTray();
-            return;
-        }
+        // A click arrives as mouse messages AND as NIN_SELECT: only the latter is acted on, or
+        // the window would open and close again. The icon always opens the window.
+        if (event == NIN_SELECT || event == NIN_KEYSELECT) { restoreFromTray(); return; }
         if (event != WM_CONTEXTMENU) return;
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, kTrayOpen, L"Ouvrir FluxOMT");
@@ -997,6 +1024,16 @@ private:
         const bool present = RegQueryValueExW(key, L"FluxOMT", nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
         RegCloseKey(key);
         return present;
+    }
+    // The application folder may have moved since the option was switched on.
+    static void RefreshAutostart() {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return;
+        wchar_t stored[2048] = {};
+        DWORD size = sizeof(stored) - sizeof(wchar_t), type = 0;
+        const bool present = RegQueryValueExW(key, L"FluxOMT", nullptr, &type, reinterpret_cast<BYTE*>(stored), &size) == ERROR_SUCCESS && type == REG_SZ;
+        RegCloseKey(key);
+        if (present && _wcsicmp(stored, (L"\"" + ExePath() + L"\" --autorun").c_str()) != 0) SetAutostart(true);
     }
     static void SetAutostart(bool on) {
         HKEY key = nullptr;
@@ -1108,7 +1145,14 @@ private:
     }
 
     void updateMeters() {
-        if (minimized() || !IsWindowVisible(hwnd())) return;
+        // nobody is looking: no meters, a slow timer, no periodic refresh of the device lists
+        const bool shown = !minimized() && IsWindowVisible(hwnd());
+        if (shown != metersShown_) {
+            metersShown_ = shown;
+            setTimer(kMeterTimer, shown ? 33 : 1000);
+            devices_.SetIdle(!shown);
+        }
+        if (!shown) return;
         const int64_t now = QpcNow() * 1000 / QpcFreq();
         const float dt = lastMeterAt_ ? std::min(0.25f, (now - lastMeterAt_) / 1000.0f) : 0.033f;
         lastMeterAt_ = now;
@@ -1312,6 +1356,8 @@ private:
     // ---------------------------------------------------------------- data
 
     bool startRequested_ = false, showInCapture_ = false;
+    bool offerPending_ = false, startPending_ = false;
+    bool metersShown_ = true;
     bool trayMinimize_ = IniInt(L"app", L"trayMinimize", 1) != 0;
     const UINT taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     ui::Button* options_ = nullptr;
@@ -1324,6 +1370,7 @@ private:
     ui::PopUp*  quality_ = nullptr;
     ui::PopUp*  syncDir_ = nullptr;
     ui::PopUp*  syncUnit_ = nullptr;
+    int syncUnitShown_ = UnitMs;            // the unit syncValue_ is expressed in
     ui::TextField* syncField_ = nullptr;
     ui::Label*  syncLabel_ = nullptr;
     ui::Label*  syncHint_ = nullptr;
@@ -1417,8 +1464,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
             ShowWindow(other, SW_RESTORE);
             SetForegroundWindow(other);
             if (start) PostMessageW(other, kMsgStart, 0, 0);
+            return 0;
         }
-        return 0;
+        // no window: the other instance is closing (it may wait on a device): take over when it is gone
+        const DWORD waited = WaitForSingleObject(single, 6000);
+        if (waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED) return 0;
     }
     if (!LoadOmtLibraries()) {
         MessageBoxW(nullptr, L"libomt.dll et libvmx.dll doivent se trouver à côté de FluxOMT.exe.", L"FluxOMT", MB_ICONERROR);

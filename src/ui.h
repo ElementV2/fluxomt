@@ -95,6 +95,12 @@ public:
     void rich(const std::wstring& markup, const Rect& r, const Font& f, Color c);
 };
 
+// For code that draws on a thread of its own (the multiviewer's renderer): DirectWrite objects
+// are free-threaded. The format is in the application's typeface; the caller releases it.
+IDWriteFactory* DWrite();
+IDWriteTextFormat* NewTextFormat(float size, Weight weight);
+IDWriteRenderingParams* TextParams();       // may be null
+
 float TextWidth(const std::wstring& s, const Font& f);
 float TextHeight(const std::wstring& s, const Font& f, float width);            // wrapped
 float RichHeight(const std::wstring& markup, const Font& f, float width);
@@ -348,10 +354,14 @@ public:
     void setFullScreen(bool on);        // whole monitor, no title bar
     bool fullScreen() const { return fullScreen_; }
     bool maximized() const { return hwnd_ && IsZoomed(hwnd_); }
+    // Where the window sits when it is neither minimised, maximised nor full screen, and whether
+    // it comes back maximised: what to remember between two runs.
+    bool normalPlacement(RECT& rect, bool& maximised) const;
     void setTimer(UINT_PTR id, UINT ms);
     void animate();                     // start the animation clock (controls' tick())
     void setFocus(Control* c, bool fromKeyboard = false);
     Control* focused() const { return focus_; }
+    bool focusRingShown() const { return keyboardFocus_ && active_; }   // the keyboard is being used
     HWND hwnd() const { return hwnd_; }
     float width() const { return w_; }
     float height() const { return h_; }
@@ -374,11 +384,12 @@ protected:
     virtual bool onMinimize() { return false; }         // true: handled (e.g. hidden to the notification area)
     virtual void onResize() {}                          // resizable windows: the size changed
     virtual bool onKey(WPARAM, bool /*ctrl*/, bool /*shift*/) { return false; }   // keys no control used
+    virtual void onVisualChange() {}                    // hover, focus or pressed state of a control changed
 
 private:
     friend struct Control;
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp);
-    void paint(const Rect& dirty);
+    void paint(std::vector<Rect> dirty);
     void chrome();
     void discardTarget();
     void applyScale(const RECT* suggested);

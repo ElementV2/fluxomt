@@ -4,8 +4,11 @@
 // less data than the full stream, decoded at a fraction of the cost). A double-click shows one
 // source alone, in full quality, without reconnecting.
 //
-// The interface uses the same kit as FluxOMT (ui.h: Direct2D, DirectWrite, Win32).
+// The window, its title bar and its menus use the same kit as FluxOMT (ui.h). The mosaic itself is
+// drawn by the renderer (mvrender.h) on its own thread, in a child window laid over the tiles:
+// the tiles here are only what the mouse, the keyboard and screen readers talk to.
 #include "common.h"
+#include "mvrender.h"
 #include "receiver.h"
 #include "ui.h"
 #include "version.h"
@@ -13,6 +16,7 @@
 
 #include <objbase.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <algorithm>
 #include <cmath>
 #include <memory>
@@ -24,11 +28,12 @@ using ui::Font;
 using ui::Rect;
 using ui::Weight;
 
-constexpr UINT kMsgFrame = WM_APP + 10;      // a receiver has something new
 constexpr UINT kMsgSources = WM_APP + 11;    // the list of sources changed
-constexpr UINT_PTR kSaveTimer = 1, kCursorTimer = 2;
+constexpr UINT_PTR kSaveTimer = 1, kCursorTimer = 2, kInfoTimer = 3;
 constexpr int kMaxTiles = 16;
+constexpr int kMaxAutoFull = 4;              // "Auto" never puts more tiles than this in full quality
 constexpr float kStrip = 28.0f;              // name bar at the bottom of a tile
+const wchar_t* const kCanvasClass = L"FluxOMTMultiviewerCanvas";
 
 // ------------------------------------------------------------------ helpers
 
@@ -46,12 +51,7 @@ std::string Utf8(const std::wstring& w) {
     WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
     return s;
 }
-std::wstring Fr(double v, int decimals) {
-    wchar_t buf[32];
-    swprintf_s(buf, L"%.*f", decimals, v);
-    for (wchar_t* p = buf; *p; p++) if (*p == L'.') *p = L',';
-    return buf;
-}
+D2D1_COLOR_F ToD2D(const Color& c) { return D2D1::ColorF(c.r, c.g, c.b, c.a); }
 
 // "HOST (Name)" -> name and host
 void SplitAddress(const std::string& address, std::wstring& name, std::wstring& host) {
@@ -65,6 +65,12 @@ void SplitAddress(const std::string& address, std::wstring& name, std::wstring& 
         host.clear();
     }
 }
+// "Test 2" before "Test 10", as people count
+void SortNaturally(std::vector<std::string>& list) {
+    std::sort(list.begin(), list.end(), [](const std::string& a, const std::string& b) {
+        return StrCmpLogicalW(Wide(a).c_str(), Wide(b).c_str()) < 0;
+    });
+}
 
 // Settings: %APPDATA%\FluxOMT\multiviewer.ini, in UTF-16 so that any source name survives.
 std::wstring IniPath() {
@@ -77,15 +83,6 @@ std::wstring IniPath() {
         path += L"\\multiviewer.ini";
     }
     CoTaskMemFree(appdata);
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (f != INVALID_HANDLE_VALUE) {
-            const wchar_t bom = 0xFEFF;
-            DWORD put = 0;
-            WriteFile(f, &bom, sizeof(bom), &put, nullptr);
-            CloseHandle(f);
-        }
-    }
     return path;
 }
 std::wstring IniGet(const std::wstring& key, const wchar_t* fallback = L"") {
@@ -101,9 +98,20 @@ int IniInt(const std::wstring& key, int fallback) {
     const long v = wcstol(s.c_str(), &end, 10);
     return end && end != s.c_str() ? (int)v : fallback;
 }
-void IniSet(const std::wstring& key, const std::wstring& value) {
-    // quoted: the reader strips one pair of quotes, so spaces at the ends survive
-    WritePrivateProfileStringW(L"multiviewer", key.c_str(), (L"\"" + value + L"\"").c_str(), IniPath().c_str());
+// The whole file in one go (a temporary file, then a rename): no half-written settings, and one
+// disk write instead of one per value.
+void IniWrite(const std::vector<std::pair<std::wstring, std::wstring>>& values) {
+    std::wstring text = L"\xFEFF[multiviewer]\r\n";
+    for (const auto& v : values) text += v.first + L"=\"" + v.second + L"\"\r\n";   // quoted: spaces at the ends survive
+    const std::wstring path = IniPath(), temp = path + L".tmp";
+    HANDLE f = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD put = 0;
+    const bool ok = WriteFile(f, text.data(), (DWORD)(text.size() * sizeof(wchar_t)), &put, nullptr) != FALSE;
+    CloseHandle(f);
+    if (ok) MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    else DeleteFileW(temp.c_str());
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());       // drop Windows' cached copy
 }
 
 // ------------------------------------------------------------------ layouts
@@ -136,21 +144,18 @@ class MultiView;
 
 // ------------------------------------------------------------------ tile
 
+// What the mouse, the keyboard and screen readers act on. The picture is drawn by the renderer.
 struct Tile : ui::Control {
     MultiView* owner = nullptr;
     int index = 0;
     std::string address;            // empty: no source
     bool cleared = false;           // emptied on purpose: not refilled automatically
-    std::unique_ptr<Receiver> rx;
-    ReceivedPicture pic;
-    bool picNew = false;
-    ReceiverInfo info;
+    std::shared_ptr<Receiver> rx;
+    ReceiverInfo info;              // refreshed a few times a second
+    bool full = false;              // receiving in full quality
     bool selected = false, dropTarget = false, dragging = false, solo = false;
+    bool skipRelease = false;       // the release that ends a double-click
     float pressX = 0, pressY = 0;
-
-    ComPtr<ID2D1Bitmap> bmp;
-    ComPtr<ID2D1RenderTarget> bmpTarget;    // held so that a new target can never reuse its address
-    int bmpW = 0, bmpH = 0;
 
     Rect strip() const { return { r.x, r.bottom() - kStrip, r.w, kStrip }; }
     std::wstring name() const {
@@ -163,7 +168,6 @@ struct Tile : ui::Control {
     bool interactive() const override { return true; }
     bool focusable() const override { return true; }
     float focusRadius() const override { return 8.0f; }
-    void paint(ui::Canvas& c) override;
     void press(float x, float y) override;
     void drag(float x, float y) override;
     void release(float x, float y, bool inside) override;
@@ -179,6 +183,15 @@ struct Tile : ui::Control {
     }
     std::wstring accAction() const override { return solo ? L"Revenir à la mosaïque" : L"Afficher seule"; }
 };
+
+LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_NCHITTEST: return HTTRANSPARENT;        // the mouse belongs to the tiles underneath
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: ValidateRect(hwnd, nullptr); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
 
 // ------------------------------------------------------------------ window
 
@@ -196,7 +209,7 @@ public:
         layout_->accName = L"Disposition";
         layout_->maxText = 160;
         for (const Layout& l : kLayouts) layout_->add(l.name);
-        layout_->activated = [this](int) { applyLayout(); scheduleSave(); };
+        layout_->activated = [this](int) { solo_ = -1; applyLayout(); scheduleSave(); };
         layout_->resized = [this] { placeBar(); };
         quality_ = add(new ui::PopUp);
         quality_->accName = L"Qualité des vignettes";
@@ -204,31 +217,41 @@ public:
         quality_->add(L"Aperçu (léger)");
         quality_->add(L"Auto (selon la taille)");
         quality_->add(L"Pleine qualité");
-        quality_->activated = [this](int) { syncReceivers(); scheduleSave(); };
+        quality_->activated = [this](int) { refreshQuality(); scheduleSave(); };
         quality_->resized = [this] { placeBar(); };
         full_ = add(new ui::Button);
         full_->text = L"Plein écran";
         full_->accName = L"Plein écran (F11)";
         full_->clicked = [this] { toggleFullScreen(); };
 
+        WNDCLASSEXW wc{ sizeof(wc) };
+        wc.lpfnWndProc = CanvasProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kCanvasClass;
+        RegisterClassExW(&wc);
+        canvas_ = CreateWindowExW(0, kCanvasClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 16, 16, hwnd(), nullptr, wc.hInstance, nullptr);
+        renderer_ = std::make_unique<Renderer>(canvas_);
+
         load();
         setResizable(480, 320);
         discovery_ = std::make_unique<Discovery>([this] { PostMessageW(hwnd(), kMsgSources, 0, 0); });
-        canClose = [this] { save(); return true; };
+        setTimer(kInfoTimer, 250);
     }
-    ~MultiView() override {
-        discovery_.reset();
-        for (Tile* t : tiles_) t->rx.reset();
-    }
+    ~MultiView() override { shutDown(); }
 
     void restorePlacement(int show) {
         const int x = IniInt(L"x", INT_MIN), y = IniInt(L"y", INT_MIN), w = IniInt(L"w", 0), h = IniInt(L"h", 0);
         if (x != INT_MIN && w > 200 && h > 150) {
+            const bool maximised = IniInt(L"maximized", 0) != 0;
             WINDOWPLACEMENT wp{ sizeof(wp) };
             GetWindowPlacement(hwnd(), &wp);
             wp.rcNormalPosition = { x, y, x + w, y + h };
-            wp.showCmd = IniInt(L"maximized", 0) ? SW_SHOWMAXIMIZED : show;
+            wp.showCmd = maximised ? SW_SHOWMAXIMIZED : show;
             SetWindowPlacement(hwnd(), &wp);
+            // landing on a monitor with another scale makes Windows suggest a rescaled size: the
+            // size that was saved is the one that was on that monitor
+            if (!maximised) SetWindowPos(hwnd(), nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         } else {
             // first launch: centred, 1280 x 760 DIPs or what the monitor allows
             MONITORINFO mi{ sizeof(mi) };
@@ -246,35 +269,35 @@ public:
     // ---- called by the tiles
 
     void select(int index) {
-        for (Tile* t : tiles_) if (t->selected != (t->index == index)) { t->selected = t->index == index; t->repaint(); }
+        bool changed = false;
+        for (Tile* t : tiles_) if (t->selected != (t->index == index)) { t->selected = t->index == index; changed = true; }
+        if (changed) pushScene();
     }
     void dragOver(int from, float x, float y) {
         Tile* over = tileAt(x, y);
+        bool changed = false;
         for (Tile* t : tiles_) {
             const bool target = t == over && t->index != from;
-            if (t->dropTarget != target) { t->dropTarget = target; t->repaint(); }
+            if (t->dropTarget != target) { t->dropTarget = target; changed = true; }
         }
+        if (changed) pushScene();
     }
     void dropOn(int from, float x, float y) {
-        for (Tile* t : tiles_) if (t->dropTarget) { t->dropTarget = false; t->repaint(); }
+        for (Tile* t : tiles_) t->dropTarget = false;
         Tile* to = tileAt(x, y);
-        if (!to || to->index == from) return;
-        Tile* a = tiles_[from];
-        // the sources (and their live connections) change places
-        std::swap(a->address, to->address);
-        std::swap(a->cleared, to->cleared);
-        std::swap(a->rx, to->rx);
-        std::swap(a->pic, to->pic);
-        std::swap(a->info, to->info);
-        std::swap(a->bmp, to->bmp);
-        std::swap(a->bmpTarget, to->bmpTarget);
-        std::swap(a->bmpW, to->bmpW);
-        std::swap(a->bmpH, to->bmpH);
-        a->picNew = to->picNew = true;
-        select(to->index);
-        syncReceivers();
-        repaint();
-        scheduleSave();
+        if (to && to->index != from) {
+            Tile* a = tiles_[from];
+            // the sources (and their live connections) change places
+            std::swap(a->address, to->address);
+            std::swap(a->cleared, to->cleared);
+            std::swap(a->rx, to->rx);
+            std::swap(a->info, to->info);
+            std::swap(a->full, to->full);
+            for (Tile* t : tiles_) t->selected = t == to;
+            syncReceivers();
+            scheduleSave();
+        }
+        pushScene();
     }
     void toggleSolo(int index) {
         solo_ = solo_ == index ? -1 : index;
@@ -284,6 +307,7 @@ public:
         Tile* t = tiles_[index];
         select(index);
         std::vector<std::string> list = discovery_->sources();
+        SortNaturally(list);
         if (!t->address.empty() && std::find(list.begin(), list.end(), t->address) == list.end())
             list.insert(list.begin(), t->address);      // the current source, even if it is not announced now
         menuAddresses_ = list;
@@ -296,8 +320,7 @@ public:
             if (list[i] == t->address) current = (int)i + 1;
         }
         if (list.empty()) items.push_back(L"(aucune source OMT trouvée sur le réseau)");
-        const Rect anchor = t->strip();
-        ui::ShowMenu(this, anchor, items, current, [this, index](int i) {
+        ui::ShowMenu(this, t->strip(), items, current, [this, index](int i) {
             Tile* tile = tiles_[index];
             if (i == 0) { assign(tile, ""); tile->cleared = true; }
             else if (i - 1 < (int)menuAddresses_.size()) { assign(tile, menuAddresses_[i - 1]); tile->cleared = false; }
@@ -306,35 +329,46 @@ public:
     }
     bool inSolo() const { return solo_ >= 0; }
 
-    // a receiver woke us up: coalesced into one message
-    void wake() {
-        if (!framePending_.exchange(true)) PostMessageW(hwnd(), kMsgFrame, 0, 0);
+    // Tells the renderer what to draw: the tiles on screen, where, and how they look.
+    void pushScene() {
+        if (!renderer_) return;
+        Scene scene;
+        scene.scale = scale();
+        scene.square = fullScreen();
+        scene.paused = paused_;
+        scene.background = ToD2D(fullScreen() ? ui::Rgb(0, 0, 0) : ui::T.window);
+        scene.accent = ToD2D(ui::T.accent); scene.green = ToD2D(ui::T.green);
+        scene.yellow = ToD2D(ui::T.yellow); scene.red = ToD2D(ui::T.red);
+        const float s = scale();
+        for (Tile* t : tiles_) {
+            if (!t->visible) continue;
+            TileView v;
+            v.rect = { (LONG)std::lround((t->r.x - area_.x) * s), (LONG)std::lround((t->r.y - area_.y) * s),
+                       (LONG)std::lround((t->r.right() - area_.x) * s), (LONG)std::lround((t->r.bottom() - area_.y) * s) };
+            v.rx = t->rx;
+            if (!t->address.empty()) SplitAddress(t->address, v.name, v.host);
+            v.selected = t->selected; v.dropTarget = t->dropTarget; v.hovered = t->hovered;
+            v.focusRing = t->focused && focusRingShown();
+            scene.tiles.push_back(std::move(v));
+        }
+        shown_ = signature();
+        renderer_->setScene(std::move(scene));
     }
 
 protected:
-    void onResize() override { placeBar(); applyLayout(); }
+    void onResize() override { paused_ = false; placeBar(); applyLayout(); }
+    bool onMinimize() override {
+        // nothing to show: no drawing, and nobody needs full quality meanwhile
+        paused_ = true;
+        refreshQuality();
+        pushScene();
+        return false;
+    }
+    // hover and keyboard focus are tracked by the kit: pass them on when they change
+    void onVisualChange() override { if (renderer_ && signature() != shown_) pushScene(); }
 
     bool onCommand(UINT msg, WPARAM, LPARAM) override {
-        if (msg == kMsgFrame) {
-            framePending_ = false;
-            for (Tile* t : tiles_) {
-                if (!t->rx || !t->visible) continue;
-                bool dirty = false;
-                if (t->rx->latest(t->pic)) { t->picNew = true; dirty = true; }
-                const ReceiverInfo i = t->rx->info();
-                const bool sizeKnown = i.sourceWidth != t->info.sourceWidth;
-                if (i.state != t->info.state || i.peak[0] != t->info.peak[0] || i.peak[1] != t->info.peak[1] ||
-                    (t->hovered && (i.fps != t->info.fps || i.mbps != t->info.mbps))) dirty = true;
-                t->info = i;
-                if (sizeKnown && quality_->current == kQualityAuto) t->rx->setPreview(!wantsFull(t));
-                if (dirty) t->repaint();
-            }
-            return true;
-        }
-        if (msg == kMsgSources) {
-            autoFill();
-            return true;
-        }
+        if (msg == kMsgSources) { autoFill(); return true; }
         return false;
     }
 
@@ -349,24 +383,55 @@ protected:
 
     void onTimer(UINT_PTR id) override {
         if (id == kSaveTimer) { KillTimer(hwnd(), kSaveTimer); save(); }
-        else if (id == kCursorTimer) {
+        else if (id == kInfoTimer) {
+            // state for screen readers, and the stream sizes "Auto" decides on
+            bool sized = false;
+            for (Tile* t : tiles_) {
+                if (!t->rx) continue;
+                const ReceiverInfo i = t->rx->info();
+                if (i.sourceWidth != t->info.sourceWidth) sized = true;
+                t->info = i;
+            }
+            if (sized) refreshQuality();
+        } else if (id == kCursorTimer) {
             // full screen: the pointer disappears after a few still seconds
             POINT p;
             GetCursorPos(&p);
-            if (p.x != lastCursor_.x || p.y != lastCursor_.y) { lastCursor_ = p; stillTicks_ = 0; if (cursorHidden_) { ShowCursor(TRUE); cursorHidden_ = false; } }
-            else if (fullScreen() && ++stillTicks_ >= 6 && !cursorHidden_ && GetForegroundWindow() == hwnd()) { ShowCursor(FALSE); cursorHidden_ = true; }
+            if (p.x != lastCursor_.x || p.y != lastCursor_.y) { lastCursor_ = p; stillTicks_ = 0; showCursor(true); }
+            else if (fullScreen() && ++stillTicks_ >= 6 && GetForegroundWindow() == hwnd()) showCursor(false);
         }
     }
 
     void onClosing() override {
         save();
-        if (cursorHidden_) ShowCursor(TRUE);
+        showCursor(true);
+        shutDown();
     }
 
 private:
+    // Stops the renderer and lets go of the receivers (closed in the background). Twice is fine.
+    void shutDown() {
+        discovery_.reset();
+        renderer_.reset();
+        for (Tile* t : tiles_) Receiver::Retire(std::move(t->rx));
+    }
+
+    // hover / focus state of the tiles, to tell when the renderer must be told
+    uint64_t signature() const {
+        uint64_t sig = focusRingShown() ? 1 : 0;
+        for (const Tile* t : tiles_) sig = sig * 4 + (t->hovered ? 1 : 0) + (t->focused ? 2 : 0);
+        return sig;
+    }
+
     Tile* tileAt(float x, float y) {
         for (Tile* t : tiles_) if (t->visible && t->r.contains(x, y)) return t;
         return nullptr;
+    }
+
+    void showCursor(bool show) {
+        if (show == !cursorHidden_) return;
+        ShowCursor(show ? TRUE : FALSE);
+        cursorHidden_ = !show;
     }
 
     void toggleFullScreen() {
@@ -375,7 +440,7 @@ private:
         layout_->visible = !fullScreen();
         quality_->visible = !fullScreen();
         if (fullScreen()) setTimer(kCursorTimer, 500);
-        else { KillTimer(hwnd(), kCursorTimer); if (cursorHidden_) { ShowCursor(TRUE); cursorHidden_ = false; } }
+        else { KillTimer(hwnd(), kCursorTimer); showCursor(true); }
         onResize();
     }
 
@@ -390,89 +455,107 @@ private:
         quality_->fit();
     }
 
-    // Lays the tiles out for the chosen layout (or one tile alone), and starts/stops receivers.
+    const Layout& layout() const { return kLayouts[std::clamp(layout_->current, 0, (int)kLayouts.size() - 1)]; }
+
+    // Lays the tiles out for the chosen layout (or one tile alone) and moves the render window.
     void applyLayout() {
-        const Layout& l = kLayouts[std::clamp(layout_->current, 0, (int)kLayouts.size() - 1)];
+        const Layout& l = layout();
         const bool fs = fullScreen();
         const float top = fs ? 0.0f : kBar, margin = fs ? 0.0f : 10.0f, gap = fs ? 2.0f : 6.0f;
-        const Rect area = { margin, top, width() - 2 * margin, height() - top - margin };
+        area_ = { margin, top, std::max(1.0f, width() - 2 * margin), std::max(1.0f, height() - top - margin) };
         if (solo_ >= (int)l.cells.size()) solo_ = -1;
         for (int i = 0; i < kMaxTiles; i++) {
             Tile* t = tiles_[i];
             t->solo = i == solo_;
             if (solo_ >= 0) {
                 t->visible = i == solo_;
-                if (t->visible) t->r = area;
+                if (t->visible) t->r = area_;
                 continue;
             }
             t->visible = i < (int)l.cells.size();
             if (!t->visible) continue;
             const Cell& c = l.cells[i];
-            const float cw = (area.w - gap * (l.cols - 1)) / l.cols, ch = (area.h - gap * (l.rows - 1)) / l.rows;
-            t->r = { area.x + c.x * (cw + gap), area.y + c.y * (ch + gap), cw * c.w + gap * (c.w - 1), ch * c.h + gap * (c.h - 1) };
+            const float cw = (area_.w - gap * (l.cols - 1)) / l.cols, ch = (area_.h - gap * (l.rows - 1)) / l.rows;
+            t->r = { area_.x + c.x * (cw + gap), area_.y + c.y * (ch + gap), cw * c.w + gap * (c.w - 1), ch * c.h + gap * (c.h - 1) };
         }
         if (focused() && !focused()->visible) setFocus(nullptr);
+        const float s = scale();
+        SetWindowPos(canvas_, nullptr, (int)std::lround(area_.x * s), (int)std::lround(area_.y * s),
+                     std::max(1, (int)std::lround(area_.w * s)), std::max(1, (int)std::lround(area_.h * s)), SWP_NOZORDER | SWP_NOACTIVATE);
+        if (renderer_) renderer_->resized();
         syncReceivers();
         repaint();
     }
 
-    // Full quality for the tile shown alone, for every tile when asked, and in "Auto" for a tile
-    // that would stretch the 1/8 preview more than 2.5 times.
-    static constexpr int kQualityPreview = 0, kQualityAuto = 1, kQualityFull = 2;
-    bool wantsFull(const Tile* t) const {
-        if (t->solo || quality_->current == kQualityFull) return true;
-        if (quality_->current != kQualityAuto || t->info.sourceWidth <= 0) return false;   // preview until the size is known
-        const float previewW = t->info.sourceWidth / 8.0f;
-        return t->r.w * scale() > previewW * 2.5f;
-    }
-
-    // A tile on screen with a source has a receiver; the others do not (no bandwidth spent).
-    // Only the tile shown alone receives the full stream.
+    // Every tile of the layout that has a source has a receiver - also while one tile is shown
+    // alone, so that coming back to the mosaic is instant. The tiles outside the layout have none.
     void syncReceivers() {
+        if (!renderer_) return;
+        const int inLayout = (int)layout().cells.size();
         for (Tile* t : tiles_) {
-            const bool want = t->visible && !t->address.empty();
-            if (!want) { if (t->rx) { t->rx.reset(); t->info = {}; } continue; }
-            if (t->rx && t->rx->address() != t->address) t->rx.reset();
-            if (!t->rx) {
-                t->rx = std::make_unique<Receiver>(t->address, !wantsFull(t), [this] { wake(); });
+            const bool want = t->index < inLayout && !t->address.empty();
+            if (t->rx && (!want || t->rx->address() != t->address)) {
+                Receiver::Retire(std::move(t->rx));
                 t->info = {};
-                t->pic = {};
-                t->bmp.Reset();
-                t->bmpTarget.Reset();
-            } else {
-                t->rx->setPreview(!wantsFull(t));
+                t->full = false;
+            }
+            if (want && !t->rx) {
+                t->full = t->solo || quality_->current == kQualityFull;
+                t->rx = std::make_shared<Receiver>(t->address, !t->full, renderer_->waker());
+                t->info = {};
             }
         }
+        refreshQuality();
+        pushScene();
+    }
+
+    // Who receives the full stream: the tile shown alone; every tile on screen in "Pleine
+    // qualité"; in "Auto", the few largest tiles that would stretch the 1/8 preview too far.
+    static constexpr int kQualityPreview = 0, kQualityAuto = 1, kQualityFull = 2;
+    void refreshQuality() {
+        std::vector<Tile*> wide;
+        for (Tile* t : tiles_) {
+            if (!t->rx) continue;
+            bool full = false;
+            if (paused_ || !t->visible) full = false;
+            else if (t->solo || quality_->current == kQualityFull) full = true;
+            else if (quality_->current == kQualityAuto && t->info.sourceWidth > 0) {
+                // stays in full quality until the preview would be good enough again (no flip-flop)
+                const float previewW = t->info.sourceWidth / 8.0f;
+                if (t->r.w * scale() > previewW * (t->full ? 2.0f : 2.5f)) { wide.push_back(t); continue; }
+            }
+            setFull(t, full);
+        }
+        std::stable_sort(wide.begin(), wide.end(), [](const Tile* a, const Tile* b) { return a->r.w * a->r.h > b->r.w * b->r.h; });
+        for (size_t i = 0; i < wide.size(); i++) setFull(wide[i], (int)i < kMaxAutoFull);
+    }
+    void setFull(Tile* t, bool full) {
+        t->full = full;
+        t->rx->setPreview(!full);
     }
 
     void assign(Tile* t, const std::string& address) {
         if (t->address == address) return;
         t->address = address;
-        t->rx.reset();
-        t->pic = {};
-        t->info = {};
-        t->bmp.Reset();
-        t->bmpTarget.Reset();
         syncReceivers();
-        t->repaint();
     }
 
     // New sources go to the first free tiles of the layout (not to tiles emptied on purpose).
     void autoFill() {
-        const std::vector<std::string> list = discovery_->sources();
-        const Layout& l = kLayouts[std::clamp(layout_->current, 0, (int)kLayouts.size() - 1)];
+        std::vector<std::string> list = discovery_ ? discovery_->sources() : std::vector<std::string>();
+        SortNaturally(list);
+        const int inLayout = (int)layout().cells.size();
         bool changed = false;
         for (const std::string& a : list) {
             bool shown = false;
             for (Tile* t : tiles_) if (t->address == a) { shown = true; break; }
             if (shown) continue;
-            for (int i = 0; i < (int)l.cells.size(); i++) {
+            for (int i = 0; i < inLayout; i++) {
                 Tile* t = tiles_[i];
-                if (t->address.empty() && !t->cleared) { assign(t, a); changed = true; break; }
+                if (t->address.empty() && !t->cleared) { t->address = a; changed = true; break; }
             }
         }
-        if (changed) scheduleSave();
-        repaint();
+        if (changed) { syncReceivers(); scheduleSave(); }
     }
 
     void scheduleSave() { setTimer(kSaveTimer, 800); }
@@ -486,131 +569,46 @@ private:
         }
     }
     void save() {
-        IniSet(L"layout", std::to_wstring(layout_->current));
-        IniSet(L"quality", std::to_wstring(quality_->current));
+        std::vector<std::pair<std::wstring, std::wstring>> v;
+        v.emplace_back(L"layout", std::to_wstring(layout_->current));
+        v.emplace_back(L"quality", std::to_wstring(quality_->current));
         for (int i = 0; i < kMaxTiles; i++) {
-            IniSet(L"tile" + std::to_wstring(i + 1), Wide(tiles_[i]->address));
-            IniSet(L"cleared" + std::to_wstring(i + 1), tiles_[i]->cleared ? L"1" : L"0");
+            v.emplace_back(L"tile" + std::to_wstring(i + 1), Wide(tiles_[i]->address));
+            v.emplace_back(L"cleared" + std::to_wstring(i + 1), tiles_[i]->cleared ? L"1" : L"0");
         }
-        if (!fullScreen() && hwnd()) {
-            WINDOWPLACEMENT wp{ sizeof(wp) };
-            if (GetWindowPlacement(hwnd(), &wp)) {
-                const RECT& n = wp.rcNormalPosition;
-                IniSet(L"x", std::to_wstring(n.left)); IniSet(L"y", std::to_wstring(n.top));
-                IniSet(L"w", std::to_wstring(n.right - n.left)); IniSet(L"h", std::to_wstring(n.bottom - n.top));
-                IniSet(L"maximized", wp.showCmd == SW_SHOWMAXIMIZED || IsZoomed(hwnd()) ? L"1" : L"0");
-            }
+        RECT n{};
+        bool maximised = false;
+        if (normalPlacement(n, maximised)) {
+            v.emplace_back(L"x", std::to_wstring(n.left)); v.emplace_back(L"y", std::to_wstring(n.top));
+            v.emplace_back(L"w", std::to_wstring(n.right - n.left)); v.emplace_back(L"h", std::to_wstring(n.bottom - n.top));
+            v.emplace_back(L"maximized", maximised ? L"1" : L"0");
         }
+        IniWrite(v);
     }
 
     Tile* tiles_[kMaxTiles] = {};
     ui::PopUp* layout_ = nullptr;
     ui::PopUp* quality_ = nullptr;
     ui::Button* full_ = nullptr;
+    HWND canvas_ = nullptr;
+    std::unique_ptr<Renderer> renderer_;
     std::unique_ptr<Discovery> discovery_;
     std::vector<std::string> menuAddresses_;
-    std::atomic<bool> framePending_{ false };
+    Rect area_{ 0, 0, 1, 1 };      // where the mosaic is, in the window (DIPs)
+    uint64_t shown_ = 0;
     int solo_ = -1;
+    bool paused_ = false;
     POINT lastCursor_{};
     int stillTicks_ = 0;
     bool cursorHidden_ = false;
 };
 
-// ------------------------------------------------------------------ tile drawing and input
-
-void Tile::paint(ui::Canvas& c) {
-    using ui::T;
-    const Color black = ui::Rgb(0, 0, 0);
-    const float radius = owner->fullScreen() ? 0.0f : 8.0f;
-    c.fillRound(r, radius, black);
-
-    // the picture, fitted with its proportions kept
-    if (picNew && !pic.bgra.empty()) {
-        if (!bmp || bmpTarget.Get() != c.rt || bmpW != pic.width || bmpH != pic.height) {
-            bmp.Reset();
-            const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
-            if (SUCCEEDED(c.rt->CreateBitmap(D2D1::SizeU(pic.width, pic.height), props, &bmp))) {
-                bmpTarget = c.rt;
-                bmpW = pic.width; bmpH = pic.height;
-            }
-        }
-        if (bmp) bmp->CopyFromMemory(nullptr, pic.bgra.data(), pic.stride);
-        picNew = false;
-    } else if (bmp && bmpTarget.Get() != c.rt) {
-        // the window got a new drawing surface (resize, monitor change): upload the picture again
-        bmp.Reset();
-        if (!pic.bgra.empty()) { picNew = true; paint(c); return; }
-    }
-    const bool live = info.state == ReceiverInfo::Live && bmp;
-    if (live) {
-        // aspect of the stream (the preview has the same proportions)
-        const float aspect = info.sourceWidth > 0 && info.sourceHeight > 0 ? (float)info.sourceWidth / info.sourceHeight
-                                                                           : (float)bmpW / std::max(1, bmpH);
-        float w = r.w, h = w / aspect;
-        if (h > r.h) { h = r.h; w = h * aspect; }
-        const D2D1_RECT_F dst = { r.cx() - w / 2, r.cy() - h / 2, r.cx() + w / 2, r.cy() + h / 2 };
-        c.clip(r);
-        c.rt->DrawBitmap(bmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        c.unclip();
-    }
-
-    // state in the middle when there is no picture
-    const Color dim = ui::Rgb(255, 255, 255, 140);
-    if (address.empty()) {
-        c.text(L"Aucune source", { r.x, r.cy() - 22, r.w, 22 }, Font{ 15.0f, Weight::Medium }, ui::Rgb(255, 255, 255, 190), ui::Align::Center);
-        c.text(L"Clic droit pour en choisir une", { r.x, r.cy() + 2, r.w, 20 }, Font{ 12.0f }, dim, ui::Align::Center);
-    } else if (!live) {
-        const wchar_t* state = info.state == ReceiverInfo::NoSignal ? L"Pas de signal" : L"Connexion…";
-        c.text(state, { r.x, r.cy() - 11, r.w, 22 }, Font{ 15.0f, Weight::Medium }, ui::Rgb(255, 255, 255, 190), ui::Align::Center);
-    }
-
-    // name bar: name, host, sound meter
-    if (!address.empty()) {
-        const Rect s = strip();
-        c.clip(r);
-        c.fill(s, ui::Rgb(0, 0, 0, 150));
-        std::wstring n, h;
-        SplitAddress(address, n, h);
-        const float meterW = info.audio ? 46.0f : 0.0f;
-        const Color dot = info.state == ReceiverInfo::Live ? T.green : info.state == ReceiverInfo::Connecting ? T.yellow : T.red;
-        c.circle(s.x + 14, s.cy(), 3.5f, dot);
-        const float nameW = std::min(ui::TextWidth(n, Font{ 13.0f, Weight::Semibold }), s.w - 40 - meterW);
-        c.text(n, { s.x + 24, s.y, nameW, s.h }, Font{ 13.0f, Weight::Semibold }, ui::Rgb(255, 255, 255));
-        if (!h.empty() && s.w > 260)
-            c.text(h, { s.x + 32 + nameW, s.y, s.w - 52 - nameW - meterW, s.h }, Font{ 12.0f }, dim);
-        if (info.audio) {
-            // two horizontal bars, -60..0 dBFS, green / yellow above -12 / red above -3
-            for (int ch = 0; ch < 2; ch++) {
-                const float db = info.peak[ch] > 0 ? 20.0f * std::log10(info.peak[ch]) : -100.0f;
-                const float t = std::clamp((db + 60.0f) / 60.0f, 0.0f, 1.0f);
-                const Rect bar = { s.right() - 12 - 40, s.cy() - 4.5f + ch * 6.0f, 40, 3 };
-                c.fill(bar, ui::Rgb(255, 255, 255, 40));
-                const Color ink = db > -3 ? T.red : db > -12 ? T.yellow : T.green;
-                if (t > 0) c.fill({ bar.x, bar.y, bar.w * t, bar.h }, ink);
-            }
-        }
-        c.unclip();
-    }
-
-    // details on hover: size, rate, data
-    if (hovered && !address.empty() && info.state == ReceiverInfo::Live) {
-        std::wstring d = std::to_wstring(info.sourceWidth) + L" × " + std::to_wstring(info.sourceHeight);
-        if (info.frameRate > 0) d += L"  ·  " + Fr(info.fps, 0) + L"/" + Fr(info.frameRate, info.frameRate == std::floor(info.frameRate) ? 0 : 2) + L" i/s";
-        d += L"  ·  " + Fr(info.mbps, info.mbps < 10 ? 1 : 0) + L" Mb/s";
-        d += rx && !rx->preview() ? L"  ·  pleine qualité" : L"  ·  aperçu";
-        const float tw = ui::TextWidth(d, Font{ 12.0f, Weight::Regular, true }) + 16;
-        const Rect box = { r.x + 8, r.y + 8, std::min(tw, r.w - 16), 22 };
-        c.fillRound(box, 6, ui::Rgb(0, 0, 0, 160));
-        c.text(d, { box.x + 8, box.y, box.w - 16, box.h }, Font{ 12.0f, Weight::Regular, true }, ui::Rgb(255, 255, 255, 220));
-    }
-
-    if (dropTarget) c.strokeRound(r.inset(1.5f), radius, T.accent, 3.0f);
-    else if (selected && !owner->fullScreen()) c.strokeRound(r.inset(1.0f), radius, ui::Fade(T.accent, 0.9f), 2.0f);
-}
+// ------------------------------------------------------------------ tile input
 
 void Tile::press(float x, float y) {
     pressX = x; pressY = y;
     dragging = false;
+    skipRelease = false;
     owner->select(index);
 }
 void Tile::drag(float x, float y) {
@@ -619,10 +617,13 @@ void Tile::drag(float x, float y) {
 }
 void Tile::release(float x, float y, bool inside) {
     if (dragging) { dragging = false; owner->dropOn(index, x, y); return; }
+    // the tile was just laid out again by the double-click: this release is not a click on it
+    if (skipRelease) { skipRelease = false; return; }
     // a click on the name bar, or anywhere on an empty tile, chooses the source
     if (inside && (address.empty() || strip().contains(x, y))) owner->chooseSource(index);
 }
 void Tile::doubleClick(float, float) {
+    skipRelease = true;
     if (!address.empty() || solo) owner->toggleSolo(index);
 }
 void Tile::contextMenu(float, float) { owner->chooseSource(index); }
@@ -658,8 +659,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
         if (HWND other = FindWindowW(L"FluxOMTMultiviewer", nullptr)) {
             ShowWindow(other, IsIconic(other) ? SW_RESTORE : SW_SHOW);
             SetForegroundWindow(other);
+            return 0;
         }
-        return 0;
+        // no window: the other instance is finishing (closing its connections): take over after it
+        const DWORD waited = WaitForSingleObject(single, 8000);
+        if (waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED) return 0;
     }
     if (!LoadOmtLibraries()) {
         MessageBoxW(nullptr, L"libomt.dll et libvmx.dll doivent se trouver à côté de FluxOMT Multiviewer.", L"FluxOMT Multiviewer", MB_ICONERROR);
@@ -675,8 +679,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
         window.restorePlacement(show);
         code = ui::Run();
     }
+    Receiver::WaitRetired();        // every connection closed before the library goes
     omt_shutdown();
-    if (single) CloseHandle(single);
+    if (single) { ReleaseMutex(single); CloseHandle(single); }
     CoUninitialize();
     return code;
 }

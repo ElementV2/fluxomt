@@ -25,12 +25,16 @@ mosaïque (voir plus bas).
 - **Synchronisation** : retarder l'image ou retarder le son, jusqu'à 500 ms, saisi en
   millisecondes ou en images. La valeur est convertie dans l'autre unité selon la cadence
   choisie (3 images à 60 images/s = 50 ms) et le changement d'unité convertit le nombre saisi.
+  Un changement en direct s'applique tout de suite, avec un fondu de 5 ms.
+- Le **son du PC** est placé dans le flux au moment où la carte son le joue réellement (et non
+  au moment, plus tôt, où Windows le mixe) : l'écart entre le son et l'image est celui que l'on
+  a devant l'écran, quelle que soit la latence de la carte son.
 - Les micros sont **désactivés par défaut** : rien n'est capté tant qu'on n'en a pas choisi un.
 - Les périphériques « Par défaut » suivent le choix de Windows ; un périphérique débranché est
   repris automatiquement à son retour.
 - **Zone de notification** : FluxOMT y a toujours son icône (à côté de l'horloge), avec l'état du
-  flux. Réduire la fenêtre l'y range (réglable) ; un clic sur l'icône la rouvre, le clic droit
-  démarre ou arrête le flux, ou quitte.
+  flux. Réduire la fenêtre l'y range (réglable) ; un clic sur l'icône ouvre la fenêtre, le clic
+  droit démarre ou arrête le flux, ou quitte.
 - **Options…** : lancer FluxOMT au démarrage de Windows, et dans ce cas démarrer réduit dans la
   zone de notification et/ou démarrer le flux automatiquement.
 - L'application détecte OBS (installation classique ou Steam) et propose d'y installer le plugin
@@ -111,7 +115,10 @@ un récepteur : OMT ne permet pas de les distinguer).
 Mesures sur un écran 5120×1440 à 60 images/s, qualité Haute (environ 470 Mb/s ; Standard 320,
 Économique 140), processeur 32 threads : environ 2 ms d'encodage par image et 45 % d'un cœur
 avec un récepteur ; un récepteur en aperçu reçoit 640×180 à 47 Mb/s.
-Sans récepteur : 5 % en direct, 2 % application simplement ouverte. Les compteurs habituels de
+Sans récepteur : 5 % en direct, 2 % application simplement ouverte, moins de 1 % cachée dans la
+zone de notification. Écran perdu (veille, débranchement) : la dernière image reste à l'antenne.
+Synchronisation mesurée avec `avsync` : le son suit l'image de 31 ms dans le flux, pour 27 à
+31 ms devant l'écran (carte son à 35 ms de latence). Les compteurs habituels de
 Windows (Gestionnaire des tâches) sous-estiment ces chiffres ; `tools\cpu.ps1` mesure avec les
 compteurs de cycles. Sur 6 minutes continues : 21 602 images à 60,002 images/s, aucune perdue,
 horodatages vidéo et audio parfaitement réguliers.
@@ -139,8 +146,9 @@ même fenêtre redimensionnable.
   Un clic sur le bandeau du nom (ou un clic droit) choisit la source d'une vignette ; « Aucune
   source » la vide pour de bon. Glisser une vignette sur une autre les échange.
 - **Qualité** : chaque vignette reçoit l'**aperçu** de sa source (la couche au 1/8 de chaque
-  image : environ dix fois moins de débit et de décodage). En « Auto », une vignette assez grande
-  pour que l'aperçu paraisse flou passe en pleine qualité ; « Pleine qualité » l'impose partout.
+  image : environ dix fois moins de débit et de décodage). En « Auto », les vignettes assez
+  grandes pour que l'aperçu paraisse flou passent en pleine qualité, quatre au plus (les plus
+  grandes) ; « Pleine qualité » l'impose partout.
 - **Double-clic** : la source seule, en pleine qualité, sans reconnexion ; Échap pour revenir.
 - **Plein écran** (bouton ou F11, Échap pour sortir) : sans barre de titre, le pointeur disparaît
   après trois secondes d'immobilité, pour un écran de régie.
@@ -149,8 +157,18 @@ même fenêtre redimensionnable.
 - Disposition, sources et position de la fenêtre sont retenues dans
   `%APPDATA%\FluxOMT\multiviewer.ini`.
 
-Mémoire : libomt réserve environ 100 Mo par source 1080p reçue (davantage pour une source plus
-grande). Les vignettes hors de la disposition choisie ne reçoivent rien.
+La mosaïque est dessinée par un moteur à part (`src/mvrender.cpp`), sur son propre fil : une
+chaîne d'échange Direct3D à bascule avec Direct2D par-dessus, une image par rafraîchissement de
+l'écran et seulement quand quelque chose a changé. Les images passent du récepteur à l'écran par
+échange de tampons, sans copie et sans passer par le fil de l'interface : un menu ouvert, un
+redimensionnement ou un changement de disposition n'arrêtent pas la vidéo. Les récepteurs sont
+fermés en arrière-plan (changer de disposition ne fige pas la fenêtre).
+
+Mesures, 16 sources 720p à 60 images/s en 4 × 4 : les 960 images reçues par seconde sont toutes
+affichées, 9 ms au plus entre deux affichages, 25 % d'un cœur, 670 Mo. libomt réserve environ
+40 Mo par source 720p reçue en aperçu, 100 Mo par source 1080p (davantage pour une source plus
+grande). Les vignettes hors de la disposition choisie ne reçoivent rien ; fenêtre réduite, rien
+n'est dessiné et tout repasse en aperçu.
 
 ## Interface
 
@@ -182,13 +200,19 @@ il ne charge de DLL que depuis `System32` ou, pour les bibliothèques OMT, par l
 Outils de test, non livrés et non compilés par défaut :
 
 ```powershell
-cmake --build build --config Release --target omtprobe motion camtest avsync
+cmake --build build --config Release --target omtprobe omtgen motion camtest avsync
 ```
 
 - `omtprobe.exe auto 20` : récepteur en ligne de commande ; mesure cadence, régularité des
   horodatages, nombre d'images réellement différentes, niveaux audio ; avec `avsync`, mesure
   l'écart réel entre l'image et le son (« lip-sync »).
 - `avsync.exe 30` : mire de synchronisation, un flash blanc et un bip à 3150 Hz toutes les 2 s.
+  `avsync.exe calibrate` mesure le retard propre de la carte son (écrit dans
+  `avsync-calibration.txt`), à comparer à l'écart mesuré par `omtprobe`.
+- `omtgen.exe 16 1280 720 60` : publie 16 sources OMT de test (mire animée et son), pour charger
+  le multiviewer ou tester coupures et reprises.
+- Variable d'environnement `FLUXOMT_MV_LOG=fichier` : le multiviewer y écrit chaque seconde le
+  nombre d'affichages, d'images chargées et le plus long intervalle entre deux affichages.
 - `camtest.exe "nom"` : ouvre un périphérique vidéo et indique format et cadence, ou l'étape en
   échec ; `camtest.exe "nom" 5 --formats` liste les modes de la caméra.
 - `motion.exe 15` : fenêtre animée pour charger capture et encodage.

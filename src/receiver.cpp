@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 
 namespace {
@@ -14,11 +15,60 @@ std::wstring ThreadName(const std::string& address) {
     return L"OMT receive " + w;
 }
 
+// Receivers on their way out. Destroying one joins its thread and closes its connections, which
+// can take tens of milliseconds each: this thread does it, one after the other.
+struct Reaper {
+    std::mutex mx;
+    std::condition_variable cv;
+    std::vector<std::shared_ptr<Receiver>> list;
+    std::thread thread;
+    bool quit = false;
+
+    ~Reaper() { if (thread.joinable()) thread.detach(); }      // WaitRetired() was not called: do not block exit
+
+    void Add(std::shared_ptr<Receiver> r) {
+        std::lock_guard<std::mutex> lock(mx);
+        list.push_back(std::move(r));
+        if (!thread.joinable()) thread = std::thread([this] { Loop(); });
+        cv.notify_all();
+    }
+    void Loop() {
+        SetThreadDescription(GetCurrentThread(), L"OMT receiver disposal");
+        std::unique_lock<std::mutex> lock(mx);
+        for (;;) {
+            cv.wait(lock, [&] { return quit || !list.empty(); });
+            if (list.empty()) { if (quit) return; continue; }
+            // only those nobody else still holds (the renderer drops its reference at its next frame)
+            std::shared_ptr<Receiver> one;
+            for (auto it = list.begin(); it != list.end(); ++it)
+                if (it->use_count() == 1) { one = std::move(*it); list.erase(it); break; }
+            lock.unlock();
+            if (one) one.reset();           // joins and closes, outside the lock
+            else Sleep(5);
+            lock.lock();
+            cv.notify_all();
+        }
+    }
+    void Wait() {
+        std::unique_lock<std::mutex> lock(mx);
+        if (!thread.joinable()) return;
+        cv.wait(lock, [&] { return list.empty(); });
+        quit = true;
+        cv.notify_all();
+        lock.unlock();
+        thread.join();
+        lock.lock();
+        quit = false;
+    }
+};
+Reaper& TheReaper() { static Reaper r; return r; }
+
 } // namespace
 
 Receiver::Receiver(const std::string& address, bool preview, std::function<void()> wake)
     : address_(address), wake_(std::move(wake)) {
     preview_ = preview;
+    info_.preview = preview;
     thread_ = std::thread([this] { loop(); });
 }
 
@@ -27,15 +77,22 @@ Receiver::~Receiver() {
     if (thread_.joinable()) thread_.join();
 }
 
+void Receiver::Retire(std::shared_ptr<Receiver> receiver) {
+    if (!receiver) return;
+    receiver->quit_ = true;         // stops receiving now; the rest happens in the background
+    TheReaper().Add(std::move(receiver));
+}
+void Receiver::WaitRetired() { TheReaper().Wait(); }
+
 void Receiver::setPreview(bool preview) {
     if (preview_.exchange(preview) != preview) flagsChanged_ = true;
 }
 
 bool Receiver::latest(ReceivedPicture& out) {
     std::lock_guard<std::mutex> lock(mx_);
-    if (picture_.seq == out.seq || picture_.bgra.empty()) return false;
-    out.width = picture_.width; out.height = picture_.height; out.stride = picture_.stride; out.seq = picture_.seq;
-    out.bgra.assign(picture_.bgra.begin(), picture_.bgra.end());
+    if (!fresh_) return false;
+    std::swap(out, ready_);
+    fresh_ = false;
     return true;
 }
 
@@ -48,19 +105,23 @@ void Receiver::loop() {
     SetThreadDescription(GetCurrentThread(), ThreadName(address_).c_str());
     const int64_t freq = QpcFreq();
     omt_receive_t* rx = nullptr;
-    int64_t lastVideo = 0, lastAudio = 0, windowStart = QpcNow(), lastAttempt = 0;
+    const int64_t started = QpcNow();
+    int64_t lastVideo = 0, lastAudio = 0, windowStart = started, lastAttempt = 0;
     int framesInWindow = 0;
     int64_t bytesAtWindow = 0;
     bool fullKnown = false;
+    ReceivedPicture back;           // filled here, without any lock, then exchanged with ready_
 
     while (!quit_) {
         const int64_t now = QpcNow();
         if (!rx) {
-            if (lastAttempt && now - lastAttempt < freq * 2) { Sleep(100); continue; }
+            if (lastAttempt && now - lastAttempt < freq * 2) { Sleep(50); continue; }
             lastAttempt = now;
-            rx = omt_receive_create(address_.c_str(), (OMTFrameType)(OMTFrameType_Video | OMTFrameType_Audio),
-                                    OMTPreferredVideoFormat_BGRA, preview_ ? OMTReceiveFlags_Preview : OMTReceiveFlags_None);
+            // read the flag after clearing the mark: a change made meanwhile is applied below
             flagsChanged_ = false;
+            const bool preview = preview_;
+            rx = omt_receive_create(address_.c_str(), (OMTFrameType)(OMTFrameType_Video | OMTFrameType_Audio),
+                                    OMTPreferredVideoFormat_BGRA, preview ? OMTReceiveFlags_Preview : OMTReceiveFlags_None);
             if (!rx) {
                 { std::lock_guard<std::mutex> lock(mx_); info_.state = ReceiverInfo::NoSignal; }
                 if (wake_) wake_();
@@ -69,51 +130,28 @@ void Receiver::loop() {
         }
         if (flagsChanged_.exchange(false)) omt_receive_setflags(rx, preview_ ? OMTReceiveFlags_Preview : OMTReceiveFlags_None);
 
-        OMTMediaFrame* f = omt_receive(rx, (OMTFrameType)(OMTFrameType_Video | OMTFrameType_Audio), 50);
+        OMTMediaFrame* f = omt_receive(rx, (OMTFrameType)(OMTFrameType_Video | OMTFrameType_Audio), 40);
+        if (quit_) break;
         const int64_t t = QpcNow();
+        bool changed = false;
 
-        // once a second: received rate and data
-        if (t - windowStart >= freq) {
-            OMTStatistics vs{}, as{};
-            omt_receive_getvideostatistics(rx, &vs);
-            omt_receive_getaudiostatistics(rx, &as);
-            const int64_t bytes = vs.BytesReceived + as.BytesReceived;
-            const double dt = (double)(t - windowStart) / freq;
-            std::lock_guard<std::mutex> lock(mx_);
-            info_.fps = (float)(framesInWindow / dt);
-            info_.mbps = (float)((bytes - bytesAtWindow) * 8.0 / dt / 1e6);
-            bytesAtWindow = bytes;
-            framesInWindow = 0;
-            windowStart = t;
-        }
-
-        if (!f) {
-            // no picture for two seconds: say so on the tile; let the sound meters fall back
-            bool changed = false;
-            {
-                std::lock_guard<std::mutex> lock(mx_);
-                if (info_.state == ReceiverInfo::Live && lastVideo && t - lastVideo > freq * 2) { info_.state = ReceiverInfo::NoSignal; changed = true; }
-                if (lastAudio && t - lastAudio > freq / 2 && (info_.peak[0] > 0 || info_.peak[1] > 0)) {
-                    info_.peak[0] = info_.peak[1] = 0;
-                    info_.audio = false;
-                    changed = true;
-                }
-            }
-            if (changed && wake_) wake_();
-            continue;
-        }
-
-        if (f->Type == OMTFrameType_Video && f->Data && f->Width > 0 && f->Height > 0 && f->Codec == OMTCodec_BGRA) {
+        if (f && f->Type == OMTFrameType_Video && f->Data && f->Width > 0 && f->Height > 0 && f->Codec == OMTCodec_BGRA) {
             const int w = f->Width, h = f->Height, row = w * 4;
             const bool isPreview = (f->Flags & OMTVideoFlags_Preview) != 0;
+            const size_t bytes = (size_t)row * h;
+            // a buffer left over from full quality is not kept for the small preview
+            if (back.bgra.capacity() > bytes * 4 + 65536) std::vector<uint8_t>().swap(back.bgra);
+            back.bgra.resize(bytes);
+            const uint8_t* src = static_cast<const uint8_t*>(f->Data);
+            if (f->Stride == row) std::memcpy(back.bgra.data(), src, bytes);
+            else for (int y = 0; y < h; y++) std::memcpy(back.bgra.data() + (size_t)row * y, src + (size_t)f->Stride * y, row);
+            back.width = w; back.height = h; back.stride = row;
             {
                 std::lock_guard<std::mutex> lock(mx_);
-                picture_.bgra.resize((size_t)row * h);
-                const uint8_t* src = static_cast<const uint8_t*>(f->Data);
-                for (int y = 0; y < h; y++) std::memcpy(picture_.bgra.data() + (size_t)row * y, src + (size_t)f->Stride * y, row);
-                picture_.width = w; picture_.height = h; picture_.stride = row;
-                picture_.seq++;
+                std::swap(back, ready_);
+                fresh_ = true;
                 info_.state = ReceiverInfo::Live;
+                info_.preview = isPreview;
                 info_.frameRate = f->FrameRateD > 0 ? (float)f->FrameRateN / f->FrameRateD : 0.0f;
                 // the preview is the 1/8 layer: its size only approximates the stream's
                 if (!isPreview) { info_.sourceWidth = w; info_.sourceHeight = h; fullKnown = true; }
@@ -121,8 +159,8 @@ void Receiver::loop() {
             }
             lastVideo = t;
             framesInWindow++;
-            if (wake_) wake_();
-        } else if (f->Type == OMTFrameType_Audio && f->Data && f->SamplesPerChannel > 0 && f->Channels > 0) {
+            changed = true;
+        } else if (f && f->Type == OMTFrameType_Audio && f->Data && f->SamplesPerChannel > 0 && f->Channels > 0) {
             // planar 32-bit float: one block of SamplesPerChannel per channel
             const float* s = static_cast<const float*>(f->Data);
             float p[2] = {};
@@ -132,15 +170,47 @@ void Receiver::loop() {
             }
             if (f->Channels == 1) p[1] = p[0];
             const double dt = lastAudio ? (double)(t - lastAudio) / freq : 0.0;
-            const float fall = (float)std::pow(10.0, -dt * 20.0 / 20.0);    // 20 dB per second
+            const float fall = (float)std::pow(10.0, -dt);      // falls by 20 dB per second
             {
                 std::lock_guard<std::mutex> lock(mx_);
                 for (int i = 0; i < 2; i++) info_.peak[i] = std::max(p[i], info_.peak[i] * fall);
                 info_.audio = true;
             }
             lastAudio = t;
-            if (wake_) wake_();
+            changed = true;
         }
+
+        // once a second: received rate and data
+        const bool second = t - windowStart >= freq;
+        float fps = 0, mbps = 0;
+        if (second) {
+            OMTStatistics vs{}, as{};
+            omt_receive_getvideostatistics(rx, &vs);
+            omt_receive_getaudiostatistics(rx, &as);
+            const int64_t bytes = vs.BytesReceived + as.BytesReceived;
+            const double dt = (double)(t - windowStart) / freq;
+            fps = (float)(framesInWindow / dt);
+            mbps = (float)((bytes - bytesAtWindow) * 8.0 / dt / 1e6);
+            bytesAtWindow = bytes;
+            framesInWindow = 0;
+            windowStart = t;
+        }
+        // State, checked on every pass (not only when nothing arrives: the sound can go on while
+        // the picture has stopped, and the other way round).
+        {
+            std::lock_guard<std::mutex> lock(mx_);
+            ReceiverInfo::State state = info_.state;
+            if (lastVideo) state = t - lastVideo <= freq * 2 ? ReceiverInfo::Live : ReceiverInfo::NoSignal;
+            else if (t - started > freq * 6) state = ReceiverInfo::NoSignal;       // never delivered a picture
+            if (state != info_.state) { info_.state = state; changed = true; }
+            if (info_.audio && lastAudio && t - lastAudio > freq / 2) {
+                info_.peak[0] = info_.peak[1] = 0;
+                info_.audio = false;
+                changed = true;
+            }
+            if (second) { info_.fps = fps; info_.mbps = mbps; changed = true; }
+        }
+        if (changed && wake_) wake_();
     }
     if (rx) omt_receive_destroy(rx);
 }

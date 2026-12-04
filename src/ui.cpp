@@ -141,6 +141,19 @@ void LoadTypeface() {
     g_fonts = collection;
 }
 
+} // namespace
+
+IDWriteFactory* DWrite() { return g_dw; }
+IDWriteRenderingParams* TextParams() { return g_params; }
+IDWriteTextFormat* NewTextFormat(float size, Weight weight) {
+    IDWriteTextFormat* fmt = nullptr;
+    g_dw->CreateTextFormat(g_family.c_str(), g_fonts.Get(), (DWRITE_FONT_WEIGHT)(int)weight, DWRITE_FONT_STYLE_NORMAL,
+                           DWRITE_FONT_STRETCH_NORMAL, size, L"fr-fr", &fmt);
+    return fmt;
+}
+
+namespace {
+
 IDWriteTextFormat* Format(const Font& f) {
     const int key = (int)std::lround(f.size * 10.0f) | ((int)f.weight << 16);
     auto it = g_formats.find(key);
@@ -1028,7 +1041,19 @@ Panel* View::panel(const Rect& r) {
 
 void View::chrome() { ApplyChrome(hwnd_, 2 /* DWMWCP_ROUND */); }
 void View::show(int cmd) { ShowWindow(hwnd_, cmd); UpdateWindow(hwnd_); }
-void View::repaint() { if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); }
+void View::repaint() {
+    if (!hwnd_) return;
+    onVisualChange();       // for what is not drawn by paint() (a renderer of its own)
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+bool View::normalPlacement(RECT& rect, bool& maximised) const {
+    WINDOWPLACEMENT wp{ sizeof(wp) };
+    if (fullScreen_) wp = restore_;
+    else if (!hwnd_ || !GetWindowPlacement(hwnd_, &wp)) return false;
+    rect = wp.rcNormalPosition;
+    maximised = wp.showCmd == SW_SHOWMAXIMIZED || (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED));
+    return true;
+}
 void View::repaint(const Rect& area) {
     if (!hwnd_) return;
     const RECT rc = { (LONG)std::floor(area.x * scale_), (LONG)std::floor(area.y * scale_),
@@ -1235,18 +1260,20 @@ int View::lightAt(float x, float y) const {
     return -1;
 }
 
-void View::paint(const Rect& area) {
-    Rect dirty = area;
+// Redraws the given areas, each on its own: two meters far apart do not drag everything between
+// them into the redraw.
+void View::paint(std::vector<Rect> areas) {
     if (!rt_) {
         rt_ = MakeTarget(hwnd_, scale_, &brush_);
-        dirty = { 0, 0, w_, h_ };       // a new target starts empty
+        areas.assign(1, Rect{ 0, 0, w_, h_ });      // a new target starts empty
     }
     if (!rt_) return;
     Canvas c{ rt_, brush_ };
+    rt_->BeginDraw();
+    for (const Rect& dirty : areas) {
     auto touches = [&](const Rect& r) {
         return r.x - 8 < dirty.right() && r.right() + 8 > dirty.x && r.y - 8 < dirty.bottom() && r.bottom() + 8 > dirty.y;
     };
-    rt_->BeginDraw();
     c.clip(dirty);
     rt_->Clear(D(T.window));
     if (bar() && dirty.y < kBar) {
@@ -1288,6 +1315,7 @@ void View::paint(const Rect& area) {
     if (!g_windows11) c.strokeRound({ 0, 0, w_, h_ }, 0, Fade(Rgb(GetRValue(T.windowBorder), GetGValue(T.windowBorder), GetBValue(T.windowBorder)), 1.0f));
 
     c.unclip();
+    }
     if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) { discardTarget(); repaint(); }
 }
 
@@ -1367,10 +1395,27 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
 
     case WM_PAINT: {
+        // the rectangles of the update region (a few at most), not just the box around them
+        std::vector<Rect> areas;
+        auto toArea = [&](const RECT& u) {
+            return Rect{ u.left / scale_ - 1, u.top / scale_ - 1, (u.right - u.left) / scale_ + 2, (u.bottom - u.top) / scale_ + 2 };
+        };
+        if (HRGN region = CreateRectRgn(0, 0, 0, 0)) {
+            if (GetUpdateRgn(hwnd, region, FALSE) == COMPLEXREGION) {
+                alignas(RGNDATA) char buffer[sizeof(RGNDATAHEADER) + 8 * sizeof(RECT)];
+                const DWORD need = GetRegionData(region, 0, nullptr);
+                if (need && need <= sizeof(buffer) && GetRegionData(region, sizeof(buffer), reinterpret_cast<RGNDATA*>(buffer))) {
+                    const auto* data = reinterpret_cast<const RGNDATA*>(buffer);
+                    const RECT* r = reinterpret_cast<const RECT*>(data->Buffer);
+                    for (DWORD i = 0; i < data->rdh.nCount; i++) areas.push_back(toArea(r[i]));
+                }
+            }
+            DeleteObject(region);
+        }
         PAINTSTRUCT ps;
         BeginPaint(hwnd, &ps);
-        const RECT& u = ps.rcPaint;
-        paint({ u.left / scale_ - 1, u.top / scale_ - 1, (u.right - u.left) / scale_ + 2, (u.bottom - u.top) / scale_ + 2 });
+        if (areas.empty()) areas.push_back(toArea(ps.rcPaint));
+        paint(std::move(areas));
         EndPaint(hwnd, &ps);
         return 0;
     }

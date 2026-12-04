@@ -372,6 +372,7 @@ struct CameraCapture::Impl : FrameTarget {
     ComPtr<IBaseFilter>   source;
     SinkFilter*           sink = nullptr;       // one reference held here
     std::atomic<bool>     open{ false }, wanted{ true };
+    HANDLE                abort = nullptr;      // signalled when the caller gives up on Open()
 
     // geometry of the incoming frames: written before Run() and on the streaming thread only
     CameraFrame geo;
@@ -398,7 +399,7 @@ struct CameraCapture::Impl : FrameTarget {
         offX = offY = 0;
         // rcTarget, when set, is the visible part of a padded buffer (biWidth is then the stride)
         const RECT& t = vh.target;
-        if (t.right > t.left && t.bottom > t.top && t.right <= fullW && t.bottom <= fullH) {
+        if (t.left >= 0 && t.top >= 0 && t.right > t.left && t.bottom > t.top && t.right <= fullW && t.bottom <= fullH) {
             w = t.right - t.left; h = t.bottom - t.top;
             offX = t.left; offY = t.top;
         }
@@ -635,6 +636,8 @@ struct CameraCapture::Impl : FrameTarget {
         std::wstring firstError;
         const size_t tries = std::min<size_t>(modes.size(), 6);
         for (size_t i = 0; i <= tries && !ok; i++) {
+            // the stream is being stopped: do not start another attempt (each can take seconds)
+            if (abort && WaitForSingleObject(abort, 0) == WAIT_OBJECT_0) break;
             Mode* mode = i < tries ? &modes[i] : nullptr;
             ok = Build(moniker.Get(), bind.Get(), mode);
             if (!ok) {
@@ -691,7 +694,13 @@ bool CameraCapture::Open(const std::wstring& id, int fpsN, int fpsD, int wantW, 
 }
 void CameraCapture::Close() { d_->Close(); }
 bool CameraCapture::IsOpen() const { return d_->open.load(); }
-void CameraCapture::SetWanted(bool wanted) { d_->wanted.store(wanted); }
+void CameraCapture::SetWanted(bool wanted) {
+    if (d_->wanted.exchange(wanted) == wanted || !wanted) return;
+    // watched again: a frame copied before the pause must not be shown as the newest one
+    std::lock_guard<std::mutex> lock(d_->mx);
+    d_->fresh = false;
+}
+void CameraCapture::SetAbort(HANDLE event) { d_->abort = event; }
 int64_t CameraCapture::LastFrameTime() const { return d_->lastFrame.load(std::memory_order_relaxed); }
 std::wstring CameraCapture::Error() const {
     std::lock_guard<std::mutex> lock(d_->mx);

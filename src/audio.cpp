@@ -47,9 +47,12 @@ constexpr int    kLook = 96;                    // 2 ms look-ahead
 constexpr int    kWin = kLook + 1;
 constexpr int    kFade = 240;                   // 5 ms
 constexpr REFERENCE_TIME kDeviceBuffer = 10'000'000;   // 1 s of device buffering (100 ns units)
-// Age of the first sample of a block when it is sent: buffering + device period + limiter.
+// Age of the first sample of a block when it is sent: buffering + limiter. Windows hands audio
+// over in 10 ms packets: a microphone packet holds the 10 ms before the hand-over, a loopback
+// packet the 10 ms that are about to be played. The stamp sits in the middle of the two, so
+// either kind is within about 5 ms of its true time.
 // The user delay is deliberately not included: it shifts the sound and its timestamps together.
-constexpr int64_t kLatencyTicks = (int64_t)((kBaseAhead / kRate + 0.010 + (double)kLook / kRate) * kTicksPerSecond);
+constexpr int64_t kLatencyTicks = (int64_t)((kBaseAhead / kRate + (double)kLook / kRate) * kTicksPerSecond);
 
 const GUID kSubtypeFloat = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 const PROPERTYKEY kFriendlyName = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
@@ -204,6 +207,9 @@ struct Source {
     bool   primed = false, fadeIn = false;
     double fillAvg = kBaseAhead;
     double margin = 0;                      // extra safety earned by underruns on a jittery device
+    double lastTarget = 0;                  // buffering asked for at the previous block
+    double lead = 0, leadAvg = 0;           // loopback: frames between the hand-over and the playback
+    int    leadCount = 0;
     int64_t lastPacket = -1000;             // block index of the last packet received
     float  faderCur = 1.0f, mixCur = 1.0f;
 
@@ -246,9 +252,52 @@ struct Source {
         }
     }
 
+    // Drops what was already played from the front of the ring.
+    void Compact() {
+        const int adv = (int)pos - kHist;
+        if (adv <= 0) return;
+        std::memmove(ring.data(), ring.data() + (size_t)adv * 2, (size_t)(count - adv) * 2 * sizeof(float));
+        count -= adv;
+        pos -= adv;
+    }
+
+    // Moves the read position `frames` ahead (the sound catches up), cross-fading over 5 ms from
+    // what would have played into what plays now, so the cut is inaudible.
+    void SkipAhead(int frames) {
+        const int from = (int)pos, to = from + frames;
+        if (frames < kFade || to + kFade > count) { pos += frames; return; }
+        float* x = ring.data();
+        for (int i = 0; i < kFade; i++) {
+            const float g = (float)(i + 1) / kFade;
+            x[2 * (to + i)] = x[2 * (from + i)] * (1.0f - g) + x[2 * (to + i)] * g;
+            x[2 * (to + i) + 1] = x[2 * (from + i) + 1] * (1.0f - g) + x[2 * (to + i) + 1] * g;
+        }
+        pos += frames;
+    }
+
+    // Holds the sound back by `frames`: the next 5 ms fade out, silence follows, then the sound
+    // comes back from the same point with a fade-in. False when there is no room.
+    bool HoldBack(int frames) {
+        Compact();
+        const int at = (int)pos;
+        if (frames < kFade || count + frames > kRingCap || at + kFade > count) return false;
+        float* x = ring.data();
+        std::memmove(x + (size_t)(at + frames) * 2, x + (size_t)at * 2, (size_t)(count - at) * 2 * sizeof(float));
+        for (int i = 0; i < kFade; i++) {
+            const float g = (float)(i + 1) / kFade;
+            // the moved sound fades in; its copy left behind fades out
+            x[2 * (at + frames + i)] *= g;          x[2 * (at + frames + i) + 1] *= g;
+            x[2 * (at + i)] *= 1.0f - g;            x[2 * (at + i) + 1] *= 1.0f - g;
+        }
+        if (frames > kFade) std::memset(x + (size_t)(at + kFade) * 2, 0, (size_t)(frames - kFade) * 2 * sizeof(float));
+        count += frames;
+        return true;
+    }
+
     void Push(const float* src, int frames) {
         if (frames <= 0) return;
         if (frames > kRingCap / 2) { if (src) src += (size_t)(frames - kRingCap / 2) * nch; frames = kRingCap / 2; }
+        if (count + frames > kRingCap) Compact();
         if (count + frames > kRingCap) {
             const int drop = std::min(count, count + frames - kRingCap);
             std::memmove(ring.data(), ring.data() + (size_t)drop * 2, (size_t)(count - drop) * 2 * sizeof(float));
@@ -283,9 +332,12 @@ struct Source {
             BYTE* data = nullptr;
             UINT32 frames = 0;
             DWORD flags = 0;
-            hr = cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+            UINT64 devicePos = 0, playedAt = 0;
+            hr = cap->GetBuffer(&data, &frames, &flags, &devicePos, &playedAt);
             if (FAILED(hr)) return false;
             if (hr == AUDCLNT_S_BUFFER_EMPTY) return true;
+            if (kind == AudioKind::Output && frames && !(flags & (AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR | AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)))
+                TrackLead(playedAt, frames);
             Push((flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : reinterpret_cast<const float*>(data), (int)frames);
             cap->ReleaseBuffer(frames);
             if (frames) lastPacket = block;
@@ -294,16 +346,33 @@ struct Source {
         }
     }
 
+    // Loopback hands the sound over when Windows mixes it, which is before the sound card plays
+    // it (tens of milliseconds with a large device buffer). `playedAt` is when the first frame of
+    // the packet is heard: the strip is held back by that much, so that the stream has the sound
+    // where the listener at the PC hears it - in step with what is on the screen at that moment.
+    void TrackLead(UINT64 playedAt, UINT32 frames) {
+        const int64_t q = QpcNow(), f = QpcFreq();
+        const int64_t now = (q / f) * kTicksPerSecond + (q % f) * kTicksPerSecond / f;
+        const double ahead = ((int64_t)playedAt - now) * (double)kRate / kTicksPerSecond + frames;     // in frames, end of packet
+        if (ahead < -kRate * 0.05 || ahead > kRate * 0.5) return;       // not a usable clock
+        leadAvg += (ahead - leadAvg) * (leadCount < 50 ? 1.0 / (leadCount + 1) : 0.02);
+        leadCount++;
+        // settle first, then follow only real changes (another buffer size): each change is a splice
+        if (leadCount >= 20 && std::fabs(leadAvg - lead) > kBlock) lead = std::clamp(std::round(leadAvg), 0.0, kRate * 0.25);
+    }
+
     // An underrun while packets keep arriving means the device delivers in bursts larger than our
     // safety margin: earn 10 ms more (up to 90 ms). Silence on a loopback device is not that.
     void Underrun(int64_t block) {
-        if (block - lastPacket <= 2) margin = std::min(margin + kBlock, kMaxMargin);
+        // A loopback device simply stops sending packets when nothing plays: the ring then runs
+        // dry two blocks after the last one, which is silence, not jitter.
+        if (block - lastPacket <= (kind == AudioKind::Output ? 1 : 2)) margin = std::min(margin + kBlock, kMaxMargin);
         ResetRing();
     }
 
     // Produces one block of interleaved stereo re-timed to the stream clock. False = nothing to play.
     bool Produce(float* out, double target, bool catchingUp, int64_t block) {
-        target += margin;
+        target += margin + lead;
         double ahead = count - pos;
         if (!primed) {
             if (ahead < target) return false;
@@ -311,10 +380,17 @@ struct Source {
             primed = true;
             fadeIn = true;
             fillAvg = count - pos;
+        } else if (std::fabs(target - lastTarget) >= kFade) {
+            // The synchronisation delay was changed: apply it now, with fades, rather than letting
+            // the drift correction creep towards it at 3 ms per second.
+            const int change = (int)std::lround(target - lastTarget);
+            if (change > 0) { if (HoldBack(change)) fillAvg += change; }
+            else if (ahead + change > kHalf + kFade) { SkipAhead(-change); fillAvg += change; }
         } else if (ahead > target + kRate * 0.3) {
-            pos = count - target;           // far too much buffered: jump back to nominal latency
+            SkipAhead((int)(ahead - target));   // far too much buffered: back to nominal latency
             fillAvg = target;
         }
+        lastTarget = target;
         ahead = count - pos;
         if (!catchingUp) fillAvg += (ahead - fillAvg) * 0.005;     // a burst is not a trend
         const double ratio = 1.0 + std::clamp((fillAvg - target) / (kRate * 8.0), -0.003, 0.003);
@@ -357,20 +433,17 @@ struct Source {
             return true;
         }
         pos = p;
-        const int adv = (int)pos - kHist;
-        if (adv > 0) {
-            std::memmove(ring.data(), ring.data() + (size_t)adv * 2, (size_t)(count - adv) * 2 * sizeof(float));
-            count -= adv;
-            pos -= adv;
-        }
+        // what was played is dropped in batches of 100 ms: with a long delay in the ring, moving
+        // everything on every block would be 20 MB per second of copying on this thread
+        if ((int)pos - kHist >= kRate / 10) Compact();
         return true;
     }
 
     // After a stall: whatever piled up in the device buffer is late; go back to nominal latency.
     void Resync(double target) {
-        target += margin;
+        target += margin + lead;
         if (primed && count - pos > target) {
-            pos = count - target;
+            SkipAhead((int)(count - pos - target));
             fillAvg = target;
         }
     }
@@ -678,6 +751,7 @@ struct AudioEngine::Impl {
                         s.BuildFoldDown(s.pending.mask);
                         s.ResetRing();
                         s.margin = 0;
+                        s.lead = 0; s.leadAvg = 0; s.leadCount = 0;
                         s.pending.openId.clear();
                         s.adoptedAt = now;
                         s.open = true;

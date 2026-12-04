@@ -1,0 +1,122 @@
+// omtgen - test sources: publishes N OMT senders ("Test 1" ... "Test N"), each with colour bars,
+// a bar that moves on every frame (so any repeated or dropped frame shows as a jerk), a per-source
+// tint, and a tone whose level swings (so the meters move).
+// Usage: omtgen [count=4] [width=1280] [height=720] [fps=60] [seconds=0 (until killed)]
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <thread>
+#include <vector>
+#include "libomt.h"
+
+static std::atomic<bool> g_quit{ false };
+static BOOL WINAPI OnCtrl(DWORD) { g_quit = true; return TRUE; }
+
+static int64_t Now() { LARGE_INTEGER l; QueryPerformanceCounter(&l); return l.QuadPart; }
+static int64_t Freq() { LARGE_INTEGER l; QueryPerformanceFrequency(&l); return l.QuadPart; }
+
+static void Source(int index, int w, int h, int fps, int64_t origin) {
+    const std::string name = "Test " + std::to_string(index + 1);
+    omt_send_t* tx = omt_send_create(name.c_str(), OMTQuality_Default);
+    if (!tx) { printf("%s: omt_send_create failed\n", name.c_str()); return; }
+
+    // background: eight bars in UYVY, tinted per source
+    static const uint8_t bars[8][3] = { { 180, 128, 128 }, { 162, 44, 142 }, { 131, 156, 44 }, { 112, 72, 58 },
+                                        { 84, 184, 198 }, { 65, 100, 212 }, { 35, 212, 114 }, { 16, 128, 128 } };
+    std::vector<uint8_t> back((size_t)w * h * 2), frame;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x += 2) {
+            const uint8_t* b = bars[(x * 8 / w + index) % 8];
+            uint8_t* p = back.data() + ((size_t)y * w + x) * 2;
+            p[0] = b[1]; p[1] = b[0]; p[2] = b[2]; p[3] = b[0];
+        }
+    frame = back;
+    const int barW = std::max(8, w / 40) & ~1;
+    int prevX = -1;
+
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002, TIMER_ALL_ACCESS);
+    const int64_t freq = Freq();
+    const int samples = 48000 / fps;
+    std::vector<float> audio((size_t)samples * 2);
+    double phase = 0;
+    const double tone = 220.0 * (1 + index % 8);
+
+    for (int64_t n = 0; !g_quit; n++) {
+        // wait for tick n on the shared clock
+        const int64_t target = origin + n * freq / fps;
+        const int64_t wait = target - Now();
+        if (wait > 0) {
+            LARGE_INTEGER due;
+            due.QuadPart = -(wait * 10'000'000 / freq);
+            if (due.QuadPart == 0) due.QuadPart = -1;
+            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+            WaitForSingleObject(timer, 1000);
+        }
+        if (omt_send_connections(tx) <= 0) continue;
+
+        // moving white bar: restore where it was, draw where it is
+        const int x0 = (int)((n * 8) % (w - barW)) & ~1;
+        for (int y = 0; y < h; y++) {
+            uint8_t* row = frame.data() + (size_t)y * w * 2;
+            if (prevX >= 0) memcpy(row + (size_t)prevX * 2, back.data() + ((size_t)y * w + prevX) * 2, (size_t)barW * 2);
+            for (int x = x0; x < x0 + barW; x += 2) { row[x * 2] = 128; row[x * 2 + 1] = 235; row[x * 2 + 2] = 128; row[x * 2 + 3] = 235; }
+        }
+        prevX = x0;
+
+        OMTMediaFrame v{};
+        v.Type = OMTFrameType_Video;
+        v.Timestamp = n * 10'000'000 / fps;
+        v.Codec = OMTCodec_UYVY;
+        v.Width = w; v.Height = h; v.Stride = w * 2;
+        v.FrameRateN = fps; v.FrameRateD = 1;
+        v.AspectRatio = (float)w / h;
+        v.ColorSpace = OMTColorSpace_BT709;
+        v.Data = frame.data();
+        v.DataLength = (int)frame.size();
+        omt_send(tx, &v);
+
+        // tone whose level swings between about -30 and -6 dBFS
+        const float level = 0.03f + 0.47f * (float)std::fabs(std::sin(n * 0.02 + index));
+        for (int i = 0; i < samples; i++) {
+            const float s = level * (float)std::sin(phase);
+            phase += 2.0 * 3.14159265358979 * tone / 48000.0;
+            audio[i] = s;
+            audio[(size_t)samples + i] = s * 0.7f;
+        }
+        OMTMediaFrame a{};
+        a.Type = OMTFrameType_Audio;
+        a.Timestamp = v.Timestamp;
+        a.Codec = OMTCodec_FPA1;
+        a.SampleRate = 48000; a.Channels = 2; a.SamplesPerChannel = samples;
+        a.Data = audio.data();
+        a.DataLength = (int)(audio.size() * sizeof(float));
+        omt_send(tx, &a);
+    }
+    CloseHandle(timer);
+    omt_send_destroy(tx);
+}
+
+int main(int argc, char** argv) {
+    const int count = std::clamp(argc > 1 ? atoi(argv[1]) : 4, 1, 32);
+    const int w = (argc > 2 ? atoi(argv[2]) : 1280) & ~1, h = (argc > 3 ? atoi(argv[3]) : 720) & ~1;
+    const int fps = std::clamp(argc > 4 ? atoi(argv[4]) : 60, 1, 240);
+    const int seconds = argc > 5 ? atoi(argv[5]) : 0;
+    SetConsoleCtrlHandler(OnCtrl, TRUE);
+    printf("%d sources, %dx%d at %d fps%s\n", count, w, h, fps, seconds ? "" : " (Ctrl+C to stop)");
+    const int64_t origin = Now() + Freq() / 2;
+    std::vector<std::thread> threads;
+    for (int i = 0; i < count; i++) threads.emplace_back(Source, i, w, h, fps, origin);
+    const int64_t end = seconds ? Now() + (int64_t)seconds * Freq() : INT64_MAX;
+    while (!g_quit && Now() < end) Sleep(100);
+    g_quit = true;
+    for (auto& t : threads) t.join();
+    omt_shutdown();
+    return 0;
+}

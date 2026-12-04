@@ -35,6 +35,8 @@ public:
 
     // When false, frames are counted but not copied (nobody is watching).
     void SetWanted(bool wanted);
+    // An event that, once signalled, makes Open() give up between two attempts. Set before Open().
+    void SetAbort(HANDLE event);
 
     // Swaps the newest frame into `buf` (tightly packed rows) when one arrived since the last call.
     bool Latest(std::vector<uint8_t>& buf, CameraFrame& frame);
