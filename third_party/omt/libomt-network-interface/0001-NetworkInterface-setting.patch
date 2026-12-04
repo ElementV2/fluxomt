@@ -1,0 +1,273 @@
+From a5a33a91b1bc5a61054dc3cba7735cc2e5252050 Mon Sep 17 00:00:00 2001
+From: FluxOMT <fluxomt@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 16:35:52 +0100
+Subject: [PATCH] NetworkInterface setting: restrict OMT to one network
+ interface
+
+---
+ src/OMTNetworkInterface.cs     | 167 +++++++++++++++++++++++++++++++++
+ src/OMTReceive.cs              |   2 +-
+ src/OMTSend.cs                 |  10 ++
+ src/mdns/MDNSClient.cs         |   2 +
+ src/win32/OMTDiscoveryWin32.cs |   7 +-
+ 5 files changed, 184 insertions(+), 4 deletions(-)
+ create mode 100644 src/OMTNetworkInterface.cs
+
+diff --git a/src/OMTNetworkInterface.cs b/src/OMTNetworkInterface.cs
+new file mode 100644
+index 0000000..31fc951
+--- /dev/null
++++ b/src/OMTNetworkInterface.cs
+@@ -0,0 +1,167 @@
++/*
++* MIT License
++*
++* Copyright (c) 2026 FluxOMT contributors (addition to libomtnet, same licence)
++*
++* Permission is hereby granted, free of charge, to any person obtaining a copy
++* of this software and associated documentation files (the "Software"), to deal
++* in the Software without restriction, including without limitation the rights
++* to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++* copies of the Software, and to permit persons to whom the Software is
++* furnished to do so, subject to the following conditions:
++*
++* The above copyright notice and this permission notice shall be included in all
++* copies or substantial portions of the Software.
++*
++* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++* AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++* OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++* SOFTWARE.
++*
++*/
++
++using System;
++using System.Collections.Generic;
++using System.Net;
++using System.Net.NetworkInformation;
++using System.Net.Sockets;
++
++namespace libomtnet
++{
++    /// <summary>
++    /// Restricts OMT to one network interface (for example the adapter of a media VLAN), chosen with
++    /// the "NetworkInterface" setting: the interface's id (on Windows the adapter GUID, as
++    /// NetworkInterface.Id gives it, for example {CD521953-6953-4749-816A-40CC4CBE5966}).
++    ///
++    /// With it, senders accept connections only through that interface (loopback stays allowed),
++    /// discovery announces and browses only on it, and receivers connect to the addresses of its
++    /// subnets when the source has some. When empty, or when the interface is not present or not
++    /// up, every interface is used, as without the setting.
++    /// </summary>
++    internal static class OMTNetworkInterface
++    {
++        public const string SETTING = "NetworkInterface";
++
++        /// <summary>The chosen interface, or null for all interfaces.</summary>
++        public static NetworkInterface Get()
++        {
++            try
++            {
++                string id = OMTSettings.GetInstance().GetString(SETTING, "");
++                if (string.IsNullOrEmpty(id)) return null;
++                foreach (NetworkInterface n in NetworkInterface.GetAllNetworkInterfaces())
++                {
++                    if (string.Equals(n.Id, id, StringComparison.OrdinalIgnoreCase) && n.OperationalStatus == OperationalStatus.Up)
++                    {
++                        return n;
++                    }
++                }
++                OMTLogging.Write("NetworkInterface not available, using all interfaces: " + id, "OMTNetworkInterface");
++            }
++            catch (Exception ex)
++            {
++                OMTLogging.Write(ex.ToString(), "OMTNetworkInterface");
++            }
++            return null;
++        }
++
++        /// <summary>The IPv4 index of the chosen interface for the DNS-SD functions, 0 for all interfaces.</summary>
++        public static uint DnsInterfaceIndex()
++        {
++            NetworkInterface n = Get();
++            if (n == null) return 0;
++            try
++            {
++                IPv4InterfaceProperties p = n.GetIPProperties().GetIPv4Properties();
++                if (p != null) return (uint)p.Index;
++            }
++            catch (Exception ex)
++            {
++                OMTLogging.Write(ex.ToString(), "OMTNetworkInterface");
++            }
++            return 0;
++        }
++
++        private static IPAddress Plain(IPAddress a)
++        {
++            return a.IsIPv4MappedToIPv6 ? a.MapToIPv4() : a;
++        }
++
++        /// <summary>True when a connection that arrived on local address `local` may be accepted.</summary>
++        public static bool Accepts(IPAddress local)
++        {
++            NetworkInterface n = Get();
++            if (n == null || local == null) return true;
++            local = Plain(local);
++            if (IPAddress.IsLoopback(local)) return true;
++            foreach (UnicastIPAddressInformation u in n.GetIPProperties().UnicastAddresses)
++            {
++                if (Plain(u.Address).Equals(local)) return true;
++            }
++            return false;
++        }
++
++        private static bool SameSubnet(IPAddress a, IPAddress b, int prefixLength)
++        {
++            byte[] x = a.GetAddressBytes(), y = b.GetAddressBytes();
++            if (x.Length != y.Length) return false;
++            int bits = Math.Max(0, Math.Min(prefixLength, x.Length * 8));
++            for (int i = 0; i < x.Length && bits > 0; i++, bits -= 8)
++            {
++                int mask = bits >= 8 ? 0xFF : (0xFF << (8 - bits)) & 0xFF;
++                if ((x[i] & mask) != (y[i] & mask)) return false;
++            }
++            return true;
++        }
++
++        /// <summary>
++        /// The addresses of a source to connect to: those in the subnets of the chosen interface
++        /// (and loopback), when there are any; otherwise all of them, left to the routing table.
++        /// </summary>
++        public static IPAddress[] Filter(IPAddress[] addresses)
++        {
++            NetworkInterface n = Get();
++            if (n == null || addresses == null) return addresses;
++            List<IPAddress> kept = new List<IPAddress>();
++            UnicastIPAddressInformationCollection own = n.GetIPProperties().UnicastAddresses;
++            foreach (IPAddress a in addresses)
++            {
++                IPAddress p = Plain(a);
++                bool keep = IPAddress.IsLoopback(p);
++                foreach (UnicastIPAddressInformation u in own)
++                {
++                    if (keep) break;
++                    IPAddress mine = Plain(u.Address);
++                    if (mine.AddressFamily != p.AddressFamily) continue;
++                    int prefix = p.AddressFamily == AddressFamily.InterNetwork ? PrefixLength(u) : 64;
++                    keep = SameSubnet(mine, p, prefix);
++                }
++                if (keep) kept.Add(a);
++            }
++            return kept.Count > 0 ? kept.ToArray() : addresses;
++        }
++
++        private static int PrefixLength(UnicastIPAddressInformation u)
++        {
++            try
++            {
++                if (u.IPv4Mask != null)
++                {
++                    int bits = 0;
++                    foreach (byte b in u.IPv4Mask.GetAddressBytes())
++                    {
++                        for (int i = 7; i >= 0; i--) if ((b & (1 << i)) != 0) bits++;
++                    }
++                    if (bits > 0) return bits;
++                }
++            }
++            catch (Exception)
++            {
++            }
++            return 24;
++        }
++    }
++}
+diff --git a/src/OMTReceive.cs b/src/OMTReceive.cs
+index 6d25842..20ceb4d 100644
+--- a/src/OMTReceive.cs
++++ b/src/OMTReceive.cs
+@@ -388,7 +388,7 @@ namespace libomtnet
+             cs.frameType = frameType;
+             cs.socket = new Socket(AddressFamily.InterNetworkV6, SocketType.Stream, ProtocolType.Tcp);
+             cs.socket.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.IPv6Only, false);
+-            cs.result = cs.socket.BeginConnect(ips, port, ConnectionCompleted, cs);
++            cs.result = cs.socket.BeginConnect(OMTNetworkInterface.Filter(ips), port, ConnectionCompleted, cs);
+             if (cs.result.CompletedSynchronously)
+             {
+                 return null;
+diff --git a/src/OMTSend.cs b/src/OMTSend.cs
+index ab7ad79..9a9d99a 100644
+--- a/src/OMTSend.cs
++++ b/src/OMTSend.cs
+@@ -361,6 +361,16 @@ namespace libomtnet
+                     try
+                     {
+                         socket = e.AcceptSocket;
++                        IPEndPoint local = socket.LocalEndPoint as IPEndPoint;
++                        if (!OMTNetworkInterface.Accepts(local == null ? null : local.Address))
++                        {
++                            // arrived through another interface than the one chosen with the NetworkInterface setting
++                            OMTLogging.Write("RejectConnection: " + socket.RemoteEndPoint.ToString() + " on " + local.ToString(), "OMTSend.BeginAccept");
++                            socket.Close();
++                            socket = null;
++                            if (!Exiting) BeginAccept();
++                            return;
++                        }
+                         channel = new OMTChannel(socket, OMTFrameType.Metadata, null, metadataHandle, metadataServer);
+                         channel.StartReceive();
+                         if (senderInfoXml != null)
+diff --git a/src/mdns/MDNSClient.cs b/src/mdns/MDNSClient.cs
+index 3df80d9..2412949 100644
+--- a/src/mdns/MDNSClient.cs
++++ b/src/mdns/MDNSClient.cs
+@@ -79,8 +79,10 @@ namespace libomtnet.src.mdns
+             List<Socket> l = new List<Socket>();
+             Socket s;
+             NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
++            NetworkInterface chosen = OMTNetworkInterface.Get();        //null = all interfaces
+             foreach (NetworkInterface n in nics)
+             {
++                if (chosen != null && n.Id != chosen.Id) continue;
+                 if (n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                 {
+                     if (n.SupportsMulticast)
+diff --git a/src/win32/OMTDiscoveryWin32.cs b/src/win32/OMTDiscoveryWin32.cs
+index 9ccbba2..75324e9 100644
+--- a/src/win32/OMTDiscoveryWin32.cs
++++ b/src/win32/OMTDiscoveryWin32.cs
+@@ -137,7 +137,7 @@ namespace libomtnet.win32
+         internal void BeginDNSBrowse()
+         {
+             DnsApi.PDNS_SERVICE_BROWSE_REQUEST request = new DnsApi.PDNS_SERVICE_BROWSE_REQUEST();
+-            request.InterfaceIndex = 0;
++            request.InterfaceIndex = OMTNetworkInterface.DnsInterfaceIndex();      //0 = all interfaces
+             request.Version = DnsApi.DNS_QUERY_REQUEST_VERSION1;
+             request.QueryName = "_omt._tcp.local";
+             request.pBrowseCallback = Marshal.GetFunctionPointerForDelegate(browseCallback);
+@@ -193,8 +193,9 @@ namespace libomtnet.win32
+ 
+         private DnsApi.PDNS_SERVICE_REGISTER_REQUEST CreateRegisterRequest(string name, string machineName, int port)
+         {
++            uint interfaceIndex = OMTNetworkInterface.DnsInterfaceIndex();         //0 = all interfaces
+             DnsApi.PDNS_SERVICE_INSTANCE instance = new DnsApi.PDNS_SERVICE_INSTANCE();
+-            instance.dwInterfaceIndex = 0;
++            instance.dwInterfaceIndex = interfaceIndex;
+             instance.dwPropertyCount = 0;
+             instance.ip4Address = IntPtr.Zero;
+             instance.ip6Address = IntPtr.Zero;
+@@ -206,7 +207,7 @@ namespace libomtnet.win32
+ 
+             DnsApi.PDNS_SERVICE_REGISTER_REQUEST request = new DnsApi.PDNS_SERVICE_REGISTER_REQUEST();
+             request.Version = DnsApi.DNS_QUERY_REQUEST_VERSION1;
+-            request.InterfaceIndex = 0;
++            request.InterfaceIndex = interfaceIndex;
+             request.pServiceInstance = Marshal.AllocHGlobal(Marshal.SizeOf(instance));
+             Marshal.StructureToPtr(instance, request.pServiceInstance, false);
+             request.pRegisterCompletionCallback = Marshal.GetFunctionPointerForDelegate(registerCallback);
+-- 
+2.47.1.windows.2
+

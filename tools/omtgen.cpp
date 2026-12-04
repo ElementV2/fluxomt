@@ -133,6 +133,8 @@ int wmain(int argc, wchar_t** wargv) {
             start = comma + 1;
         }
     }
+    // OMT_NETWORK_INTERFACE=<adapter GUID>: use only that network interface (FluxOMT's build of libomt)
+    if (const char* nic = getenv("OMT_NETWORK_INTERFACE")) omt_settings_set_string("NetworkInterface", nic);
     SetConsoleCtrlHandler(OnCtrl, TRUE);
     printf("%d sources, %dx%d at %d fps%s\n", count, w, h, fps, seconds ? "" : " (Ctrl+C to stop)");
     const int64_t origin = Now() + Freq() / 2;

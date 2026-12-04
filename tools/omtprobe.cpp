@@ -27,6 +27,8 @@ static void SaveBmp(const char* path, const uint8_t* bgra, int w, int h, int str
 }
 
 int main(int argc, char** argv) {
+    // OMT_NETWORK_INTERFACE=<adapter GUID>: use only that network interface (FluxOMT's build of libomt)
+    if (const char* nic = getenv("OMT_NETWORK_INTERFACE")) omt_settings_set_string("NetworkInterface", nic);
     std::string address = argc > 1 ? argv[1] : "";
     const double seconds = argc > 2 ? atof(argv[2]) : 5.0;
     const char* bmp = argc > 3 ? argv[3] : nullptr;

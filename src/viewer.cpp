@@ -818,6 +818,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
         MessageBoxW(nullptr, L"libomt.dll et libvmx.dll doivent se trouver à côté de FluxOMT Multiviewer.", L"FluxOMT Multiviewer", MB_ICONERROR);
         return 1;
     }
+    // The network card chosen in FluxOMT's Options: discovery and connections go through it only.
+    // Read before anything of OMT starts (discovery begins with the window).
+    {
+        std::wstring settings = IniPath();
+        settings = settings.substr(0, settings.find_last_of(L"\\") + 1) + L"settings.ini";
+        wchar_t nic[128] = {};
+        GetPrivateProfileStringW(L"network", L"interface", L"", nic, ARRAYSIZE(nic), settings.c_str());
+        omt_settings_set_string("NetworkInterface", Utf8(nic).c_str());
+    }
     if (!ui::Init(L"FluxOMTMultiviewer")) {
         MessageBoxW(nullptr, L"Direct2D est indisponible sur ce système.", L"FluxOMT Multiviewer", MB_ICONERROR);
         return 1;

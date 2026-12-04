@@ -14,6 +14,9 @@
 #include <objbase.h>
 #include <mmsystem.h>
 #include <shellapi.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <windowsx.h>
 #include <shlobj.h>
 #include <algorithm>
@@ -377,6 +380,41 @@ struct Paragraph : ui::Control {
 };
 
 // ------------------------------------------------------------------ main window
+
+// ------------------------------------------------------------------ network interfaces
+
+// An active network adapter with an IPv4 address: what the "Carte réseau" option offers.
+struct NetAdapter {
+    std::wstring id;        // adapter GUID, "{...}": what libomt's NetworkInterface setting takes
+    std::wstring name;      // "Ethernet 2"
+    std::wstring address;   // first IPv4 address
+};
+std::vector<NetAdapter> EnumerateAdapters() {
+    std::vector<NetAdapter> out;
+    ULONG size = 16 * 1024;
+    std::vector<uint8_t> buf;
+    ULONG rc = ERROR_BUFFER_OVERFLOW;
+    for (int tries = 0; tries < 3 && rc == ERROR_BUFFER_OVERFLOW; tries++) {
+        buf.resize(size);
+        rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr,
+                                  reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &size);
+    }
+    if (rc != NO_ERROR) return out;
+    for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()); a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || !a->FirstUnicastAddress) continue;
+        const SOCKET_ADDRESS& sa = a->FirstUnicastAddress->Address;
+        if (!sa.lpSockaddr || sa.lpSockaddr->sa_family != AF_INET) continue;
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(&reinterpret_cast<const sockaddr_in*>(sa.lpSockaddr)->sin_addr);
+        wchar_t ip[24];
+        swprintf_s(ip, L"%u.%u.%u.%u", b[0], b[1], b[2], b[3]);     // no Winsock start-up needed for this
+        out.push_back({ Wide(a->AdapterName), a->FriendlyName ? a->FriendlyName : L"", ip });
+    }
+    return out;
+}
+// The interface chosen in Options ("" = all), handed to libomt: senders made afterwards accept
+// connections and announce themselves only through it.
+std::wstring ChosenAdapter() { return IniGet(L"network", L"interface", L""); }
+void ApplyAdapter() { omt_settings_set_string("NetworkInterface", Utf8(ChosenAdapter()).c_str()); }
 
 // Small eye beside "Source": opens or closes the preview. Lit while the preview is open.
 struct EyeButton : ui::Control {
@@ -1185,6 +1223,37 @@ private:
         checkNow->clicked = [&dlg] { dlg.endModal(1); };       // the answer comes on the main window
         y += rowH * 2 + 14;
 
+        // network card
+        dlg.panel({ margin, y, panelW, rowH });
+        dlg.label(L"Carte réseau", { margin + 14, y, 140, rowH });
+        auto* nic = dlg.add(new ui::PopUp);
+        nic->accName = L"Carte réseau du flux";
+        nic->right = margin + panelW - 10;
+        nic->maxText = 260;
+        nic->r = { nic->right - 60, y + 8, 60, 24 };
+        nic->add(L"Toutes les cartes", L"");
+        const std::wstring chosen = ChosenAdapter();
+        int current = 0;
+        for (const NetAdapter& a : EnumerateAdapters()) {
+            nic->add(a.name + L"  —  " + a.address, a.id);
+            if (_wcsicmp(a.id.c_str(), chosen.c_str()) == 0) current = (int)nic->items.size() - 1;
+        }
+        if (!chosen.empty() && current == 0) {         // chosen earlier, not here now
+            nic->add(L"Carte absente (toutes utilisées)", chosen);
+            current = (int)nic->items.size() - 1;
+        }
+        nic->select(current);
+        nic->activated = [this, nic](int i) {
+            IniSet(L"network", L"interface", nic->data[i]);
+            ApplyAdapter();
+        };
+        y += rowH + 6;
+        ui::Label* nicNote = dlg.label(L"Le flux n'est annoncé et accepté que par cette carte (un VLAN vidéo par exemple). "
+                                       L"S'applique au prochain démarrage du flux ; le Multiviewer la suit à son prochain lancement.",
+                                       { margin + 6, y, panelW - 12, 48 }, Font{ 11.0f }, true);
+        nicNote->wrap = true;
+        y += 48 + 8;
+
         auto* done = dlg.add(new ui::Button);
         done->text = L"OK";
         done->accName = L"OK";
@@ -1643,6 +1712,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
         return 1;
     }
     TuneProcess();
+    ApplyAdapter();
     if (!ui::Init()) {
         MessageBoxW(nullptr, L"Direct2D est indisponible sur ce système.", L"FluxOMT", MB_ICONERROR);
         return 1;

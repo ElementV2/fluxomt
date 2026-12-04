@@ -289,8 +289,12 @@ struct Renderer::Impl {
                  { r.left, cy - 11 * s, r.right, cy + 11 * s }, White(0.75f));
         }
 
+        // Full screen is immersive: nothing is drawn over the picture (no name bar, no meters, no
+        // details). A tile without a picture still says why.
+        const bool overlays = !scene.square;
+
         // name bar: state, name, host, sound meter
-        if (tv.rx && g) {
+        if (tv.rx && g && overlays) {
             const float bar = 28.0f * s;
             const D2D1_RECT_F strip = { r.left, r.bottom - bar, r.right, r.bottom };
             const float sy = (strip.top + strip.bottom) * 0.5f;
@@ -342,7 +346,7 @@ struct Renderer::Impl {
         }
 
         // details while the pointer is over the tile
-        if ((tv.hovered || tv.pinInfo) && g && info.state == ReceiverInfo::Live && !g->details.empty() && w > 120 * s) {
+        if (overlays && (tv.hovered || tv.pinInfo) && g && info.state == ReceiverInfo::Live && !g->details.empty() && w > 120 * s) {
             const D2D1_RECT_F box = { r.left + 8 * s, r.top + 8 * s, r.right - 8 * s, r.top + 30 * s };
             ComPtr<IDWriteTextLayout> layout;
             float tw = box.right - box.left - 16 * s;
@@ -422,12 +426,13 @@ struct Renderer::Impl {
                 }
                 const ReceiverInfo info = tv.rx->info();
                 const int px[2] = { MeterPixels(info.peak[0], 40.0f * scene.scale), MeterPixels(info.peak[1], 40.0f * scene.scale) };
-                if (info.state != g.info.state || info.audio != g.info.audio || px[0] != g.meterPx[0] || px[1] != g.meterPx[1] ||
-                    info.sourceWidth != g.info.sourceWidth || info.sourceHeight != g.info.sourceHeight) changed = true;
+                const bool metersMoved = !scene.square && (info.audio != g.info.audio || px[0] != g.meterPx[0] || px[1] != g.meterPx[1]);
+                if (info.state != g.info.state || metersMoved || info.sourceWidth != g.info.sourceWidth || info.sourceHeight != g.info.sourceHeight)
+                    changed = true;
                 g.meterPx[0] = px[0]; g.meterPx[1] = px[1];
                 g.info = info;
                 fastest = std::max(fastest, info.frameRate);
-                std::wstring details = (tv.hovered || tv.pinInfo) && info.state == ReceiverInfo::Live ? Details(info) : std::wstring();
+                std::wstring details = !scene.square && (tv.hovered || tv.pinInfo) && info.state == ReceiverInfo::Live ? Details(info) : std::wstring();
                 if (details != g.details) { g.details = std::move(details); changed = true; }
             }
             if (sceneChanged) {

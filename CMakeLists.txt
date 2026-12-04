@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FluxOMT VERSION 1.4.4 LANGUAGES CXX RC)
+project(FluxOMT VERSION 1.5.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -72,7 +72,7 @@ target_link_options(FluxOMT PRIVATE /MANIFEST:NO /guard:cf /CETCOMPAT /DEPENDENT
   $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO>)
 target_link_directories(FluxOMT PRIVATE third_party/omt)
 target_link_libraries(FluxOMT PRIVATE libomt delayimp d2d1 dwrite dwmapi d3d11 dxgi avrt winmm ole32 oleaut32 oleacc
-  imm32 strmiids version advapi32 bcrypt winhttp shell32)
+  imm32 strmiids version advapi32 bcrypt winhttp shell32 iphlpapi ws2_32)
 
 # What the exe needs next to it: the OMT libraries, and the OBS plugin the application can install.
 add_custom_command(TARGET FluxOMT POST_BUILD

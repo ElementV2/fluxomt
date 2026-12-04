@@ -62,7 +62,8 @@ zone de notification, ou **FluxOMT Multiviewer** dans le menu Démarrer.
 - **Choisir une source** : un clic sur une vignette vide, ou sur le nom d'une vignette, ouvre la liste des sources à l'endroit du pointeur.
 - **Aperçu allégé** : chaque vignette ne reçoit que la couche au 1/8 de l'image, soit environ dix fois moins de débit. En mode **Auto**, les grandes vignettes passent en pleine qualité.
 - **Double-clic** : une source seule, en pleine qualité, sans reconnexion. **Échap** pour revenir.
-- **Plein écran** (F11) : sans barre de titre ; le pointeur disparaît au bout de trois secondes.
+- **Plein écran** (F11) : l'image seule, sans barre de titre ni aucune surcouche (nom, vumètres, infos) ; le pointeur
+  disparaît au bout de trois secondes.
 - **Écoute** : cliquez sur le vumètre d'une vignette (ou touche **M**) pour entendre sa source ; volume dans la barre du haut.
 
 Un **clic droit** sur une vignette ouvre son menu ; **Changer de source** y ouvre la liste des sources du réseau en sous-menu :
@@ -81,8 +82,10 @@ Un **clic droit** sur une vignette ouvre son menu ; **Changer de source** y ouvr
 | Pistes audio | 2 sons du PC (n'importe quel périphérique de lecture) et 2 entrées ; niveau de −48 à +12 dB, coupure, vumètre ; mix 48 kHz stéréo limité à −1 dBFS |
 | Synchronisation | retarder l'image ou le son, jusqu'à 500 ms, en millisecondes ou en images ; s'applique en direct |
 | Zone de notification | réduire la fenêtre l'y range ; clic droit : démarrer, arrêter, quitter |
+| Carte réseau | toutes, ou une seule (un VLAN vidéo par exemple) : le flux n'est annoncé et accepté que par elle |
 
-**Options…** regroupe le lancement avec Windows, le démarrage réduit, le démarrage automatique du flux et les mises à jour.
+**Options…** regroupe le lancement avec Windows, le démarrage réduit, le démarrage automatique du flux, les mises à jour
+et la carte réseau.
 
 ![Options](docs/images/options.png)
 
@@ -110,6 +113,13 @@ Mesures sur un PC à 32 threads, Windows 11.
 | Multiviewer, 16 sources 720p à 60 images/s | les 960 images/s affichées, 9 ms au plus entre deux affichages, 25 % d'un cœur |
 
 ## Réseau et sécurité
+
+**Plusieurs cartes réseau** : par défaut, OMT écoute et s'annonce sur toutes les cartes, et un récepteur se connecte
+par la première adresse qui répond. Pour forcer une carte (le VLAN vidéo d'une régie), choisissez-la dans
+**Options… → Carte réseau** : FluxOMT ne s'annonce que sur elle et refuse les connexions arrivées par une autre
+(celles du PC lui-même restent acceptées). Le Multiviewer suit ce choix à son lancement : il ne cherche les sources
+que sur cette carte et s'y connecte par elle. FluxOMT utilise pour cela une version de libomt recompilée avec ce
+réglage (voir `third_party/omt/README.md`).
 
 OMT n'a **ni mot de passe ni chiffrement** : pendant la diffusion, toute personne qui peut joindre le PC
 (ports TCP 6400 à 6600) peut recevoir l'image et le son. Diffusez sur un réseau local de confiance et

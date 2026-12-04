@@ -572,6 +572,10 @@ extern "C" {
     * 
     * NetworkPortEnd [integer] specify the last port to create Send instances on. Defaults to 6600
     * 
+    * NetworkInterface [string] (FluxOMT build) id of the only network interface to use (on Windows the adapter GUID,
+    * for example {CD521953-6953-4749-816A-40CC4CBE5966}). Senders accept connections and announce themselves only
+    * through it, discovery browses only on it, receivers prefer its subnets. Empty: all interfaces.
+    * 
     * Settings changed here will persist only for the currently running process.
     * =================================================
     */
