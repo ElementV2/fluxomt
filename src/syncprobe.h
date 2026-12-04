@@ -46,8 +46,9 @@ std::vector<int64_t> FlashOnsets(const std::vector<SyncProbe::Picture>& p, bool 
 std::vector<int64_t> BeepOnsets(const std::vector<SyncProbe::Sound>& s, int64_t gap);
 // The instants of sharp sounds (hand claps), at least `gap` apart.
 std::vector<int64_t> ClapOnsets(const std::vector<SyncProbe::Sound>& s, int64_t gap);
-// In the camera part, near the sound of a clap at `soundTs`: the instant the hands meet (the
-// motion stops between the hands coming together and parting). 0 when not found.
+// In the camera part, near the sound of a clap at `soundTs` (0.4 s before to 0.3 s after): the
+// instant the hands meet, where their motion stops, to a fraction of a camera picture. The
+// hands must stay together a moment after each clap. 0 when not found.
 int64_t ClapContact(const std::vector<SyncProbe::Picture>& p, int64_t soundTs);
 
 struct SyncResult {

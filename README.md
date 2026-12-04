@@ -90,7 +90,7 @@ mises à jour et carte réseau.
 qui est réellement envoyé, puis propose les réglages qui les remettent ensemble (**Appliquer**) :
 
 - **Écran et son du PC** : une mire clignote et bipe 10 fois sur l'écran diffusé ;
-- **Caméra et micro** : vous tapez 8 fois dans vos mains face à la caméra, ou la caméra filme la mire.
+- **Caméra et micro** : vous tapez 8 fois dans vos mains face à la caméra, en les gardant jointes un instant après chaque clap ; ou la caméra filme la mire.
 
 Ce qui arrive en avance attend ce qui arrive en retard (l'image, chaque piste, la caméra incrustée) ; sous 15 ms
 d'écart, rien n'est changé. Une nouvelle mesure après **Appliquer** doit trouver « synchro ».
@@ -171,7 +171,7 @@ gh release create vx.y.z build\installer\FluxOMT-Setup-x.y.z.exe --title "FluxOM
 Les applications installées comparent leur version à l'étiquette de la dernière version publiée et téléchargent le
 `FluxOMT-Setup-….exe` joint. La fenêtre de mise à jour affiche le début des notes, jusqu'au premier titre.
 
-**Outils** (non livrés) : `cmake --build build --config Release --target omtprobe omtgen avsync camtest motion`.
+**Outils** (non livrés) : `cmake --build build --config Release --target omtprobe omtgen avsync camtest motion clapreplay`.
 
 | Outil | Rôle |
 |---|---|
@@ -179,6 +179,7 @@ Les applications installées comparent leur version à l'étiquette de la derni�
 | `omtgen 16 1280 720 60` | publie des sources de test, mire animée et son (`OMTGEN_STATS=1` : débit envoyé ; `OMTGEN_SYNC=1` : mire de synchro, flash et bip aux mêmes dates ; `OMTGEN_SYNC=53` : un flash toutes les 53 images) |
 | `avsync 30` | mire de synchronisation son/image ; `avsync calibrate` mesure la latence de la carte son |
 | `camtest "nom"` | ouvre un périphérique vidéo et liste ses modes |
+| `clapreplay serie.txt` | rejoue une mesure par claps enregistrée (`FLUXOMT_SYNC_LOG=fichier` dans FluxOMT) dans les détecteurs |
 | `motion 15` | fenêtre animée pour charger la capture |
 
 **Architecture**

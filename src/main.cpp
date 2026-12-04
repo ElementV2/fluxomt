@@ -1961,7 +1961,7 @@ struct MainView::SyncDialog : ui::View {
         camGo->text = L"Mesurer";
         camGo->accName = L"Mesurer la caméra et le micro";
         camGo->r = { kMargin + pw - 10 - 96, y + 8, 96, 24 };
-        camGo->clicked = [this] { begin(method->current == 0 ? Job::CameraMire : Job::CameraClaps); };
+        camGo->clicked = [this] { begin(method->current == 0 ? Job::CameraClaps : Job::CameraMire); };
         label(L"Micro", { kMargin + 14, y + row, 200, row });
         micPick = add(new ui::PopUp);
         micPick->right = kMargin + pw - 10; micPick->maxText = 300;
@@ -1972,8 +1972,8 @@ struct MainView::SyncDialog : ui::View {
         method->right = kMargin + pw - 10; method->maxText = 320;
         method->r = { method->right - 60, y + row * 2 + 8, 60, 24 };
         method->accName = L"Méthode de mesure";
-        method->add(L"Mire filmée : la caméra tournée vers l'écran");
         method->add(L"Claps : des mains face à la caméra");
+        method->add(L"Mire filmée : la caméra tournée vers l'écran");
         method->select(0);
         camText = add(new Paragraph);
         camText->secondary = true;
@@ -2035,7 +2035,7 @@ struct MainView::SyncDialog : ui::View {
         if (!busy && !haveCam && camText->markup.empty())
             camText->markup = !(cameraIsSource || overlay) ? L"Aucune caméra : choisissez une source caméra ou une caméra incrustée."
                 : mics.empty() ? L"Aucune piste de micro n'est active."
-                : L"Mire filmée : la plus précise. Claps : 8 claps, un par seconde, mains bien visibles.";
+                : L"Claps : 8 claps, un par seconde, mains bien visibles et jointes un instant après chaque clap.";
         updateSummary();
         repaint();
     }
@@ -2087,7 +2087,7 @@ struct MainView::SyncDialog : ui::View {
         if (external) {
             screenText->markup = L"Mesure d'une mire externe…";
         } else if (job == Job::CameraClaps) {
-            camText->markup = L"<b>Tapez 8 fois dans vos mains face à la caméra</b>, une fois par seconde, mains bien visibles.";
+            camText->markup = L"<b>Tapez 8 fois dans vos mains face à la caméra</b>, une fois par seconde, mains bien visibles, en les gardant jointes un instant.";
         } else {
             // the pattern: on the screen sent, or (a filmed pattern) where FluxOMT is
             RECT where{};
@@ -2267,6 +2267,23 @@ struct MainView::SyncDialog : ui::View {
                 if (c) { seen.push_back(c); heard.push_back(t); }
             }
             const SyncResult r = PairEvents(seen, heard, {}, 3'000'000, (int)std::max<size_t>(claps.size(), 4));
+            // FLUXOMT_SYNC_LOG=<file>: what the measurement saw and heard, to <file>.claps-<n>.txt
+            // (K: a clap heard; C: a clap heard and the hands meeting; P: a picture, its camera
+            // part's brightness and motion; S<strip>: 2.5 ms of a strip, its level and 3150 Hz)
+            wchar_t clapLog[MAX_PATH] = {};
+            if (GetEnvironmentVariableW(L"FLUXOMT_SYNC_LOG", clapLog, MAX_PATH)) {
+                static int run = 0;
+                const std::wstring file = std::wstring(clapLog) + L".claps-" + std::to_wstring(++run) + L".txt";
+                if (FILE* f = _wfopen(file.c_str(), L"w")) {
+                    fprintf(f, "# strip %d: %.1f ms, spread %.1f, %d pairs, ok %d\n", micStrip, r.offsetMs, r.spreadMs, r.pairs, r.ok ? 1 : 0);
+                    for (int64_t t : claps) fprintf(f, "K %lld\n", (long long)t);
+                    for (size_t k = 0; k < heard.size(); k++) fprintf(f, "C %lld %lld\n", (long long)heard[k], (long long)seen[k]);
+                    for (const auto& pic : pictures) fprintf(f, "P %lld %.5f %.5f\n", (long long)pic.ts, pic.camera, pic.motion);
+                    for (int i = 0; i < kAudioStrips; i++)
+                        for (const auto& e : probe->Sounds(i)) fprintf(f, "S%d %lld %.5f %.5f\n", i, (long long)e.ts, e.level, e.tone);
+                    fclose(f);
+                }
+            }
             if (r.ok) {
                 haveCam = true; dMic = r.offsetMs; haveOv = false;
                 text->markup = Describe(L"Le micro", r.offsetMs, L"la caméra") + Detail(r);

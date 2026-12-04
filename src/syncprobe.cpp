@@ -172,29 +172,52 @@ std::vector<int64_t> ClapOnsets(const std::vector<SyncProbe::Sound>& s, int64_t 
 }
 
 int64_t ClapContact(const std::vector<SyncProbe::Picture>& p, int64_t soundTs) {
-    const int64_t from = soundTs - 400 * 10'000, to = soundTs + 300 * 10'000;
     // only the new camera pictures (a repeat says nothing about motion)
     std::vector<int> fresh;
-    std::vector<float> all;
     for (int i = 0; i < (int)p.size(); i++)
-        if (p[i].motion >= 0) { fresh.push_back(i); all.push_back(p[i].motion); }
-    const float typical = Percentile(all, 0.5);
-    // the hands coming together: the strongest motion just before (or at) the sound
-    int peak = -1;
-    for (int k = 0; k < (int)fresh.size(); k++) {
-        const auto& e = p[fresh[k]];
-        if (e.ts < from || e.ts > soundTs + 50 * 10'000) continue;
-        if (peak < 0 || e.motion > p[fresh[peak]].motion) peak = k;
+        if (p[i].motion >= 0) fresh.push_back(i);
+    if (fresh.size() < 8) return 0;
+    // the camera's own pace: the usual time from one of its pictures to the next (their
+    // timestamps are those of the stream's pictures they went out in, a few ms off each)
+    std::vector<float> gaps;
+    for (size_t k = 0; k + 1 < fresh.size(); k++) gaps.push_back((float)(p[fresh[k + 1]].ts - p[fresh[k]].ts));
+    const double pace = Percentile(gaps, 0.5);
+    if (pace <= 0) return 0;
+    // the motion `steps` camera pictures after picture `a`; a picture missing there is one where
+    // nothing moved (it was taken for a repeat)
+    auto motionAt = [&](int a, int steps) {
+        const double want = (double)p[fresh[a]].ts + steps * pace;
+        for (int k = a; k < (int)fresh.size() && (double)p[fresh[k]].ts <= want + pace / 2; k++)
+            if (std::fabs((double)p[fresh[k]].ts - want) < pace / 2) return p[fresh[k]].motion;
+        return 0.0f;
+    };
+    // The hands meeting: where the motion falls the most, from hands coming together (two
+    // pictures) to hands at rest (two pictures), one picture in between. The search does not
+    // lean on the sound: a microphone far behind the camera, or ahead of it, finds the same fall.
+    const int64_t from = soundTs - 400 * 10'000, to = soundTs + 300 * 10'000;
+    int best = -1;
+    float bestHigh = 0, bestLow = 0;
+    for (int a = 1; a < (int)fresh.size(); a++) {
+        const int64_t t = p[fresh[a]].ts;
+        if (t < from || t > to) continue;
+        if ((double)(t - p[fresh[a - 1]].ts) > pace * 1.5) continue;     // not two pictures in a row
+        const float high = (p[fresh[a - 1]].motion + p[fresh[a]].motion) / 2;
+        const float low = (motionAt(a, 2) + motionAt(a, 3)) / 2;
+        if (high < 0.004f || low > high * 0.5f) continue;
+        if (best < 0 || high - low > bestHigh - bestLow) { best = a; bestHigh = high; bestLow = low; }
     }
-    if (peak < 0 || p[fresh[peak]].motion < std::max(0.004f, typical * 2.5f)) return 0;
-    // then the first picture where they have stopped: the meeting is between it and the one before
-    const auto& top = p[fresh[peak]];
-    for (int k = peak + 1; k < (int)fresh.size(); k++) {
-        const auto& e = p[fresh[k]];
-        if (e.ts > to || e.ts - top.ts > 250 * 10'000) break;
-        if (e.motion < top.motion * 0.5f) return (p[fresh[k - 1]].ts + e.ts) / 2;
+    if (best < 0) return 0;
+    // The picture in between holds what was left of the way: all of it, the hands met at its
+    // instant; none, at the instant of the picture before.
+    const float part = std::clamp((motionAt(best, 1) - bestLow) / (bestHigh - bestLow), 0.0f, 1.0f);
+    // the instant of picture `best` on the camera's pace, from its neighbours
+    std::vector<double> at;
+    for (int k = std::max(0, best - 4); k < std::min((int)fresh.size(), best + 3); k++) {
+        const double d = (double)(p[fresh[k]].ts - p[fresh[best]].ts);
+        at.push_back((double)p[fresh[k]].ts - std::round(d / pace) * pace);
     }
-    return 0;
+    std::sort(at.begin(), at.end());
+    return (int64_t)(at[at.size() / 2] + part * pace);
 }
 
 SyncResult PairEvents(const std::vector<int64_t>& pictures, const std::vector<int64_t>& sounds,
