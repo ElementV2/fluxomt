@@ -371,12 +371,11 @@ struct Tile : ui::Control {
     std::shared_ptr<Receiver> rx;
     ReceiverInfo info;              // refreshed a few times a second
     bool full = false;              // receiving in full quality
-    bool listening = false;         // its sound is played
+    bool listening = false;         // its sound is played (it is the selected tile, and the sound is on)
     bool pinInfo = false;           // size, rate and data stay on screen
     int  quality = 0;               // 0: as the window's setting, 1: always the preview, 2: always full
     bool selected = false, dropTarget = false, dragging = false, solo = false;
     bool skipRelease = false;       // the release that ends a double-click
-    bool heardOnPress = false;      // selecting it on the press already switched the sound to it
     float pressX = 0, pressY = 0;
 
     Rect strip() const { return { r.x, r.bottom() - kStrip, r.w, kStrip }; }
@@ -443,8 +442,8 @@ public:
         quality_->activated = [this](int) { refreshQuality(); scheduleSave(); };
         quality_->resized = [this] { placeBar(); };
         mute_ = add(new ui::MuteButton);
-        mute_->accName = L"Couper l'écoute";
-        mute_->toggled = [this](bool) { applyVolume(); scheduleSave(); };
+        mute_->accName = L"Couper le son (M)";
+        mute_->toggled = [this](bool) { applyVolume(); hear(); pushScene(); scheduleSave(); };
         volume_ = add(new ui::Slider);
         volume_->accName = L"Volume d'écoute";
         volume_->max = 100;
@@ -509,13 +508,8 @@ public:
     void select(int index) {
         bool changed = false;
         for (Tile* t : tiles_) if (t->selected != (t->index == index)) { t->selected = t->index == index; changed = true; }
-        // the sound follows the selection: while a source is listened to, selecting another one
-        // plays that one instead
-        Tile* chosen = index >= 0 && index < kMaxTiles ? tiles_[index] : nullptr;
-        if (chosen && !chosen->listening && !chosen->address.empty()) {
-            for (Tile* t : tiles_) if (t->listening) { toggleListen(index); changed = true; break; }
-        }
         if (!changed) return;
+        hear();                             // what is heard is the selected source
         if (output_) refreshQuality();      // the output shows the selected source in full quality
         pushScene();
         scheduleSave();
@@ -540,11 +534,10 @@ public:
             std::swap(a->rx, to->rx);
             std::swap(a->info, to->info);
             std::swap(a->full, to->full);
-            std::swap(a->listening, to->listening);
             std::swap(a->pinInfo, to->pinInfo);
             std::swap(a->quality, to->quality);
             for (Tile* t : tiles_) t->selected = t == to;
-            syncReceivers();
+            syncReceivers();                // and the selected source is heard
             scheduleSave();
         }
         pushScene();
@@ -601,7 +594,6 @@ public:
         select(index);
         if (t->address.empty()) { chooseSource(index, x, y); return; }
         std::vector<ui::MenuEntry> m;
-        m.push_back({ L"Écouter le son", t->listening });
         m.push_back({ t->solo ? L"Revenir à la mosaïque" : L"Afficher seule" });
         m.push_back({ L"", false, true, true });
         m.push_back({ L"Qualité : automatique", t->quality == 0 });
@@ -616,37 +608,27 @@ public:
         ui::ShowMenuAt(this, x, y, m, [this, index](int i) {
             Tile* tile = tiles_[index];
             switch (i) {
-            case 0: toggleListen(index); break;
-            case 1: toggleSolo(index); break;
-            case 3: case 4: case 5: tile->quality = i - 3; refreshQuality(); scheduleSave(); break;
-            case 6: tile->pinInfo = !tile->pinInfo; pushScene(); scheduleSave(); break;
-            case 9: assign(tile, ""); tile->cleared = true; scheduleSave(); break;
+            case 0: toggleSolo(index); break;
+            case 2: case 3: case 4: tile->quality = i - 2; refreshQuality(); scheduleSave(); break;
+            case 5: tile->pinInfo = !tile->pinInfo; pushScene(); scheduleSave(); break;
+            case 8: assign(tile, ""); tile->cleared = true; scheduleSave(); break;
             default: sourceChosen(index, i); break;      // an entry of the "Changer de source" submenu
             }
         });
     }
 
-    // One source is listened to at a time; asking for the one already playing stops it.
-    void toggleListen(int index) {
-        Tile* t = tiles_[index];
-        if (t->address.empty()) return;
-        const bool on = !t->listening;
-        for (Tile* o : tiles_) {
-            if (o->listening && o->rx) o->rx->setMonitor(nullptr);
-            o->listening = false;
-        }
+    // The sound heard is the selected source's, unless the sound is cut (the button in the bar,
+    // or M): one switch for the whole window, and the selection says what to listen to.
+    void hear() {
+        Tile* want = nullptr;
+        if (!mute_->on) for (Tile* t : tiles_) if (t->selected && t->rx) { want = t; break; }
+        for (Tile* t : tiles_) t->listening = t == want;
+        Receiver* rx = want ? want->rx.get() : nullptr;
+        if (rx == heard_) return;
+        for (Tile* t : tiles_) if (t->rx && t->rx.get() == heard_) t->rx->setMonitor(nullptr);
         monitor_->clear();
-        if (on) {
-            t->listening = true;
-            if (t->rx) t->rx->setMonitor(monitor_);
-            // what is heard is the selected source
-            if (!t->selected) {
-                for (Tile* o : tiles_) o->selected = o == t;
-                if (output_) refreshQuality();
-                scheduleSave();
-            }
-        }
-        pushScene();
+        if (want) want->rx->setMonitor(monitor_);
+        heard_ = rx;
     }
 
     // Tells the renderer what to draw: the tiles on screen, where, and how they look.
@@ -791,9 +773,7 @@ protected:
             }
             return true;
         }
-        if (vk == 'M') {
-            for (Tile* t : tiles_) if (t->selected && t->visible) { toggleListen(t->index); return true; }
-        }
+        if (vk == 'M') { mute_->activate(); return true; }     // cuts the sound, or brings it back
         if (vk == VK_ESCAPE) {
             if (solo_ >= 0) { solo_ = -1; applyLayout(); return true; }
             if (fullScreen()) { toggleFullScreen(); return true; }
@@ -928,20 +908,19 @@ private:
         for (Tile* t : tiles_) {
             const bool want = t->index < inLayout && !t->address.empty();
             if (t->rx && (!want || t->rx->address() != t->address)) {
+                if (t->rx.get() == heard_) { monitor_->clear(); heard_ = nullptr; }
                 t->rx->setMonitor(nullptr);
                 Receiver::Retire(std::move(t->rx));
                 t->info = {};
                 t->full = false;
-                if (t->listening) monitor_->clear();
-                if (t->address.empty()) t->listening = false;      // the source was removed
             }
             if (want && !t->rx) {
                 t->full = t->solo || t->quality == 2 || (t->quality == 0 && quality_->current == kQualityFull);
                 t->rx = std::make_shared<Receiver>(t->address, !t->full, [hub = wakers_] { hub->wake(); });
                 t->info = {};
-                if (t->listening) t->rx->setMonitor(monitor_);     // still the source being listened to
             }
         }
+        hear();
         refreshQuality();
         pushScene();
     }
@@ -1055,6 +1034,7 @@ private:
     std::shared_ptr<AudioMonitor> monitor_ = std::make_shared<AudioMonitor>();
     HWND canvas_ = nullptr;
     std::unique_ptr<Renderer> renderer_;
+    Receiver* heard_ = nullptr;                     // the receiver feeding the speakers (for comparison only)
     std::unique_ptr<OutputWindow> output_;          // the selected source over another screen
     std::shared_ptr<WakeHub> wakers_ = std::make_shared<WakeHub>();
     std::unique_ptr<Discovery> discovery_;
@@ -1076,9 +1056,7 @@ void Tile::press(float x, float y) {
     pressX = x; pressY = y;
     dragging = false;
     skipRelease = false;
-    const bool before = listening;
     owner->select(index);
-    heardOnPress = !before && listening;
 }
 void Tile::drag(float x, float y) {
     if (!dragging && (std::fabs(x - pressX) > 6 || std::fabs(y - pressY) > 6) && !address.empty() && !owner->inSolo()) dragging = true;
@@ -1089,10 +1067,9 @@ void Tile::release(float x, float y, bool inside) {
     // the tile was just laid out again by the double-click: this release is not a click on it
     if (skipRelease) { skipRelease = false; return; }
     if (!inside) return;
-    // a click on the meter listens to the source (or stops); on the rest of the name bar, or
-    // anywhere on an empty tile, it chooses the source
-    if (!address.empty() && meterZone().contains(x, y)) { if (!heardOnPress) owner->toggleListen(index); }
-    else if (address.empty() || strip().contains(x, y)) owner->chooseSource(index, x, y);
+    // a click on the name bar (not on the meter), or anywhere on an empty tile, chooses the source
+    if (!address.empty() && meterZone().contains(x, y)) return;      // the meter: selecting was enough
+    if (address.empty() || strip().contains(x, y)) owner->chooseSource(index, x, y);
 }
 void Tile::doubleClick(float, float) {
     skipRelease = true;
@@ -1103,7 +1080,6 @@ void Tile::activate() { if (!address.empty() || solo) owner->toggleSolo(index); 
 bool Tile::key(WPARAM vk, bool, bool) {
     if (vk == VK_APPS) { owner->tileMenu(index, r.x + 24, r.y + 24); return true; }
     if (vk == VK_DOWN) { owner->chooseSource(index, r.x + 24, r.y + 24); return true; }
-    if (vk == 'M') { owner->toggleListen(index); return true; }
     return false;
 }
 

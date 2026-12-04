@@ -68,8 +68,8 @@ zone de notification, ou **FluxOMT Multiviewer** dans le menu Démarrer.
   nom). La source sélectionnée dans la mosaïque y occupe tout l'écran, en pleine qualité et sans surcouche ; sélectionner
   une autre vignette (clic, ou touches **1** à **9**) change ce qu'elle montre, sans reconnexion. **Échap**, un double-clic
   ou **Fermer la sortie** la ferment ; ouverte à la fermeture du Multiviewer, elle revient à son lancement.
-- **Écoute** : cliquez sur le vumètre d'une vignette (ou touche **M**) pour entendre sa source ; le son suit ensuite la
-  sélection : sélectionner une autre vignette fait entendre la sienne. Volume dans la barre du haut.
+- **Son** : on entend la source de la vignette sélectionnée ; en sélectionner une autre fait entendre la sienne. Le bouton
+  de la barre du haut (ou touche **M**) coupe et rétablit le son, le curseur règle le volume.
 
 Un **clic droit** sur une vignette ouvre son menu ; **Changer de source** y ouvre la liste des sources du réseau en sous-menu :
 
