@@ -14,7 +14,7 @@ Recevez-le dans vMix, OBS Studio ou le **FluxOMT Multiviewer** fourni avec.
 
 - **Écran ou caméra** : n'importe quel écran, webcam, carte d'acquisition, caméra virtuelle d'OBS ou de vMix.
 - **Image maîtrisée** : native ou de 720p à 2160p, de 24 à 60 images/s à la cadence exacte (59,94 compris). Le débit estimé de chaque qualité s'affiche avant de diffuser.
-- **Mixeur audio** : quatre pistes (deux sons du PC, deux entrées) avec vumètres, limiteur et synchronisation son/image. Le bouton **Mono** fait partir des deux côtés un micro branché sur une seule entrée d'une paire.
+- **Mixeur audio** : quatre pistes (deux sons du PC, deux entrées) avec vumètres, limiteur et synchronisation son/image. Une piste peut prendre le son d'**une seule application** (le jeu, Chrome) ou **tout sauf une** (Discord : personne ne s'entend en retour). Le bouton **Mono** fait partir des deux côtés un micro branché sur une seule entrée d'une paire.
 - **Léger** : capture et conversion sur le GPU. Sans récepteur, rien n'est encodé ni envoyé.
 - **Multiviewer** : jusqu'à 16 sources OMT en mosaïque, la source sélectionnée en grand sur un autre écran, son de la source sélectionnée.
 - **Discret** : zone de notification, lancement avec Windows, mises à jour proposées toutes seules.
@@ -73,7 +73,7 @@ double-clic la ferment ; laissée ouverte, elle revient au lancement suivant.
 | Résolution | native, 3840 × 2160, 2560 × 1440, 1920 × 1080, 1280 × 720 ; proportions conservées |
 | Images par seconde | 60, 59,94, 50, 30, 29,97, 25, 24 |
 | Qualité | Automatique (suit les récepteurs), Économique, Standard, Haute, avec le débit estimé de chacune |
-| Pistes audio | 2 sons du PC et 2 entrées ; niveau de −48 à +12 dB, coupure, **Mono** ; mix 48 kHz stéréo limité à −1 dBFS |
+| Pistes audio | 2 sons du PC (une sortie audio, **Une application** ou **Tout le son sauf** une application) et 2 entrées ; niveau de −48 à +12 dB, coupure, **Mono** ; mix 48 kHz stéréo limité à −1 dBFS |
 | Synchronisation | retarder l'image ou le son jusqu'à 500 ms, en millisecondes ou en images, en direct |
 | État du flux | images par seconde, débit total envoyé, temps d'encodage, récepteurs connectés |
 
@@ -81,6 +81,17 @@ double-clic la ferment ; laissée ouverte, elle revient au lancement suivant.
 mises à jour et carte réseau.
 
 ![Options](docs/images/options.png)
+
+### Le son d'une application
+
+Dans le menu d'une piste **Son du PC** :
+
+- **Une application** ▸ le jeu, Chrome… : on n'entend que lui dans le flux ;
+- **Tout le son sauf** ▸ Discord, par exemple : tout le PC sauf lui.
+
+Pour un spectateur en vocal avec vous, la seconde évite qu'il s'entende avec du retard dans son Multiviewer. La liste
+montre les programmes qui jouent du son ; le choix est retenu par programme et retrouvé quand on le relance
+(Windows 10 version 2004 ou plus récent).
 
 ## Réseau et sécurité
 

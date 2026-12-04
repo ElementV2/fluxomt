@@ -175,8 +175,15 @@ struct PopUp : Control {
     std::function<void(int)> activated;     // the user picked an entry
     std::function<void()> resized;          // the width changed (neighbours may need to move)
 
-    void clear() { items.clear(); data.clear(); current = -1; }
-    void add(const std::wstring& label, const std::wstring& value = L"") { items.push_back(label); data.push_back(value); }
+    // An entry may sit in a submenu (`group`, its title) and show another text once chosen
+    // (`caption`, for example "Application — Google Chrome" for "Google Chrome").
+    std::vector<std::wstring> groups, captions;
+
+    void clear() { items.clear(); data.clear(); groups.clear(); captions.clear(); current = -1; }
+    void add(const std::wstring& label, const std::wstring& value = L"", const std::wstring& group = L"", const std::wstring& caption = L"") {
+        items.push_back(label); data.push_back(value); groups.push_back(group); captions.push_back(caption);
+    }
+    std::wstring label() const;             // what the closed control shows
     int  find(const std::wstring& value) const;
     void select(int index);
     void fit();                             // recompute the width from the current label
@@ -187,7 +194,7 @@ struct PopUp : Control {
     void activate() override { openMenu(); }
     bool key(WPARAM vk, bool, bool) override;
     DWORD accRole() const override { return ROLE_SYSTEM_COMBOBOX; }
-    std::wstring accValue() const override { return current >= 0 && current < (int)items.size() ? items[current] : L""; }
+    std::wstring accValue() const override { return current >= 0 && current < (int)items.size() ? label() : L""; }
     std::wstring accAction() const override { return L"Ouvrir"; }
     bool open = false;
 private:

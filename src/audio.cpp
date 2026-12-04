@@ -18,6 +18,9 @@
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <audioclient.h>
+#include <audioclientactivationparams.h>
+#include <audiopolicy.h>
+#include <tlhelp32.h>
 #include <propidl.h>
 #include <propsys.h>
 #include <avrt.h>
@@ -27,6 +30,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 namespace {
 
@@ -129,6 +133,89 @@ struct OpenedDevice {
     std::wstring openId;
 };
 
+// ------------------------------------------------------------------ one application's sound
+
+// A strip may capture one application ("app:chrome.exe|Google Chrome": that program and the
+// processes it started, which is how Chrome and many games play their sound) or everything the PC
+// plays except one application ("appx:discord.exe|Discord": the voice chat stays out of the
+// stream, so nobody hears themselves back). The program is kept by its file name, so that it is
+// found again when it is started anew.
+bool ParseAppId(const std::wstring& id, bool& exclude, std::wstring& exe) {
+    size_t start;
+    if (id.rfind(L"app:", 0) == 0) { exclude = false; start = 4; }
+    else if (id.rfind(L"appx:", 0) == 0) { exclude = true; start = 5; }
+    else return false;
+    const size_t bar = id.find(L'|', start);
+    exe = id.substr(start, bar == std::wstring::npos ? std::wstring::npos : bar - start);
+    return !exe.empty();
+}
+
+std::wstring Lower(std::wstring s) {
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+// The running processes: parent and file name (lower case) of each.
+struct ProcessEntry { DWORD parent; std::wstring exe; };
+std::unordered_map<DWORD, ProcessEntry> ListProcesses() {
+    std::unordered_map<DWORD, ProcessEntry> out;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return out;
+    PROCESSENTRY32W pe{ sizeof(pe) };
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
+        out[pe.th32ProcessID] = { pe.th32ParentProcessID, Lower(pe.szExeFile) };
+    CloseHandle(snap);
+    return out;
+}
+
+// The process of a program to capture: the first one not started by the same program (the
+// main process; its children come with it). 0 when the program is not running.
+DWORD FindAppProcess(const std::wstring& exe) {
+    const std::wstring want = Lower(exe);
+    const auto procs = ListProcesses();
+    DWORD any = 0;
+    for (const auto& [pid, e] : procs) {
+        if (e.exe != want || pid == GetCurrentProcessId()) continue;
+        const auto parent = procs.find(e.parent);
+        if (parent == procs.end() || parent->second.exe != want) return pid;
+        if (!any) any = pid;
+    }
+    return any;
+}
+
+// Signalled by the capture clients of applications, which must have an event; nobody waits on
+// it (the strips are read on a clock), so one for all of them, for the life of the process.
+HANDLE AppCaptureEvent() {
+    static HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    return event;
+}
+
+class ActivationDone : public IActivateAudioInterfaceCompletionHandler, public IAgileObject {
+public:
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ~ActivationDone() { CloseHandle(done); }
+    STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IActivateAudioInterfaceCompletionHandler))
+            *out = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);
+        else if (iid == __uuidof(IAgileObject)) *out = static_cast<IAgileObject*>(this);
+        else { *out = nullptr; return E_NOINTERFACE; }
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&refs_); }
+    STDMETHODIMP_(ULONG) Release() override {
+        const LONG n = InterlockedDecrement(&refs_);
+        if (n == 0) delete this;
+        return (ULONG)n;
+    }
+    STDMETHODIMP ActivateCompleted(IActivateAudioInterfaceAsyncOperation*) override { SetEvent(done); return S_OK; }
+private:
+    LONG refs_ = 1;
+};
+
+struct OpenedDevice;
+bool OpenAppLoopback(DWORD pid, bool exclude, const std::wstring& id, OpenedDevice& out);
+
 // Runs on the device thread. May block.
 bool OpenDevice(IMMDeviceEnumerator* en, AudioKind kind, const std::wstring& id, OpenedDevice& out) {
     ComPtr<IMMDevice> dev;
@@ -175,6 +262,51 @@ bool OpenDevice(IMMDeviceEnumerator* en, AudioKind kind, const std::wstring& id,
     out.cap = cc;
     out.nch = channels;
     out.mask = mask;
+    return true;
+}
+
+// Windows' capture of one process tree (Windows 10 2004 and later), 48 kHz float stereo.
+bool OpenAppLoopback(DWORD pid, bool exclude, const std::wstring& id, OpenedDevice& out) {
+    AUDIOCLIENT_ACTIVATION_PARAMS ap{};
+    ap.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    ap.ProcessLoopbackParams.TargetProcessId = pid;
+    ap.ProcessLoopbackParams.ProcessLoopbackMode = exclude ? PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                                                           : PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    pv.vt = VT_BLOB;
+    pv.blob.cbSize = sizeof(ap);
+    pv.blob.pBlobData = reinterpret_cast<BYTE*>(&ap);
+    auto* handler = new ActivationDone;
+    ComPtr<IActivateAudioInterfaceAsyncOperation> op;
+    HRESULT hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &pv, handler, &op);
+    const bool done = SUCCEEDED(hr) && WaitForSingleObject(handler->done, 5000) == WAIT_OBJECT_0;
+    handler->Release();
+    if (!done) return false;
+    HRESULT activated = E_FAIL;
+    ComPtr<IUnknown> unk;
+    if (FAILED(op->GetActivateResult(&activated, &unk)) || FAILED(activated) || !unk) return false;
+    ComPtr<IAudioClient> c;
+    if (FAILED(unk.As(&c))) return false;
+    WAVEFORMATEX wf{};
+    wf.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    wf.nChannels = 2;
+    wf.nSamplesPerSec = kRate;
+    wf.wBitsPerSample = 32;
+    wf.nBlockAlign = 8;
+    wf.nAvgBytesPerSec = kRate * 8;
+    const DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+    hr = c->Initialize(AUDCLNT_SHAREMODE_SHARED, flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, kDeviceBuffer, 0, &wf, nullptr);
+    if (FAILED(hr)) hr = c->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, kDeviceBuffer, 0, &wf, nullptr);
+    if (FAILED(hr) || FAILED(c->SetEventHandle(AppCaptureEvent()))) return false;
+    ComPtr<IAudioCaptureClient> cc;
+    if (FAILED(c->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(cc.GetAddressOf())))) return false;
+    if (FAILED(c->Start())) return false;
+    out.client = c;
+    out.cap = cc;
+    out.nch = 2;
+    out.mask = 0x3;
+    out.openId = id;
     return true;
 }
 
@@ -576,6 +708,96 @@ std::wstring DefaultAudioDeviceName(AudioKind kind) {
     if (FAILED(en->GetDefaultAudioEndpoint(kind == AudioKind::Output ? eRender : eCapture, eConsole, &dev)) || !dev) return {};
     return DeviceName(dev.Get());
 }
+bool AppAudioSupported() {
+    // the capture of one process tree came with Windows 10 version 2004 (build 19041)
+    using Fn = LONG (WINAPI*)(OSVERSIONINFOW*);
+    static const bool ok = [] {
+        auto get = reinterpret_cast<Fn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+        OSVERSIONINFOW v{ sizeof(v) };
+        return get && get(&v) == 0 && (v.dwMajorVersion > 10 || (v.dwMajorVersion == 10 && v.dwBuildNumber >= 19041));
+    }();
+    return ok;
+}
+
+namespace {
+// "Google Chrome" for chrome.exe: the description in the program's file, else its name.
+std::wstring ProgramName(DWORD pid, const std::wstring& exe) {
+    std::wstring name;
+    if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t path[MAX_PATH * 2];
+        DWORD n = ARRAYSIZE(path);
+        if (QueryFullProcessImageNameW(h, 0, path, &n)) {
+            DWORD ignored = 0;
+            const DWORD size = GetFileVersionInfoSizeW(path, &ignored);
+            std::vector<BYTE> info(size);
+            struct Lang { WORD lang, page; }* langs = nullptr;
+            UINT len = 0;
+            if (size && GetFileVersionInfoW(path, 0, size, info.data()) &&
+                VerQueryValueW(info.data(), L"\\VarFileInfo\\Translation", reinterpret_cast<void**>(&langs), &len) && len >= sizeof(Lang)) {
+                wchar_t key[64];
+                swprintf_s(key, L"\\StringFileInfo\\%04x%04x\\FileDescription", langs[0].lang, langs[0].page);
+                wchar_t* text = nullptr;
+                if (VerQueryValueW(info.data(), key, reinterpret_cast<void**>(&text), &len) && text && len > 1) name = text;
+            }
+        }
+        CloseHandle(h);
+    }
+    while (!name.empty() && iswspace(name.back())) name.pop_back();
+    if (name.empty()) {
+        name = exe;
+        if (name.size() > 4 && Lower(name.substr(name.size() - 4)) == L".exe") name.resize(name.size() - 4);
+        if (!name.empty()) name[0] = (wchar_t)towupper(name[0]);
+    }
+    return name;
+}
+} // namespace
+
+std::vector<AudioAppInfo> EnumerateAudioApps() {
+    std::vector<AudioAppInfo> out;
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) return out;
+    ComPtr<IMMDeviceCollection> devices;
+    if (FAILED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices))) return out;
+    const auto procs = ListProcesses();
+    UINT count = 0;
+    devices->GetCount(&count);
+    for (UINT d = 0; d < count; d++) {
+        ComPtr<IMMDevice> dev;
+        ComPtr<IAudioSessionManager2> mgr;
+        ComPtr<IAudioSessionEnumerator> sessions;
+        if (FAILED(devices->Item(d, &dev)) ||
+            FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(mgr.GetAddressOf()))) ||
+            FAILED(mgr->GetSessionEnumerator(&sessions)))
+            continue;
+        int n = 0;
+        sessions->GetCount(&n);
+        for (int k = 0; k < n; k++) {
+            ComPtr<IAudioSessionControl> ctl;
+            ComPtr<IAudioSessionControl2> ctl2;
+            if (FAILED(sessions->GetSession(k, &ctl)) || FAILED(ctl.As(&ctl2))) continue;
+            if (ctl2->IsSystemSoundsSession() == S_OK) continue;
+            DWORD pid = 0;
+            ctl2->GetProcessId(&pid);
+            if (!pid || pid == GetCurrentProcessId()) continue;
+            auto it = procs.find(pid);
+            if (it == procs.end()) continue;                    // the session outlived its process
+            // the main process of the program (Chrome plays its sound from a child process)
+            const std::wstring exe = it->second.exe;
+            DWORD root = pid;
+            for (int up = 0; up < 32; up++) {
+                auto parent = procs.find(procs.at(root).parent);
+                if (parent == procs.end() || parent->second.exe != exe || parent->first == root) break;
+                root = parent->first;
+            }
+            bool known = false;
+            for (const auto& a : out) if (a.exe == exe) { known = true; break; }
+            if (!known) out.push_back({ exe, ProgramName(root, exe) });
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const AudioAppInfo& a, const AudioAppInfo& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0; });
+    return out;
+}
+
 
 struct AudioEngine::Impl {
     Source src[kAudioStrips];
@@ -618,6 +840,7 @@ struct AudioEngine::Impl {
             struct State {
                 std::wstring id = L"off";
                 std::wstring openId;
+                DWORD   pid = 0;                // application strips: the process being captured
                 bool    opened = false;
                 int     failures = 0;
                 int64_t nextAttempt = 0;
@@ -664,7 +887,7 @@ struct AudioEngine::Impl {
                     }
                     if (want[i] != t.id) {
                         t.id = want[i];
-                        t.opened = false; t.failures = 0; t.nextAttempt = 0;
+                        t.opened = false; t.failures = 0; t.nextAttempt = 0; t.pid = 0;
                         std::lock_guard<std::mutex> lock(devMx);
                         if (s.hasPending) trash.push_back(std::move(s.pending));
                         s.pending = OpenedDevice();
@@ -673,6 +896,44 @@ struct AudioEngine::Impl {
                     }
                     if (t.id == L"off") continue;
                     any = true;
+                    // the device thread prepares, the mix thread adopts (or drops) at its next block
+                    auto handOver = [&](OpenedDevice& od) {
+                        std::lock_guard<std::mutex> lock(devMx);
+                        if (s.hasPending) trash.push_back(std::move(s.pending));
+                        s.pending = std::move(od);
+                        s.hasPending = true;
+                        s.pendingClose = false;
+                    };
+                    bool exclude = false;
+                    std::wstring exe;
+                    if (ParseAppId(t.id, exclude, exe)) {
+                        // An application: started, quit or started again since the last look?
+                        const DWORD pid = FindAppProcess(exe);
+                        if (t.opened && pid != t.pid) { t.opened = false; t.failures = 0; t.nextAttempt = 0; }
+                        if (t.opened || now < t.nextAttempt) continue;
+                        OpenedDevice od;
+                        bool ok = false;
+                        if (pid) ok = OpenAppLoopback(pid, exclude, t.id, od);
+                        else if (exclude) ok = OpenDevice(en.Get(), AudioKind::Output, L"", od);   // nothing to leave out: all the sound
+                        if (ok) {
+                            t.pid = pid;
+                            t.opened = true;
+                            handOver(od);
+                        } else if (!pid) {
+                            // not running: silence until it starts (looked for every second)
+                            if (t.pid) {
+                                std::lock_guard<std::mutex> lock(devMx);
+                                if (s.hasPending) trash.push_back(std::move(s.pending));
+                                s.pending = OpenedDevice();
+                                s.hasPending = false;
+                                s.pendingClose = true;
+                            }
+                            t.pid = 0;
+                        } else {
+                            backOff(t, now);
+                        }
+                        continue;
+                    }
                     if (t.opened && t.id.empty()) {
                         // follow the Windows default device when the user switches it
                         ComPtr<IMMDevice> def;

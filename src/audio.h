@@ -17,6 +17,16 @@ struct AudioDeviceInfo {
 std::vector<AudioDeviceInfo> EnumerateAudioDevices(AudioKind kind);
 std::wstring DefaultAudioDeviceName(AudioKind kind);
 
+// The programs that have sound on a playback device (sound playing now or recently), by name;
+// for strips that capture one application ("app:<exe>|<name>") or everything but one
+// ("appx:<exe>|<name>"). Needs Windows 10 version 2004 or later (AppAudioSupported).
+struct AudioAppInfo {
+    std::wstring exe;       // lower case, "chrome.exe"
+    std::wstring name;      // "Google Chrome"
+};
+std::vector<AudioAppInfo> EnumerateAudioApps();
+bool AppAudioSupported();
+
 class AudioEngine {
 public:
     AudioEngine();

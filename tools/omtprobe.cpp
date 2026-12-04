@@ -74,6 +74,7 @@ int main(int argc, char** argv) {
     std::vector<Event> flashes, beeps;
     double prevLuma = -1, lastFlash = -1e9, lastBeep = -1e9;
     bool toneOn = false;
+    double toneMax = 0; long toneLoud = 0, toneBlocks = 0;     // 3150 Hz content: loudest 2.5 ms, blocks above -30 dBFS
     double toneFloor = 0.0;
     int distinct = 0;
     const int dumpAt = argc > 4 ? atoi(argv[4]) : 30;      // which frame to save
@@ -139,6 +140,7 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < block; i++) { const double s0 = s[b0 + i] + coeff * s1 - s2; s2 = s1; s1 = s0; }
                     const double amp = 2.0 * std::sqrt(std::max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2)) / block;
                     const double ts = f->Timestamp / 10000.0 + b0 * 1000.0 / f->SampleRate;
+                    toneMax = std::max(toneMax, amp); toneBlocks++; if (amp > 0.0316) toneLoud++;
                     // relative to the background (music may already contain some 3 kHz)
                     if (!toneOn && amp > 0.02 && amp > toneFloor * 6.0 && ts - lastBeep > 1000.0) {
                         beeps.push_back({ ts, arrMs + b0 * 1000.0 / f->SampleRate });
@@ -178,6 +180,7 @@ int main(int argc, char** argv) {
         printf("peak: %.1f dBFS   rms: %.1f dBFS\n", aPeak > 0 ? 20 * log10(aPeak) : -999.0,
                aSq > 0 ? 10 * log10(aSq / aSamples) : -999.0);
         printf("audio duration received: %.3f s over %.3f s\n", (double)aSamples / ch / sr, elapsed);
+        printf("3150 Hz: loudest %.1f dBFS, %ld of %ld blocks above -30 dBFS\n", toneMax > 0 ? 20 * log10(toneMax) : -999.0, toneLoud, toneBlocks);
     }
     if (firstVTs >= 0 && firstATs >= 0) printf("first timestamps: video %.1f ms, audio %.1f ms\n", firstVTs / 10000.0, firstATs / 10000.0);
     if (!flashes.empty() || !beeps.empty()) {

@@ -851,9 +851,12 @@ void PopUp::select(int index) {
     fit();
     if (view) view->repaint();      // the control changes width: neighbours move too
 }
+std::wstring PopUp::label() const {
+    if (current < 0 || current >= (int)items.size()) return L"—";
+    return current < (int)captions.size() && !captions[current].empty() ? captions[current] : items[current];
+}
 void PopUp::fit() {
-    const std::wstring label = current >= 0 && current < (int)items.size() ? items[current] : L"—";
-    const float w = std::min(TextWidth(label, Font{}), maxText) + 34.0f;
+    const float w = std::min(TextWidth(label(), Font{}), maxText) + 34.0f;
     const bool moved = std::fabs(w - r.w) > 0.5f;
     r.x = right - w;
     r.w = w;
@@ -862,8 +865,7 @@ void PopUp::fit() {
 }
 void PopUp::paint(Canvas& c) {
     if (enabled && (hovered || open)) c.fillRound(r, 6, T.hover);
-    const std::wstring label = current >= 0 && current < (int)items.size() ? items[current] : L"—";
-    c.text(label, { r.x + 8, r.y, r.w - 32, r.h }, Font{}, enabled ? T.text : T.tertiary, Align::Right);
+    c.text(label(), { r.x + 8, r.y, r.w - 32, r.h }, Font{}, enabled ? T.text : T.tertiary, Align::Right);
     const float cx = r.right() - 13.0f, cy = r.cy();
     const Color ink = enabled ? T.secondary : T.tertiary;
     const D2D1_POINT_2F up[3] = { { cx - 3.2f, cy - 2.2f }, { cx, cy - 5.2f }, { cx + 3.2f, cy - 2.2f } };
@@ -871,14 +873,43 @@ void PopUp::paint(Canvas& c) {
     c.polyline(up, 3, ink, 1.4f);
     c.polyline(down, 3, ink, 1.4f);
 }
+namespace {
+void OpenMenu(View* owner, const Rect& anchor, bool atPoint, const std::vector<MenuEntry>& entries, int current,
+              std::function<void(int)> chosen, std::function<void()> closed);
+}
 void PopUp::openMenu() {
     if (refresh) refresh();
     if (items.empty() || !view) return;
     open = true;
     repaint();
-    ShowMenu(view, r, items, current,
-             [this](int i) { select(i); if (activated) activated(i); if (view) view->notifyFocus(); },
-             [this] { open = false; repaint(); });
+    auto chosen = [this](int i) { select(i); if (activated) activated(i); if (view) view->notifyFocus(); };
+    auto closed = [this] { open = false; repaint(); };
+    bool grouped = false;
+    for (const auto& g : groups) if (!g.empty()) { grouped = true; break; }
+    if (!grouped) { ShowMenu(view, r, items, current, chosen, closed); return; }
+    // entries in submenus: the plain ones first, then a separator and one submenu per group
+    std::vector<MenuEntry> entries;
+    std::vector<std::wstring> order;
+    for (size_t i = 0; i < items.size(); i++) {
+        const std::wstring g = i < groups.size() ? groups[i] : L"";
+        MenuEntry e{ items[i], (int)i == current };
+        e.id = (int)i;
+        if (g.empty()) { entries.push_back(std::move(e)); continue; }
+        if (std::find(order.begin(), order.end(), g) == order.end()) order.push_back(g);
+    }
+    if (!order.empty()) entries.push_back({ L"", false, true, true });
+    for (const auto& g : order) {
+        MenuEntry sub{ g };
+        for (size_t i = 0; i < items.size(); i++) {
+            if (i >= groups.size() || groups[i] != g) continue;
+            MenuEntry e{ items[i], (int)i == current };
+            e.id = (int)i;
+            sub.checked = sub.checked || (int)i == current;
+            sub.children.push_back(std::move(e));
+        }
+        entries.push_back(std::move(sub));
+    }
+    OpenMenu(view, r, false, entries, -1, chosen, closed);
 }
 bool PopUp::key(WPARAM vk, bool, bool) {
     if (vk == VK_DOWN || vk == VK_UP) { openMenu(); return true; }

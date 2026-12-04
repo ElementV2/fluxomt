@@ -235,6 +235,7 @@ public:
         std::vector<CameraInfo> cameras;
         std::vector<AudioDeviceInfo> audio[2];      // [AudioKind]
         std::wstring defaultName[2];
+        std::vector<AudioAppInfo> apps;             // programs with sound, for the "Son du PC" strips
     };
 
     void Start(HWND notify) {
@@ -269,6 +270,7 @@ private:
             s.audio[k] = EnumerateAudioDevices((AudioKind)k);
             s.defaultName[k] = DefaultAudioDeviceName((AudioKind)k);
         }
+        if (AppAudioSupported()) s.apps = EnumerateAudioApps();
     }
     static bool Same(const Snapshot& a, const Snapshot& b) {
         auto sameDisplays = a.displays.size() == b.displays.size() &&
@@ -283,7 +285,10 @@ private:
                 std::equal(a.audio[k].begin(), a.audio[k].end(), b.audio[k].begin(),
                            [](const AudioDeviceInfo& x, const AudioDeviceInfo& y) { return x.id == y.id && x.name == y.name; });
         }
-        return sameDisplays && sameCams && sameAudio;
+        const bool sameApps = a.apps.size() == b.apps.size() &&
+            std::equal(a.apps.begin(), a.apps.end(), b.apps.begin(),
+                       [](const AudioAppInfo& x, const AudioAppInfo& y) { return x.exe == y.exe && x.name == y.name; });
+        return sameDisplays && sameCams && sameAudio && sameApps;
     }
     void Loop() {
         SetThreadDescription(GetCurrentThread(), L"FluxOMT device lists");
@@ -1079,7 +1084,31 @@ private:
         const std::wstring& def = snap.defaultName[kind];
         st.device->add(def.empty() ? L"Par défaut" : L"Par défaut — " + def, L"");
         for (const auto& d : snap.audio[kind]) st.device->add(d.name, d.id);
+        // The sound of one program, or of everything but one (the voice chat, so that nobody hears
+        // themselves back): the programs that have sound, in two submenus.
+        static const wchar_t* const kAppGroup = L"Une application";
+        static const wchar_t* const kAllButGroup = L"Tout le son sauf";
+        const bool apps = StripKind(i) == AudioKind::Output && AppAudioSupported();
+        if (apps) {
+            for (const auto& a : snap.apps) st.device->add(a.name, L"app:" + a.exe + L"|" + a.name, kAppGroup, L"Application — " + a.name);
+            for (const auto& a : snap.apps) st.device->add(a.name, L"appx:" + a.exe + L"|" + a.name, kAllButGroup, L"Tout sauf — " + a.name);
+        }
         int sel = st.device->find(st.devId);
+        const bool app = st.devId.rfind(L"app:", 0) == 0, allBut = st.devId.rfind(L"appx:", 0) == 0;
+        if (sel < 0 && (app || allBut)) {
+            // the same program under another description (updated): found by its file name
+            const std::wstring key = st.devId.substr(0, st.devId.find(L'|'));
+            for (size_t k = 0; k < st.device->data.size() && sel < 0; k++)
+                if (st.device->data[k].substr(0, st.device->data[k].find(L'|')) == key) sel = (int)k;
+            if (sel < 0) {
+                // chosen earlier, silent or not running now: kept, it is captured as soon as it plays
+                const size_t bar = st.devId.find(L'|');
+                const std::wstring name = bar == std::wstring::npos ? st.devId.substr(app ? 4 : 5) : st.devId.substr(bar + 1);
+                st.device->add(name + L" (pas de son)", st.devId, apps ? (app ? kAppGroup : kAllButGroup) : L"",
+                               (app ? L"Application — " : L"Tout sauf — ") + name);
+                sel = (int)st.device->items.size() - 1;
+            }
+        }
         if (sel < 0) {
             st.device->add(L"Périphérique déconnecté", st.devId);
             sel = (int)st.device->items.size() - 1;
