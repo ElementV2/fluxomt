@@ -505,6 +505,53 @@ struct MonoToggle : ui::Control {
     std::wstring accAction() const override { return L"Basculer"; }
 };
 
+// The delay of one audio strip: a small clock and "0 ms", filled when the strip is held back.
+// A click lists the values.
+struct DelayPill : ui::Control {
+    int ms = 0;
+    std::function<void(int)> changed;
+    static constexpr float kWidth = 64.0f, kHeight = 18.0f;
+    bool interactive() const override { return true; }
+    bool focusable() const override { return true; }
+    float focusRadius() const override { return kHeight / 2; }
+    void paint(ui::Canvas& c) override {
+        const float radius = r.h / 2;
+        const bool on = ms > 0;
+        if (on) c.fillRound(r, radius, enabled ? ui::T.accent : ui::T.hover);
+        else {
+            if (hovered || pressed) c.fillRound(r, radius, ui::T.hover);
+            c.strokeRound(r, radius, ui::T.separator, 1.0f);
+        }
+        const ui::Color ink = on ? (enabled ? ui::Rgb(255, 255, 255) : ui::T.secondary) : (enabled ? ui::T.secondary : ui::T.tertiary);
+        // a clock: the strip waits
+        const float cx = r.x + 11.0f, cy = r.cy();
+        c.strokeRound({ cx - 4.2f, cy - 4.2f, 8.4f, 8.4f }, 4.2f, ink, 1.1f);
+        const D2D1_POINT_2F hands[3] = { { cx, cy - 2.6f }, { cx, cy }, { cx + 2.0f, cy + 1.0f } };
+        c.polyline(hands, 3, ink, 1.1f);
+        c.text(std::to_wstring(ms) + L" ms", { r.x + 18.0f, r.y, r.w - 22.0f, r.h }, ui::Font{ 11.0f, ui::Weight::Medium }, ink, ui::Align::Center);
+    }
+    void release(float, float, bool inside) override { if (inside) activate(); }
+    void activate() override {
+        if (!enabled || !view) return;
+        static const int kValues[] = { 0, 10, 20, 30, 40, 50, 60, 80, 100, 120, 150, 200, 250, 300, 400, 500 };
+        std::vector<ui::MenuEntry> entries;
+        for (int v : kValues) {
+            ui::MenuEntry e{ v ? std::to_wstring(v) + L" ms" : L"Aucun retard", v == ms };
+            e.id = v;
+            entries.push_back(std::move(e));
+        }
+        ui::ShowMenuAt(view, r.x, r.bottom() + 2, entries, [this](int v) {
+            if (v == ms) return;
+            ms = v;
+            repaint();
+            if (changed) changed(v);
+        });
+    }
+    DWORD accRole() const override { return ROLE_SYSTEM_BUTTONMENU; }
+    std::wstring accValue() const override { return ms ? std::to_wstring(ms) + L" ms" : L"aucun retard"; }
+    std::wstring accAction() const override { return L"Ouvrir"; }
+};
+
 class MainView : public ui::View {
 public:
     MainView(bool startRequested, bool showInCapture)
@@ -697,6 +744,7 @@ private:
         ui::PopUp*      device = nullptr;
         ui::MuteButton* mute = nullptr;
         MonoToggle*     mono = nullptr;
+        DelayPill*      delay = nullptr;
         Meter*          meter = nullptr;
         ui::Slider*     fader = nullptr;
         ui::Label*      db = nullptr;
@@ -799,7 +847,8 @@ private:
         mixer->separators.push_back(kTop + kStrip * kAudioStrips + 40);
         mixer->separators.push_back(kTop + kStrip * kAudioStrips + 80);
         const float stripRight = kRight + kRightW - 10.0f;
-        const float levelX = kRight + 14 + 30 + 10, levelW = stripRight - 58 - 10 - levelX;
+        // the meter and fader leave room, at their right, for the strip's delay
+        const float levelX = kRight + 14 + 30 + 10, levelW = stripRight - 58 - 10 - levelX - DelayPill::kWidth - 10;
         for (int i = 0; i < kAudioStrips; i++) {
             Strip& s = strip_[i];
             const float top = kTop + kStrip * i;
@@ -843,6 +892,12 @@ private:
             };
             s.fader->released = [this] { saveSoon(); };
             s.db = label(L"", { stripRight - 58, top + 36, 58, 33 }, Font{ 12.0f, Weight::Regular, true }, true, ui::Align::Right);
+            // its own delay: the PC's sound waits for a late microphone (Bluetooth, processed),
+            // without moving the rest
+            s.delay = add(new DelayPill);
+            s.delay->r = { levelX + levelW + 10, top + 44, DelayPill::kWidth, DelayPill::kHeight };
+            s.delay->accName = name + L", retard";
+            s.delay->changed = [this, i](int ms) { audio_.SetStripDelay(i, ms); saveSettings(); };
         }
         {
             const float top = kTop + kStrip * kAudioStrips;
@@ -1010,6 +1065,8 @@ private:
             audio_.SetMuted(i, muted);
             st.mono->on = IniInt(L"audio", L"mono" + n, 0) != 0;
             audio_.SetMono(i, st.mono->on);
+            st.delay->ms = std::clamp(IniInt(L"audio", L"delay" + n, 0), 0, kMaxSyncMs);
+            audio_.SetStripDelay(i, st.delay->ms);
             updateStripState(i);
         }
         // synchronisation; the former "delay" setting (sound only, in ms) is taken over
@@ -1047,6 +1104,7 @@ private:
             IniSet(L"audio", L"gain" + n, std::to_wstring((int)std::lround(FaderToDb(st.fader->value) * 10.0f)));
             IniSet(L"audio", L"mute" + n, st.mute->on ? L"1" : L"0");
             IniSet(L"audio", L"mono" + n, st.mono->on ? L"1" : L"0");
+            IniSet(L"audio", L"delay" + n, std::to_wstring(st.delay->ms));
         }
         IniSet(L"audio", L"syncSide", std::to_wstring(syncDir_->current));
         IniSet(L"audio", L"syncUnit", std::to_wstring(syncUnit_->current));
@@ -1165,6 +1223,7 @@ private:
         st.name->enabled = enabled;
         st.mute->enabled = enabled;
         st.mono->enabled = enabled;
+        st.delay->enabled = enabled;
         st.fader->enabled = enabled;
         st.db->enabled = enabled;
         st.meter->active = enabled && !st.mute->on;

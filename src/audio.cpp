@@ -320,6 +320,7 @@ struct Source {
     std::atomic<float> gain{ 1.0f };
     std::atomic<bool>  muted{ false };
     std::atomic<bool>  mono{ false };
+    std::atomic<int>   delayFrames{ 0 };        // this strip held back against the others (a late microphone's partners)
     std::atomic<float> peakL{ 0.0f }, peakR{ 0.0f };
     std::atomic<bool>  open{ false };
     std::atomic<bool>  lost{ false };       // set by the mix thread when the device stopped answering
@@ -1068,7 +1069,7 @@ struct AudioEngine::Impl {
                     SetEvent(deviceWake);
                     continue;
                 }
-                if (resync) s.Resync(baseTarget);
+                if (resync) s.Resync(baseTarget + s.delayFrames.load(std::memory_order_relaxed));
             }
             resync = false;
 
@@ -1082,7 +1083,9 @@ struct AudioEngine::Impl {
                     if (!s.client) continue;
                     const float g1 = s.gain.load(std::memory_order_relaxed);
                     const float m1 = s.muted.load(std::memory_order_relaxed) ? 0.0f : 1.0f;
-                    if (!s.Produce(tmp, baseTarget, catchingUp, n + b)) { s.faderCur = g1; s.mixCur = m1; continue; }
+                    // a strip with its own delay simply keeps that much more sound buffered
+                    const double target = baseTarget + s.delayFrames.load(std::memory_order_relaxed);
+                    if (!s.Produce(tmp, target, catchingUp, n + b)) { s.faderCur = g1; s.mixCur = m1; continue; }
                     if (s.mono.load(std::memory_order_relaxed)) s.MakeMono(tmp, kBlock);
                     const float g0 = s.faderCur, m0 = s.mixCur;
                     float pl = 0.0f, pr = 0.0f;
@@ -1216,6 +1219,9 @@ void AudioEngine::SetGain(int strip, float linear) {
 }
 void AudioEngine::SetMuted(int strip, bool muted) {
     if (d_ && strip >= 0 && strip < kAudioStrips) d_->src[strip].muted = muted;
+}
+void AudioEngine::SetStripDelay(int strip, int ms) {
+    if (d_ && strip >= 0 && strip < kAudioStrips) d_->src[strip].delayFrames = std::clamp(ms * kRate / 1000, 0, kMaxDelay);
 }
 void AudioEngine::SetMono(int strip, bool mono) {
     if (d_ && strip >= 0 && strip < kAudioStrips) d_->src[strip].mono = mono;

@@ -40,6 +40,9 @@ public:
     void SetMuted(int strip, bool muted);
     // Both sides get the same signal: for a microphone on one input of a stereo pair.
     void SetMono(int strip, bool mono);
+    // Holds one strip back against the others, up to 500 ms: the PC's sound waits for a microphone
+    // that arrives late, or the other way round. Can change while live (with fades).
+    void SetStripDelay(int strip, int ms);
     // Delays the whole mix (and its timestamps) by `ms`, to line the sound up with a picture that
     // reaches the screen later than it reaches the speakers' tap (Bluetooth output, slow source).
     void SetDelay(int ms);
