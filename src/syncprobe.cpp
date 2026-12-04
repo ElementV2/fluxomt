@@ -255,24 +255,29 @@ SyncResult PairEvents(const std::vector<int64_t>& pictures, const std::vector<in
 SyncPlan PlanSync(const SyncState& s) {
     SyncPlan p;
     p.picture = s.picture;
-    p.overlay = s.overlay;
     for (int i = 0; i < kProbeStrips; i++) { p.strip[i] = s.strip[i]; p.why[i] = s.enabled[i] ? StripPlan::NotMeasured : StripPlan::Off; }
-    const bool usePc = s.havePc && s.pcStrip >= 0, useMic = s.haveMic && s.micStrip >= 0;
-    if (!usePc && !useMic) return p;
-    p.fine = (!usePc || std::fabs(s.pc) <= 15) && (!useMic || std::fabs(s.mic) <= 15) && (!s.haveOverlay || std::fabs(s.overlayVsScreen) <= 15);
+    const bool usePc = s.havePc && s.pcStrip >= 0;
+    bool useMic[kProbeStrips] = {}, anyMic = false;
+    for (int i = 0; i < kProbeStrips; i++) { useMic[i] = s.haveMic[i] && s.enabled[i] && !s.pcSound[i]; anyMic = anyMic || useMic[i]; }
+    if (!usePc && !anyMic) return p;
+    p.fine = !usePc || std::fabs(s.pc) <= 15;
+    for (int i = 0; i < kProbeStrips; i++) p.fine = p.fine && (!useMic[i] || std::fabs(s.mic[i]) <= 15);
     if (p.fine) return p;
     // lateness of each against the picture as captured, the current delays taken out
     const double Lp = usePc ? s.pc - s.strip[s.pcStrip] + s.picture : 0;
-    const double Lc = s.haveOverlay ? s.overlayVsScreen - s.overlay : 0;
-    const double Lm = useMic ? s.mic - s.strip[s.micStrip] + s.picture + (s.overlayCamera ? s.overlay : 0) : 0;
-    const int ov = s.overlayCamera ? (s.haveOverlay ? (int)std::lround(std::max(0.0, -Lc)) : s.overlay) : 0;
+    double Lm[kProbeStrips] = {};
+    for (int i = 0; i < kProbeStrips; i++)
+        if (useMic[i]) Lm[i] = s.mic[i] - s.strip[i] + s.picture + (s.overlayCamera ? s.overlay : 0);
+    const int ov = s.overlayCamera ? s.overlay : 0;      // the camera's own delay stays as it is
+    // the picture waits for the latest of them
     double S = 0;
     if (usePc) S = std::max(S, Lp);
-    if (useMic) S = std::max(S, Lm - ov);
+    for (int i = 0; i < kProbeStrips; i++)
+        if (useMic[i]) S = std::max(S, Lm[i] - ov);
     p.picture = std::clamp((int)std::lround(S), 0, 500);
-    p.overlay = std::clamp(ov, 0, 500);
     if (usePc) { p.strip[s.pcStrip] = std::clamp((int)std::lround(p.picture - Lp), 0, 500); p.why[s.pcStrip] = StripPlan::Measured; }
-    if (useMic) { p.strip[s.micStrip] = std::clamp((int)std::lround(ov + p.picture - Lm), 0, 500); p.why[s.micStrip] = StripPlan::Measured; }
+    for (int i = 0; i < kProbeStrips; i++)
+        if (useMic[i]) { p.strip[i] = std::clamp((int)std::lround(ov + p.picture - Lm[i]), 0, 500); p.why[i] = StripPlan::Measured; }
     for (int i = 0; i < kProbeStrips; i++) {
         if (!s.enabled[i] || p.why[i] == StripPlan::Measured) continue;
         if (s.pcSound[i] && usePc) { p.strip[i] = p.strip[s.pcStrip]; p.why[i] = StripPlan::SamePath; continue; }

@@ -90,7 +90,7 @@ mises à jour et carte réseau.
 qui est réellement envoyé, puis propose les réglages qui les remettent ensemble (**Appliquer**) :
 
 - **Écran et son du PC** : une mire clignote et bipe 10 fois sur l'écran diffusé ;
-- **Caméra et micro** : vous tapez 8 fois dans vos mains face à la caméra, en les gardant jointes un instant après chaque clap ; ou la caméra filme la mire.
+- **Caméra et micros** : vous tapez 8 fois dans vos mains face à la caméra, en les gardant jointes un instant après chaque clap. Tous les micros actifs sont mesurés en même temps, et chacun reçoit son propre retard.
 
 Ce qui arrive en avance attend ce qui arrive en retard (l'image, chaque piste, la caméra incrustée) ; sous 15 ms
 d'écart, rien n'est changé. Une nouvelle mesure après **Appliquer** doit trouver « synchro ».

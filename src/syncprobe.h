@@ -74,18 +74,22 @@ struct SyncState {
     bool enabled[kProbeStrips] = {};    // strips not off
     bool pcSound[kProbeStrips] = {};    // strips capturing the PC's sound (the others: inputs)
     bool overlayCamera = false;         // a camera laid over the screen (else the camera, if any, is the source)
-    int pcStrip = -1, micStrip = -1;    // the strips measured
-    bool havePc = false, haveMic = false, haveOverlay = false;
-    double pc = 0, mic = 0, overlayVsScreen = 0;    // ms: PC sound after the screen, microphone after the camera, camera after the screen
+    int pcStrip = -1;                   // the "Son du PC" strip measured
+    bool havePc = false;
+    double pc = 0;                      // ms: the PC's sound after the screen
+    bool haveMic[kProbeStrips] = {};    // the microphones measured against the camera (one measurement hears them all)
+    double mic[kProbeStrips] = {};      // ms: each of them after the camera
 };
 enum class StripPlan { Off, Measured, SamePath, NotMeasured };
 struct SyncPlan {
     bool fine = false;                  // everything measured within 15 ms: nothing to change
-    int picture = 0, overlay = 0, strip[kProbeStrips] = {};
+    int picture = 0, strip[kProbeStrips] = {};
     StripPlan why[kProbeStrips] = {};
 };
-// What is early waits for what is late; nothing is ever moved earlier. A strip that is off is
-// left alone; another "Son du PC" strip takes the delay measured for the first (the same capture,
-// the same lateness); any other strip in use that was not measured moves with the picture, so
-// that it keeps its sync (a microphone not measured is reported, to be measured).
+// What is early waits for what is late; nothing is ever moved earlier: the picture waits for
+// the latest of what was measured, and each microphone measured gets its own delay, so that
+// they all arrive together. A strip that is off is left alone; another "Son du PC" strip takes
+// the delay measured for the first (the same capture, the same lateness); any other strip in use
+// that was not measured moves with the picture, so that it keeps its sync (a microphone not
+// measured is reported, to be measured).
 SyncPlan PlanSync(const SyncState& s);
