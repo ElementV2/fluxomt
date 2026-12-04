@@ -285,7 +285,7 @@ struct Renderer::Impl {
             Text(L"Sélectionnez une source dans le Multiviewer", fmtStatus.Get(), { r.left, cy - 11 * s, r.right, cy + 11 * s }, White(0.55f));
         } else if (!tv.rx) {
             Text(L"Aucune source", fmtStatus.Get(), { r.left, cy - 22 * s, r.right, cy }, White(0.75f));
-            Text(L"Cliquez pour en choisir une", fmtHint.Get(), { r.left, cy + 2 * s, r.right, cy + 22 * s }, White(0.55f));
+            Text(L"Clic droit pour en choisir une", fmtHint.Get(), { r.left, cy + 2 * s, r.right, cy + 22 * s }, White(0.55f));
         } else if (!live) {
             Text(info.state == ReceiverInfo::NoSignal ? L"Pas de signal" : L"Connexion…", fmtStatus.Get(),
                  { r.left, cy - 11 * s, r.right, cy + 11 * s }, White(0.75f));

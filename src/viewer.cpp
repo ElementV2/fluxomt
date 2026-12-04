@@ -39,7 +39,6 @@ constexpr UINT kMsgCloseOutput = WM_APP + 13; // the output on another screen as
 constexpr UINT_PTR kSaveTimer = 1, kCursorTimer = 2, kInfoTimer = 3;
 constexpr int kMaxTiles = 16;
 constexpr int kMaxAutoFull = 4;              // "Auto" never puts more tiles than this in full quality
-constexpr float kStrip = 28.0f;              // name bar at the bottom of a tile
 const wchar_t* const kCanvasClass = L"FluxOMTMultiviewerCanvas";
 
 // ------------------------------------------------------------------ helpers
@@ -378,8 +377,6 @@ struct Tile : ui::Control {
     bool skipRelease = false;       // the release that ends a double-click
     float pressX = 0, pressY = 0;
 
-    Rect strip() const { return { r.x, r.bottom() - kStrip, r.w, kStrip }; }
-    Rect meterZone() const { return { r.right() - 76, r.bottom() - kStrip, 76, kStrip }; }     // meter and speaker
     std::wstring name() const {
         if (address.empty()) return L"";
         std::wstring n, h;
@@ -573,10 +570,10 @@ public:
         else return;
         scheduleSave();
     }
-    // The list of sources, at (x, y): for an empty tile, or a click on the name of a tile.
+    // The list of sources, at (x, y): the right click on an empty tile. Neither this nor the menu
+    // of a tile selects it: changing something on a tile must not change what is shown and heard.
     void chooseSource(int index, float x, float y) {
         Tile* t = tiles_[index];
-        select(index);
         std::vector<ui::MenuEntry> entries = sourceEntries(t);
         if (!t->address.empty()) {
             entries.push_back({ L"", false, true, true });
@@ -591,7 +588,6 @@ public:
     // Right click on a tile: what can be done with its source.
     void tileMenu(int index, float x, float y) {
         Tile* t = tiles_[index];
-        select(index);
         if (t->address.empty()) { chooseSource(index, x, y); return; }
         std::vector<ui::MenuEntry> m;
         m.push_back({ t->solo ? L"Revenir à la mosaïque" : L"Afficher seule" });
@@ -1056,20 +1052,17 @@ void Tile::press(float x, float y) {
     pressX = x; pressY = y;
     dragging = false;
     skipRelease = false;
-    owner->select(index);
+    if (!address.empty()) owner->select(index);      // an empty tile has nothing to show or to hear
 }
 void Tile::drag(float x, float y) {
     if (!dragging && (std::fabs(x - pressX) > 6 || std::fabs(y - pressY) > 6) && !address.empty() && !owner->inSolo()) dragging = true;
     if (dragging) owner->dragOver(index, x, y);
 }
-void Tile::release(float x, float y, bool inside) {
+void Tile::release(float x, float y, bool) {
     if (dragging) { dragging = false; owner->dropOn(index, x, y); return; }
     // the tile was just laid out again by the double-click: this release is not a click on it
     if (skipRelease) { skipRelease = false; return; }
-    if (!inside) return;
-    // a click on the name bar (not on the meter), or anywhere on an empty tile, chooses the source
-    if (!address.empty() && meterZone().contains(x, y)) return;      // the meter: selecting was enough
-    if (address.empty() || strip().contains(x, y)) owner->chooseSource(index, x, y);
+    // a click only selects: the source is chosen with a right click (or the keyboard)
 }
 void Tile::doubleClick(float, float) {
     skipRelease = true;
