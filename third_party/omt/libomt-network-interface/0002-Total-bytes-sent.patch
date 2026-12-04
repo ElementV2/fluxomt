@@ -1,0 +1,90 @@
+From 0a0525cb531e2e8b68155184bc6039b71324de11 Mon Sep 17 00:00:00 2001
+From: FluxOMT <fluxomt@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 18:48:32 +0100
+Subject: [PATCH] Video statistics: bytes sent to all receivers together
+
+---
+ src/OMTSend.cs | 44 +++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/src/OMTSend.cs b/src/OMTSend.cs
+index 9a9d99a..c9cd9bc 100644
+--- a/src/OMTSend.cs
++++ b/src/OMTSend.cs
+@@ -41,6 +41,7 @@ namespace libomtnet
+         private readonly OMTAddress address;
+         private Socket listener;
+         private OMTChannel[] channels = { };
++        private long closedVideoBytes;      // sent to video receivers that have since disconnected
+         private object channelsLock = new object();
+         private OMTDiscovery discovery;
+         private OMTDiscoveryServer discoveryServer;
+@@ -124,22 +125,47 @@ namespace libomtnet
+             this.address.AddAddress(IPAddress.Loopback);
+             this.discovery.RegisterAddress(address);        }
+ 
++        /// <summary>
++        /// The statistics of the first connected video receiver, except BytesSent and
++        /// BytesSentSinceLast: those are for all receivers together (each receiver gets its own copy
++        /// of the data, a preview receiver much less), BytesSent including the receivers that have
++        /// disconnected, so that it only ever grows.
++        /// </summary>
+         public override OMTStatistics GetVideoStatistics()
+         {
+-            OMTChannel[] ch = channels;
+-            if (ch != null)
++            lock (channelsLock)
+             {
+-                foreach (OMTChannel c in ch)
++                OMTChannel[] ch = channels;
++                OMTStatistics first = new OMTStatistics();
++                bool found = false;
++                long total = closedVideoBytes, sinceLast = 0;
++                if (ch != null)
+                 {
+-                    if (c.IsVideo() && c.Connected)
++                    foreach (OMTChannel c in ch)
+                     {
++                        if (!c.IsVideo()) continue;
+                         OMTStatistics s = c.GetStatistics();
+-                        UpdateCodecTimerStatistics(ref s);
+-                        return s;
++                        total += s.BytesSent;
++                        sinceLast += s.BytesSentSinceLast;
++                        if (!found && c.Connected)
++                        {
++                            first = s;
++                            found = true;
++                        }
+                     }
+                 }
++                if (found)
++                {
++                    UpdateCodecTimerStatistics(ref first);
++                }
++                else
++                {
++                    first = base.GetVideoStatistics();
++                }
++                first.BytesSent = total;
++                first.BytesSentSinceLast = sinceLast;
++                return first;
+             }
+-            return base.GetVideoStatistics();
+         }
+ 
+         public override OMTStatistics GetAudioStatistics()
+@@ -449,6 +475,10 @@ namespace libomtnet
+                     {
+                         list.Remove(channel);
+                         channels = list.ToArray();
++                        if (channel.IsVideo())
++                        {
++                            closedVideoBytes += channel.GetStatistics().BytesSent;
++                        }
+                         channel.Changed -= Channel_Changed;
+                         channel.Dispose();
+                         OMTLogging.Write("RemoveConnection", "OMTSend.RemoveChannel");
+-- 
+2.47.1.windows.2
+

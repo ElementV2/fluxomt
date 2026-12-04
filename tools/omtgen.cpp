@@ -84,6 +84,17 @@ static void Source(int index, int w, int h, int fps, int64_t origin) {
         v.Data = frame.data();
         v.DataLength = (int)frame.size();
         omt_send(tx, &v);
+        // OMTGEN_STATS=1: once a second, what libomt counts as sent to all video receivers
+        static const bool printStats = getenv("OMTGEN_STATS") != nullptr;
+        if (printStats && n % fps == 0) {
+            OMTStatistics st{};
+            omt_send_getvideostatistics(tx, &st);
+            static thread_local int64_t lastBytes = 0;
+            printf("%s: %d receiver(s), %.1f Mb/s sent (total %lld bytes)\n", name.c_str(), omt_send_connections(tx),
+                   (st.BytesSent - lastBytes) * 8.0 / 1e6, (long long)st.BytesSent);
+            fflush(stdout);
+            lastBytes = st.BytesSent;
+        }
 
         // tone whose level swings between about -30 and -6 dBFS
         const float level = 0.03f + 0.47f * (float)std::fabs(std::sin(n * 0.02 + index));

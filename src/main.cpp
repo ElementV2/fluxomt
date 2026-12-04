@@ -1468,7 +1468,9 @@ private:
         const double dt = (double)(now - lastStatsAt_) / QpcFreq();
         if (dt < 0.2) return;
         const uint64_t frames = video_.stats.framesSent.load(), bytes = video_.stats.bytesSent.load();
-        const double fps = (frames - lastFrames_) / dt, mbps = (bytes - lastBytes_) * 8.0 / dt / 1'000'000.0;
+        // a counter that went back (another sender) gives no rate for this once, not a huge one
+        const double fps = frames >= lastFrames_ ? (frames - lastFrames_) / dt : 0.0;
+        const double mbps = bytes >= lastBytes_ ? (bytes - lastBytes_) * 8.0 / dt / 1'000'000.0 : 0.0;
         lastFrames_ = frames; lastBytes_ = bytes; lastStatsAt_ = now;
         const int connections = omt_send_connections(sender_);
         const int w = video_.stats.width.load(), h = video_.stats.height.load();
