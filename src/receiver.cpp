@@ -88,6 +88,32 @@ void Receiver::setPreview(bool preview) {
     if (preview_.exchange(preview) != preview) flagsChanged_ = true;
 }
 
+std::shared_ptr<const ReceivedPicture> Receiver::displayPicture(int64_t lead, int64_t* dueIn) {
+    if (dueIn) *dueIn = -1;
+    std::shared_ptr<AudioMonitor> monitor;
+    {
+        std::lock_guard<std::mutex> lock(mx_);
+        if (!monitor_ || history_.empty()) return ready_;
+        monitor = monitor_;
+    }
+    int64_t heard = 0;
+    if (!monitor->heardTimestamp(heard)) { followAge = INT64_MIN; return latest(); }      // no sound playing: as it comes
+    heard += lead;
+    std::lock_guard<std::mutex> lock(mx_);
+    if (history_.empty()) return ready_;
+    // sound and picture stamped on unrelated clocks (not a sender we can follow): as it comes
+    if (heard < history_.front()->ts - 10'000'000 || heard > history_.back()->ts + 10'000'000) return ready_;
+    // the newest picture not later than the sound heard (the oldest kept if the sound lags more)
+    std::shared_ptr<ReceivedPicture> pick = history_.front();
+    for (const auto& p : history_) {
+        if (p->ts > heard) { if (dueIn) *dueIn = p->ts - heard; break; }
+        pick = p;
+    }
+    followAge = heard - lead - pick->ts;
+    followBehind = history_.back()->ts - (heard - lead);
+    return pick;
+}
+
 std::shared_ptr<const ReceivedPicture> Receiver::latest() {
     std::lock_guard<std::mutex> lock(mx_);
     return ready_;
@@ -96,6 +122,7 @@ std::shared_ptr<const ReceivedPicture> Receiver::latest() {
 void Receiver::setMonitor(std::shared_ptr<AudioMonitor> monitor) {
     std::lock_guard<std::mutex> lock(mx_);
     monitor_ = std::move(monitor);
+    if (!monitor_) history_.clear();        // not listened to any more: the pictures as they come
 }
 
 ReceiverInfo Receiver::info() {
@@ -147,7 +174,7 @@ void Receiver::loop() {
             std::shared_ptr<ReceivedPicture> back;
             for (auto& p : pool) if (p.use_count() == 1) { back = p; break; }
             if (!back) {
-                if (pool.size() >= 6) pool.erase(pool.begin());       // readers hold on to old ones: let those go with them
+                if (pool.size() >= 18) pool.erase(pool.begin());      // readers hold on to old ones: let those go with them
                 pool.push_back(std::make_shared<ReceivedPicture>());
                 back = pool.back();
             }
@@ -159,8 +186,18 @@ void Receiver::loop() {
             else for (int y = 0; y < h; y++) std::memcpy(back->bgra.data() + (size_t)row * y, src + (size_t)f->Stride * y, row);
             back->width = w; back->height = h; back->stride = row;
             back->seq = ++seq;
+            back->ts = f->Timestamp;
             {
                 std::lock_guard<std::mutex> lock(mx_);
+                // listened to: the pictures of the last 200 ms are kept, to follow the sound (the
+                // sound is heard 40 to 80 ms after it arrives; 12 full-quality pictures at most)
+                if (monitor_) {
+                    if (!history_.empty() && back->ts < history_.back()->ts) history_.clear();     // the sender started again
+                    history_.push_back(back);
+                    while (history_.size() > 1 && (history_.size() > 12 || back->ts - history_.front()->ts > 2'000'000)) history_.pop_front();
+                } else if (!history_.empty()) {
+                    history_.clear();
+                }
                 ready_ = std::move(back);
                 info_.state = ReceiverInfo::Live;
                 info_.preview = isPreview;
@@ -190,7 +227,7 @@ void Receiver::loop() {
                 info_.audio = true;
                 listener = monitor_;
             }
-            if (listener) listener->feed(s, f->Channels, f->SamplesPerChannel, f->SampleRate);
+            if (listener) listener->feed(s, f->Channels, f->SamplesPerChannel, f->SampleRate, f->Timestamp);
             lastAudio = t;
             changed = true;
         }

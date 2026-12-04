@@ -117,7 +117,7 @@ int main(int argc, char** argv) {
                 lastHash = hash;
                 luma /= std::max(1, samples);
                 const double ts = f->Timestamp / 10000.0;
-                if (prevLuma >= 0 && luma > prevLuma + 6.0 && ts - lastFlash > 1000.0) { flashes.push_back({ ts, arrMs }); lastFlash = ts; }
+                if (prevLuma >= 0 && luma > prevLuma + 6.0 && ts - lastFlash > 600.0) { flashes.push_back({ ts, arrMs }); lastFlash = ts; }
                 prevLuma = luma;
             }
             if (bmp && !dumped && vFrames == dumpAt && f->Data && f->Codec == OMTCodec_BGRA) {
@@ -142,11 +142,11 @@ int main(int argc, char** argv) {
                     const double ts = f->Timestamp / 10000.0 + b0 * 1000.0 / f->SampleRate;
                     toneMax = std::max(toneMax, amp); toneBlocks++; if (amp > 0.0316) toneLoud++;
                     // relative to the background (music may already contain some 3 kHz)
-                    if (!toneOn && amp > 0.02 && amp > toneFloor * 6.0 && ts - lastBeep > 1000.0) {
+                    if (!toneOn && amp > 0.005 && amp > toneFloor * 6.0 && ts - lastBeep > 600.0) {
                         beeps.push_back({ ts, arrMs + b0 * 1000.0 / f->SampleRate });
                         lastBeep = ts;
                         toneOn = true;
-                    } else if (toneOn && amp < std::max(0.01, toneFloor * 3.0)) {
+                    } else if (toneOn && amp < std::max(0.0025, toneFloor * 3.0)) {
                         toneOn = false;
                     }
                     if (!toneOn) toneFloor += (amp - toneFloor) * 0.02;

@@ -54,7 +54,7 @@ Toutes les sources OMT du réseau (FluxOMT, vMix, OBS…) dans une seule fenêtr
 - **Mosaïque** : 1, 2, 2 × 2, 3 × 3, 4 × 4, 1 grande + 5, 1 grande + 7 ou 2 grandes + 4. Les nouvelles sources remplissent les vignettes libres ; glissez une vignette sur une autre pour les échanger.
 - **Léger** : chaque vignette reçoit l'aperçu intégré au flux, environ dix fois moins de débit. En **Auto**, les grandes vignettes passent en pleine qualité.
 - **Sélection** : un clic sélectionne une vignette, celle qu'on entend et que montre la sortie (touches **1** à **9**). Le clic droit ouvre le menu de la vignette sans changer la sélection ; sur une vignette vide, il ouvre la liste des sources.
-- **Son** : celui de la source sélectionnée. Le bouton de la barre (ou **M**) coupe et rétablit le son.
+- **Son** : celui de la source sélectionnée, synchronisé avec son image : la vignette écoutée et la sortie affichent l'image de l'instant qu'on entend, d'après les dates du flux et l'horloge de la carte son. Le bouton de la barre (ou **M**) coupe et rétablit le son.
 - **Double-clic** : une source seule, en pleine qualité, sans reconnexion. **Échap** pour revenir.
 - **Plein écran** (F11) : la mosaïque seule, sans surcouche ; le pointeur disparaît au bout de trois secondes.
 
@@ -129,7 +129,7 @@ Mesures sur un PC à 32 threads, Windows 11.
 | Écran 5120 × 1440 à 60 images/s, qualité Haute | 475 Mb/s, environ 2 ms d'encodage par image |
 | Même flux, reçu en aperçu par le Multiviewer | environ 65 Mb/s |
 | Application cachée, flux arrêté | moins de 1 % d'un cœur, 23 Mo |
-| Synchronisation son/image | le son suit l'image de 31 ms, comme devant l'écran |
+| Synchronisation dans le Multiviewer | source écoutée : son et image à 0 ms d'écart en moyenne (de −8 à +11 ms selon les repères, finesse de la mesure) |
 | Multiviewer, 16 sources 720p à 60 images/s | 960 images/s affichées, 9 ms au plus entre deux affichages, 25 % d'un cœur |
 
 ## Ligne de commande
@@ -175,7 +175,7 @@ Les applications installées comparent leur version à l'étiquette de la derni�
 | Outil | Rôle |
 |---|---|
 | `omtprobe list` / `omtprobe "PC (Nom)" 10` | liste les sources ; reçoit une source et mesure cadence, débit, son (`OMTPROBE_PREVIEW=1` : en aperçu) |
-| `omtgen 16 1280 720 60` | publie des sources de test, mire animée et son (`OMTGEN_STATS=1` : débit envoyé) |
+| `omtgen 16 1280 720 60` | publie des sources de test, mire animée et son (`OMTGEN_STATS=1` : débit envoyé ; `OMTGEN_SYNC=1` : mire de synchro, flash et bip aux mêmes dates) |
 | `avsync 30` | mire de synchronisation son/image ; `avsync calibrate` mesure la latence de la carte son |
 | `camtest "nom"` | ouvre un périphérique vidéo et liste ses modes |
 | `motion 15` | fenêtre animée pour charger la capture |

@@ -64,6 +64,14 @@ static void Source(int index, int w, int h, int fps, int64_t origin) {
         }
         if (omt_send_connections(tx) <= 0) continue;
 
+        // OMTGEN_SYNC=1: a lip-sync pattern instead: every second, 100 ms of white picture and of a
+        // 3150 Hz beep, with exactly the same timestamps (black and silence in between)
+        static const bool syncPattern = getenv("OMTGEN_SYNC") != nullptr;
+        const bool flash = syncPattern && (n % fps) < std::max<int64_t>(1, fps / 10);
+        if (syncPattern) {
+            const uint8_t yv = flash ? 235 : 16;
+            for (size_t i = 0; i < frame.size(); i += 4) { frame[i] = 128; frame[i + 1] = yv; frame[i + 2] = 128; frame[i + 3] = yv; }
+        } else {
         // moving white bar: restore where it was, draw where it is
         const int x0 = (int)((n * 8) % (w - barW)) & ~1;
         for (int y = 0; y < h; y++) {
@@ -72,6 +80,7 @@ static void Source(int index, int w, int h, int fps, int64_t origin) {
             for (int x = x0; x < x0 + barW; x += 2) { row[x * 2] = 128; row[x * 2 + 1] = 235; row[x * 2 + 2] = 128; row[x * 2 + 3] = 235; }
         }
         prevX = x0;
+        }
 
         OMTMediaFrame v{};
         v.Type = OMTFrameType_Video;
@@ -96,13 +105,14 @@ static void Source(int index, int w, int h, int fps, int64_t origin) {
             lastBytes = st.BytesSent;
         }
 
-        // tone whose level swings between about -30 and -6 dBFS
+        // tone whose level swings between about -30 and -6 dBFS (the sync pattern: the beep or silence)
         const float level = 0.03f + 0.47f * (float)std::fabs(std::sin(n * 0.02 + index));
         for (int i = 0; i < samples; i++) {
-            const float s = level * (float)std::sin(phase);
+            float s = level * (float)std::sin(phase);
             phase += 2.0 * 3.14159265358979 * tone / 48000.0;
+            if (syncPattern) s = flash ? 0.3f * (float)std::sin(2.0 * 3.14159265358979 * 3150.0 * (n * samples + i) / 48000.0) : 0.0f;
             audio[i] = s;
-            audio[(size_t)samples + i] = s * 0.7f;
+            audio[(size_t)samples + i] = syncPattern ? s : s * 0.7f;
         }
         OMTMediaFrame a{};
         a.Type = OMTFrameType_Audio;

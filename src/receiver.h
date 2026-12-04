@@ -7,6 +7,7 @@
 #pragma once
 #include "common.h"
 #include "mvaudio.h"
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -16,6 +17,7 @@ struct ReceivedPicture {
     std::vector<uint8_t> bgra;      // 32-bit BGRX rows, `stride` bytes apart
     int width = 0, height = 0, stride = 0;
     uint64_t seq = 0;               // increases with every picture
+    int64_t ts = 0;                 // the sender's timestamp (100 ns units)
 };
 
 struct ReceiverInfo {
@@ -45,6 +47,15 @@ public:
     // mosaic and the full-screen output): it is never changed once published, and its buffer is
     // reused only when nobody holds it any more. Compare `seq` to tell a new one.
     std::shared_ptr<const ReceivedPicture> latest();
+    // The picture to show now: while its sound is listened to, the one of the instant the
+    // speakers are playing (the sound reaches them later than the picture reaches the screen),
+    // else the newest.
+    // `lead`: how long the picture takes to reach the screen once drawn (100 ns units). `dueIn`
+    // receives how long until the next picture is due (-1: not following the sound).
+    std::shared_ptr<const ReceivedPicture> displayPicture(int64_t lead = 0, int64_t* dueIn = nullptr);
+    // Diagnostics, while following the sound: how old the picture chosen last was against the
+    // sound heard, and how far behind its arrival the sound is heard (100 ns units; INT64_MIN: not following).
+    std::atomic<int64_t> followAge{ INT64_MIN }, followBehind{ INT64_MIN };
     ReceiverInfo info();
     // The sound of this source goes to `monitor` as it arrives (null: nobody listens).
     void setMonitor(std::shared_ptr<AudioMonitor> monitor);
@@ -65,6 +76,7 @@ private:
 
     std::mutex mx_;
     std::shared_ptr<ReceivedPicture> ready_;        // newest complete picture
+    std::deque<std::shared_ptr<ReceivedPicture>> history_;  // while listened to: the last moments' pictures, oldest first
     ReceiverInfo info_;
     std::shared_ptr<AudioMonitor> monitor_;
 };

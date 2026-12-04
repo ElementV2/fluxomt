@@ -4,6 +4,7 @@
 #include <d3d11.h>
 #include <dxgi1_3.h>
 #include <dwrite.h>
+#include <dwmapi.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -387,7 +388,13 @@ struct Renderer::Impl {
     void Run() {
         SetThreadDescription(GetCurrentThread(), L"Multiviewer render");
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-        const HANDLE events[2] = { quit, wake->handle };
+        // A source that is listened to shows the picture of the instant its sound is heard: the
+        // next one is due at a known time, which this timer wakes the loop for.
+        HANDLE dueTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002, TIMER_ALL_ACCESS);     // high resolution
+        if (!dueTimer) dueTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        const HANDLE events[3] = { quit, wake->handle, dueTimer };
+        int64_t refresh = 166'667;      // the display's refresh period (100 ns units): a picture drawn is seen that much later
+        int passes = 0;
         bool sceneChanged = true;
         // Diagnostics: with FLUXOMT_MV_LOG set to a file path, one line per second with the frames
         // presented, the pictures uploaded and the longest gap between two presents.
@@ -396,10 +403,16 @@ struct Renderer::Impl {
         bool armed = false;         // the swap chain said it can take a frame, and none was presented since
         PreciseTimer pacer;
         int64_t lastDraw = 0, minGap = 0;
-        int presents = 0, uploads = 0;
+        int presents = 0, uploads = 0, followN = 0;
+        double followSum = 0, followMax = 0, followBehind = 0;
         int64_t lastPresent = 0, maxGap = 0, logAt = QpcNow();
         for (;;) {
-            if (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0) break;
+            if (WaitForMultipleObjects(3, events, FALSE, INFINITE) == WAIT_OBJECT_0) break;
+            if (passes++ % 240 == 0) {
+                DWM_TIMING_INFO ti{ sizeof(ti) };
+                if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &ti)) && ti.qpcRefreshPeriod > 0)
+                    refresh = (int64_t)(ti.qpcRefreshPeriod * 10'000'000 / QpcFreq());
+            }
             {
                 std::lock_guard<std::mutex> lock(mx);
                 if (pendingNew) { scene = std::move(pending); pendingNew = false; sceneChanged = true; }
@@ -426,12 +439,19 @@ struct Renderer::Impl {
 
             bool changed = sceneChanged;
             float fastest = 0;
+            int64_t nextDue = -1;
             for (auto& g : gpu) g.second.seen = false;
             for (const TileView& tv : scene.tiles) {
                 if (!tv.rx) continue;
                 TileGpu& g = gpu[tv.rx.get()];
                 g.seen = true;
-                std::shared_ptr<const ReceivedPicture> pic = tv.rx->latest();
+                int64_t dueIn = -1;
+                std::shared_ptr<const ReceivedPicture> pic = tv.rx->displayPicture(refresh, &dueIn);
+                if (dueIn >= 0 && (nextDue < 0 || dueIn < nextDue)) nextDue = dueIn;
+                if (log) {
+                    const int64_t age = tv.rx->followAge.load();
+                    if (age != INT64_MIN) { followSum += age / 10'000.0; followMax = std::max(followMax, age / 10'000.0); followBehind = tv.rx->followBehind.load() / 10'000.0; followN++; }
+                }
                 if (pic && !pic->bgra.empty() && (!g.pic || pic->seq != g.pic->seq || !g.bitmap)) {
                     g.pic = std::move(pic);
                     if (!g.bitmap || g.bitmapW != g.pic->width || g.bitmapH != g.pic->height) {
@@ -461,6 +481,13 @@ struct Renderer::Impl {
                 for (auto it = gpu.begin(); it != gpu.end();) it = it->second.seen ? std::next(it) : gpu.erase(it);
             }
             sceneChanged = false;
+            if (nextDue >= 0) {
+                LARGE_INTEGER due;
+                due.QuadPart = -std::max<int64_t>(1, nextDue);
+                SetWaitableTimer(dueTimer, &due, 0, nullptr, nullptr, FALSE);
+            } else {
+                CancelWaitableTimer(dueTimer);
+            }
             minGap = fastest > 0 ? (int64_t)(QpcFreq() / (2.0 * std::clamp(fastest, 24.0f, 120.0f))) - QpcFreq() / 2000 : 0;
             if (!changed) continue;
             lastDraw = QpcNow();
@@ -483,6 +510,9 @@ struct Renderer::Impl {
                 if (t - logAt >= QpcFreq()) {
                     fprintf(log, "tiles %zu  presents %d  uploads %d  longest gap %.1f ms\n", scene.tiles.size(), presents, uploads,
                             maxGap * 1000.0 / QpcFreq());
+                    if (followN) fprintf(log, "  following the sound: picture %.1f ms older than the sound on average (max %.1f), sound heard %.1f ms after the newest picture, refresh %.1f ms\n",
+                                         followSum / followN, followMax, followBehind, refresh / 10'000.0);
+                    followN = 0; followSum = 0; followMax = 0;
                     fflush(log);
                     presents = uploads = 0; maxGap = 0; logAt = t;
                 }
@@ -494,6 +524,7 @@ struct Renderer::Impl {
             }
         }
         if (log) fclose(log);
+        if (dueTimer) CloseHandle(dueTimer);
         // the receivers the scene refers to are released here, before the device
         scene.tiles.clear();
         ReleaseDevice();
