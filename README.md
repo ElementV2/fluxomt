@@ -3,22 +3,36 @@
 Émetteur **Open Media Transport** pour Windows : publie un écran ou une caméra, avec un mix audio,
 comme source OMT sur le réseau local, à recevoir dans vMix ou dans OBS.
 
+Livré avec **FluxOMT Multiviewer** : plusieurs sources OMT du réseau dans une même fenêtre, en
+mosaïque (voir plus bas).
+
 ## Fonctions
 
 - **Source vidéo** : un écran, ou n'importe quel périphérique vidéo — webcam, carte d'acquisition,
   caméra virtuelle d'OBS (*OBS Virtual Camera*) ou de vMix (*vMix Video*).
-- **Image** : résolution native ou 2160p / 1440p / 1080p / 720p (écrans),
-  60 · 59,94 · 50 · 30 · 29,97 · 25 · 24 images/s, pointeur de souris affiché ou non.
-- **Débit** : trois paliers alignés sur ceux d'OMT (Économique, Standard, Élevé), un palier
-  Maximum (deux fois Élevé), ou une valeur libre en Mb/s.
+- **Image** : résolution native ou 2160p / 1440p / 1080p / 720p, pour un écran comme pour une
+  caméra (un écran 2K ou une caméra 4K peut partir en 1920×1080 ; proportions gardées, bandes
+  noires si besoin), 60 · 59,94 · 50 · 30 · 29,97 · 25 · 24 images/s, pointeur de souris affiché
+  ou non.
+- **Qualité** : les niveaux d'OMT (Économique, Standard, Haute), ou Automatique : le niveau le
+  plus haut demandé par les récepteurs connectés.
+- **Aperçu allégé** : un récepteur en mode aperçu (*Preview*, par exemple un multiviewer) ne
+  reçoit que la couche au 1/8 de chaque image, soit environ dix fois moins de débit.
 - **Audio** : mixeur à quatre pistes — deux sorties du PC (capture en boucle de n'importe quel
   périphérique de lecture) et deux entrées (micros, cartes son). Chaque piste a son périphérique,
   son niveau d'envoi (−48 à +12 dB), sa coupure et son vumètre. Le mix part en 48 kHz stéréo,
-  protégé par un limiteur à −1 dBFS. Un **retard du son** (jusqu'à 300 ms) recale le son sur
-  l'image quand celle-ci arrive en retard (sortie Bluetooth, source lente).
+  protégé par un limiteur à −1 dBFS.
+- **Synchronisation** : retarder l'image ou retarder le son, jusqu'à 500 ms, saisi en
+  millisecondes ou en images. La valeur est convertie dans l'autre unité selon la cadence
+  choisie (3 images à 60 images/s = 50 ms) et le changement d'unité convertit le nombre saisi.
 - Les micros sont **désactivés par défaut** : rien n'est capté tant qu'on n'en a pas choisi un.
 - Les périphériques « Par défaut » suivent le choix de Windows ; un périphérique débranché est
   repris automatiquement à son retour.
+- **Zone de notification** : FluxOMT y a toujours son icône (à côté de l'horloge), avec l'état du
+  flux. Réduire la fenêtre l'y range (réglable) ; un clic sur l'icône la rouvre, le clic droit
+  démarre ou arrête le flux, ou quitte.
+- **Options…** : lancer FluxOMT au démarrage de Windows, et dans ce cas démarrer réduit dans la
+  zone de notification et/ou démarrer le flux automatiquement.
 - L'application détecte OBS (installation classique ou Steam) et propose d'y installer le plugin
   OMT en un clic.
 - **Accessibilité** : tout se règle au clavier (Tab, Maj+Tab, Espace, Entrée, flèches) ; les
@@ -27,8 +41,10 @@ comme source OMT sur le réseau local, à recevoir dans vMix ou dans OBS.
 
 Options de lancement :
 
-- `--start` : démarre le flux tout de suite (pratique dans le dossier Démarrage). Si FluxOMT est
-  déjà ouvert, il démarre le flux de l'instance ouverte.
+- `--start` : démarre le flux tout de suite. Si FluxOMT est déjà ouvert, il démarre le flux de
+  l'instance ouverte.
+- `--minimized` : démarre caché dans la zone de notification.
+- `--autorun` : utilisé par le lancement avec Windows ; suit les deux réglages des Options.
 - `--show-in-capture` : laisse les fenêtres de FluxOMT visibles dans l'image (elles en sont
   exclues par défaut pendant la diffusion ; avant Windows 10 2004, elles apparaissent en noir).
 - `--list-sources` : écrit dans la console les identifiants des écrans et des caméras, à utiliser
@@ -41,7 +57,7 @@ Pendant la diffusion, le PC ne se met pas en veille et l'écran ne se verrouille
 
 Le flux apparaît sur le réseau sous le nom `NOM-DU-PC (Nom du flux)`. L'émetteur et le récepteur
 doivent être sur le même réseau local ; un réseau filaire Gigabit ou plus rapide est conseillé
-(le palier « Élevé » en 1080p60 représente environ 260 Mb/s).
+(en qualité Haute, un 1080p60 représente environ 200 Mb/s).
 
 ### vMix (version 29 ou plus récente)
 
@@ -82,9 +98,9 @@ flux ».
 |---|---|---|
 | Capture d'écran | DXGI Desktop Duplication | l'image reste sur le GPU, aucun coût quand l'écran ne change pas |
 | Conversion | un seul shader : BGRA → UYVY 4:2:2 BT.709, mise à l'échelle, rotation, pointeur, bureau HDR | aucune conversion de couleur sur le processeur, lecture de 2 octets par pixel au lieu de 4 |
-| Caméras | DirectShow, avec notre propre filtre de réception, ouverture sur un thread à part | seul DirectShow voit les caméras virtuelles ; NV12, YUY2, UYVY, YV12, I420 vont à l'encodeur sans conversion ; un changement de format en cours de route est suivi |
-| Encodage | codec VMX appelé directement, sur son propre thread | vrai réglage du débit, aucune copie, la cadence de capture ne dépend jamais de l'encodeur ni du GPU |
-| Image fixe | la dernière image compressée est renvoyée telle quelle, après quelques passes d'affinage | qualité maximale et charge minimale sur un écran immobile |
+| Caméras | DirectShow, avec notre propre filtre de réception, ouverture sur un thread à part | seul DirectShow voit les caméras virtuelles ; NV12, YUY2, UYVY, YV12 vont à l'encodeur sans conversion ; un changement de format en cours de route est suivi |
+| Encodage | VMX par libomt, sur un thread d'envoi à part, directement depuis la mémoire de capture | aucune copie ; libomt envoie aux récepteurs en aperçu la seule couche au 1/8 et suit la qualité qu'ils suggèrent ; la cadence de capture ne dépend jamais de l'encodeur ni du GPU |
+| Image fixe | aucun rendu GPU : la dernière image est renvoyée | charge minimale sur un écran immobile |
 | Cadence | horloge rationnelle exacte (60000/1001…), timers haute résolution, MMCSS, échantillonnage décalé quand la source et le flux ont la même cadence | pas de dérive, pas de saccades, pas de rafales après un blocage |
 | Audio | WASAPI, rééchantillonneur sinc 32 points asservi à l'horloge du flux, marge adaptative par piste | chaque carte son a son quartz : la dérive est corrigée sans couper ni répéter d'échantillons ; un périphérique irrégulier (Bluetooth, carte virtuelle) obtient plus de marge |
 | Périphériques audio | ouverts et surveillés sur un thread à part, réveillé par Windows à chaque changement | un périphérique lent à s'ouvrir ne provoque aucun trou dans le mix |
@@ -92,24 +108,49 @@ flux ».
 Sans récepteur vidéo connecté, rien n'est rendu ni encodé (un récepteur audio seul compte comme
 un récepteur : OMT ne permet pas de les distinguer).
 
-Mesures sur un écran 5120×1440 à 60 images/s, palier « Élevé » (450 Mb/s), processeur 32 threads :
-1,7 ms d'encodage par image ; environ 45 % d'un cœur quand toute l'image change à chaque trame,
-5 % en direct sans récepteur, 2 % application simplement ouverte. Les compteurs habituels de
+Mesures sur un écran 5120×1440 à 60 images/s, qualité Haute (environ 470 Mb/s ; Standard 320,
+Économique 140), processeur 32 threads : environ 2 ms d'encodage par image et 45 % d'un cœur
+avec un récepteur ; un récepteur en aperçu reçoit 640×180 à 47 Mb/s.
+Sans récepteur : 5 % en direct, 2 % application simplement ouverte. Les compteurs habituels de
 Windows (Gestionnaire des tâches) sous-estiment ces chiffres ; `tools\cpu.ps1` mesure avec les
 compteurs de cycles. Sur 6 minutes continues : 21 602 images à 60,002 images/s, aucune perdue,
 horodatages vidéo et audio parfaitement réguliers.
 
 ### Limites connues
 
-- L'encodage étant fait par l'application, un récepteur en mode « aperçu » (*Preview*) reçoit
-  l'image complète et non la vignette allégée, et la « qualité suggérée » par le récepteur est
-  ignorée : c'est le débit choisi dans FluxOMT qui s'applique.
-- Une caméra est envoyée à sa résolution propre (pas de mise à l'échelle). Pour une webcam MJPEG,
-  le mode retenu est limité au 1080p (au-delà, le décodage coûte plus qu'il ne rapporte).
+- Une caméra est mise à l'échelle par le processeur (réductions exactes 2:1 puis bilinéaire) ;
+  quand une résolution est choisie, FluxOMT demande d'abord à la caméra le mode le plus proche
+  qui la couvre, puis répartit le calcul sur plusieurs cœurs (une webcam 1080p agrandie en 2160p
+  tient 60 images/s). En « Native », une webcam MJPEG est limitée au 1080p (au-delà, le décodage
+  coûte plus qu'il ne rapporte).
 - Une caméra déjà ouverte par une autre application ne peut pas être ouverte une seconde fois ;
   l'application l'indique en bas de la fenêtre.
 - Sur un bureau HDR, l'image est convertie en SDR : les hautes lumières au-delà du blanc SDR
   sont écrêtées.
+
+## FluxOMT Multiviewer
+
+`FluxOMTMultiviewer.exe` affiche plusieurs sources OMT du réseau (FluxOMT, vMix, OBS…) dans une
+même fenêtre redimensionnable.
+
+- **Dispositions** : 1 source, 2 côte à côte, 2 × 2, 3 × 3, 4 × 4, 1 grande + 5, 1 grande + 7,
+  2 grandes + 4.
+- **Sources** : les nouvelles sources du réseau remplissent toutes seules les vignettes libres.
+  Un clic sur le bandeau du nom (ou un clic droit) choisit la source d'une vignette ; « Aucune
+  source » la vide pour de bon. Glisser une vignette sur une autre les échange.
+- **Qualité** : chaque vignette reçoit l'**aperçu** de sa source (la couche au 1/8 de chaque
+  image : environ dix fois moins de débit et de décodage). En « Auto », une vignette assez grande
+  pour que l'aperçu paraisse flou passe en pleine qualité ; « Pleine qualité » l'impose partout.
+- **Double-clic** : la source seule, en pleine qualité, sans reconnexion ; Échap pour revenir.
+- **Plein écran** (bouton ou F11, Échap pour sortir) : sans barre de titre, le pointeur disparaît
+  après trois secondes d'immobilité, pour un écran de régie.
+- Chaque vignette montre l'état (pastille verte, orange ou rouge), le nom et le PC de la source,
+  un vumètre stéréo, et au survol : résolution, cadence, débit reçu, aperçu ou pleine qualité.
+- Disposition, sources et position de la fenêtre sont retenues dans
+  `%APPDATA%\FluxOMT\multiviewer.ini`.
+
+Mémoire : libomt réserve environ 100 Mo par source 1080p reçue (davantage pour une source plus
+grande). Les vignettes hors de la disposition choisie ne reçoivent rien.
 
 ## Interface
 
@@ -131,8 +172,8 @@ Prérequis : Visual Studio 2022 ou plus récent, avec la charge « Développemen
 .\build.ps1
 ```
 
-Le dossier `dist\` obtenu (environ 15 Mo) contient tout ce qu'il faut copier : `FluxOMT.exe`
-(autonome, sans runtime à installer), `libomt.dll`, `libvmx.dll`, `obs-plugin\omtplugin.dll` et
+Le dossier `dist\` obtenu contient tout ce qu'il faut copier : `FluxOMT.exe` et
+`FluxOMTMultiviewer.exe` (autonomes, sans runtime à installer), `libomt.dll`, `libvmx.dll`, `obs-plugin\omtplugin.dll` et
 les textes de licence.
 
 L'exécutable est compilé avec Control Flow Guard, la protection de pile et la compatibilité CET ;
@@ -141,12 +182,15 @@ il ne charge de DLL que depuis `System32` ou, pour les bibliothèques OMT, par l
 Outils de test, non livrés et non compilés par défaut :
 
 ```powershell
-cmake --build build --config Release --target omtprobe motion camtest
+cmake --build build --config Release --target omtprobe motion camtest avsync
 ```
 
 - `omtprobe.exe auto 20` : récepteur en ligne de commande ; mesure cadence, régularité des
-  horodatages, nombre d'images réellement différentes, niveaux audio.
-- `camtest.exe "nom"` : ouvre un périphérique vidéo et indique format et cadence, ou l'étape en échec.
+  horodatages, nombre d'images réellement différentes, niveaux audio ; avec `avsync`, mesure
+  l'écart réel entre l'image et le son (« lip-sync »).
+- `avsync.exe 30` : mire de synchronisation, un flash blanc et un bip à 3150 Hz toutes les 2 s.
+- `camtest.exe "nom"` : ouvre un périphérique vidéo et indique format et cadence, ou l'étape en
+  échec ; `camtest.exe "nom" 5 --formats` liste les modes de la caméra.
 - `motion.exe 15` : fenêtre animée pour charger capture et encodage.
 - `tools\cpu.ps1` : charge réelle (compteurs de cycles) ; `tools\a11y.ps1` : ce que voit un
   lecteur d'écran ; `tools\shot.ps1` et `tools\edge.ps1` : captures de la fenêtre.

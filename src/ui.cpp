@@ -31,6 +31,7 @@ int   g_modalDepth = 0;
 DWORD g_affinity = 0;                       // WDA_ value applied to every window
 float g_textScale = 1.0f;
 bool  g_windows11 = true;
+std::wstring g_mainClass = L"FluxOMTMain";
 
 D2D1_COLOR_F D(Color c) { return { c.r, c.g, c.b, c.a }; }
 D2D1_RECT_F  D(const Rect& r) { return { r.x, r.y, r.x + r.w, r.y + r.h }; }
@@ -413,7 +414,8 @@ Color Mix(Color a, Color b, float t) {
     return { a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t };
 }
 
-bool Init() {
+bool Init(const wchar_t* mainClass) {
+    g_mainClass = mainClass;
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2d))) return false;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&g_dw)))) return false;
     g_windows11 = DetectWindows11();
@@ -441,7 +443,7 @@ bool Init() {
     wc.hIconSm = wc.hIcon;
     wc.lpszClassName = L"FluxOMTView";
     RegisterClassExW(&wc);
-    wc.lpszClassName = L"FluxOMTMain";          // the main window, found by a second instance
+    wc.lpszClassName = g_mainClass.c_str();     // the main window, found by a second instance
     RegisterClassExW(&wc);
     WNDCLASSEXW mc{ sizeof(mc) };
     mc.lpfnWndProc = MenuProc;
@@ -992,7 +994,7 @@ void TextField::focusChanged() {
 View::View(View* owner, const std::wstring& titleText, float width, float height, bool mainWindow)
     : title(titleText), owner_(owner), main_(mainWindow), w_(width), h_(height) {
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | (main_ ? WS_MINIMIZEBOX : 0);
-    hwnd_ = CreateWindowExW(0, main_ ? L"FluxOMTMain" : L"FluxOMTView", title.empty() ? L"FluxOMT" : title.c_str(), style,
+    hwnd_ = CreateWindowExW(0, main_ ? g_mainClass.c_str() : L"FluxOMTView", title.empty() ? L"FluxOMT" : title.c_str(), style,
                             CW_USEDEFAULT, CW_USEDEFAULT, 400, 300, owner ? owner->hwnd_ : nullptr, nullptr,
                             GetModuleHandleW(nullptr), this);
     g_views.push_back(this);
@@ -1041,6 +1043,19 @@ void View::close() { PostMessageW(hwnd_, WM_CLOSE, 0, 0); }
 void View::applyScale(const RECT* suggested) {
     RECT wr;
     GetWindowRect(hwnd_, &wr);
+    if (resizable_) {
+        // the user sets the size: only the scale follows the monitor, the content is laid out again
+        scale_ = std::max(0.5f, GetDpiForWindow(hwnd_) / 96.0f * g_textScale);
+        discardTarget();
+        if (suggested) SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+                                    suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        RECT rc;
+        GetClientRect(hwnd_, &rc);
+        w_ = rc.right / scale_; h_ = rc.bottom / scale_;
+        onResize();
+        repaint();
+        return;
+    }
     const RECT work = WorkAreaOf(hwnd_, suggested);
     const float dpi = GetDpiForWindow(hwnd_) / 96.0f;
     const float fit = std::min((work.right - work.left - 16) / w_, (work.bottom - work.top - 16) / h_);
@@ -1073,8 +1088,46 @@ void View::placeOverOwner() {
 
 void View::resize(float width, float height) {
     w_ = width; h_ = height;
+    if (resizable_) {
+        const int pw = (int)std::lround(width * scale_), ph = (int)std::lround(height * scale_);
+        SetWindowPos(hwnd_, nullptr, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        return;
+    }
     applyScale(nullptr);
     if (owner_) placeOverOwner();
+}
+
+void View::setResizable(float minWidth, float minHeight) {
+    resizable_ = true;
+    minW_ = minWidth; minH_ = minHeight;
+    SetWindowLongPtrW(hwnd_, GWL_STYLE, GetWindowLongPtrW(hwnd_, GWL_STYLE) | WS_THICKFRAME | WS_MAXIMIZEBOX);
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    applyScale(nullptr);
+}
+
+void View::setFullScreen(bool on) {
+    if (on == fullScreen_) return;
+    const LONG_PTR frame = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    if (on) {
+        GetWindowPlacement(hwnd_, &restore_);
+        MONITORINFO mi{ sizeof(mi) };
+        GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi);
+        fullScreen_ = true;
+        SetWindowLongPtrW(hwnd_, GWL_STYLE, (GetWindowLongPtrW(hwnd_, GWL_STYLE) & ~frame) | WS_POPUP);
+        const int corner = 1;   // DWMWCP_DONOTROUND
+        DwmSetWindowAttribute(hwnd_, 33, &corner, sizeof(corner));
+        SetWindowPos(hwnd_, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+    } else {
+        fullScreen_ = false;
+        LONG_PTR style = (GetWindowLongPtrW(hwnd_, GWL_STYLE) & ~WS_POPUP) | WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
+                         (main_ ? WS_MINIMIZEBOX : 0) | (resizable_ ? WS_THICKFRAME | WS_MAXIMIZEBOX : 0);
+        SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
+        chrome();
+        SetWindowPlacement(hwnd_, &restore_);
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
+    repaint();
 }
 
 void View::notifyFocus() {
@@ -1196,21 +1249,28 @@ void View::paint(const Rect& area) {
     rt_->BeginDraw();
     c.clip(dirty);
     rt_->Clear(D(T.window));
-    if (dirty.y < kBar) {
-        // window buttons: close, minimise, zoom (inert: the window has a fixed size)
+    if (bar() && dirty.y < kBar) {
+        // window buttons: close, minimise, zoom (zoom only for a resizable window)
         static const Color fills[3] = { Rgb(0xFF, 0x5F, 0x57), Rgb(0xFE, 0xBC, 0x2E), Rgb(0x28, 0xC8, 0x40) };
         static const Color rims[3] = { Rgb(0xE0, 0x44, 0x3E), Rgb(0xDE, 0xA1, 0x23), Rgb(0x1A, 0xAB, 0x29) };
         const Color idle = T.dark ? Rgb(255, 255, 255, 46) : Rgb(0, 0, 0, 36);
         for (int i = 0; i < 3; i++) {
             const float cx = 20.0f + i * 20.0f, cy = kBar * 0.5f;
-            const bool usable = i == 0 || (i == 1 && main_);
+            const bool usable = i == 0 || (i == 1 && main_) || (i == 2 && resizable_);
             const bool lit = usable && (active_ || hoverLights_);
             c.circle(cx, cy, 6.0f, lit ? fills[i] : idle);
             if (lit) c.strokeCircle(cx, cy, 5.75f, rims[i], 0.5f);
             if (lit && hoverLights_) {
                 const Color glyph = Rgb(0, 0, 0, 150);
                 if (i == 0) { c.line(cx - 2.6f, cy - 2.6f, cx + 2.6f, cy + 2.6f, glyph, 1.2f); c.line(cx + 2.6f, cy - 2.6f, cx - 2.6f, cy + 2.6f, glyph, 1.2f); }
-                else c.line(cx - 3.2f, cy, cx + 3.2f, cy, glyph, 1.2f);
+                else if (i == 1) c.line(cx - 3.2f, cy, cx + 3.2f, cy, glyph, 1.2f);
+                else {
+                    // zoom: two small triangles pointing apart
+                    const D2D1_POINT_2F a[3] = { { cx - 3.0f, cy - 3.0f }, { cx + 1.2f, cy - 3.0f }, { cx - 3.0f, cy + 1.2f } };
+                    const D2D1_POINT_2F b[3] = { { cx + 3.0f, cy + 3.0f }, { cx - 1.2f, cy + 3.0f }, { cx + 3.0f, cy - 1.2f } };
+                    c.polygon(a, 3, glyph);
+                    c.polygon(b, 3, glyph);
+                }
             }
         }
         if (showTitle) c.text(title, { 80, 0, w_ - 160, kBar }, Font{ 13.0f, Weight::Semibold }, active_ ? T.text : T.secondary, Align::Center);
@@ -1254,12 +1314,45 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
     };
     switch (msg) {
     case WM_NCCALCSIZE:
-        return 0;               // no non-client area: the whole window is ours to draw
+        // no non-client area: the whole window is ours to draw. Maximised, Windows places the
+        // window beyond the monitor by the frame thickness: keep the content inside the work area.
+        if (wp && resizable_ && IsZoomed(hwnd) && !fullScreen_) {
+            auto* p = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+            const UINT dpi = GetDpiForWindow(hwnd);
+            const int fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            const int fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            p->rgrc[0].left += fx; p->rgrc[0].right -= fx; p->rgrc[0].top += fy; p->rgrc[0].bottom -= fy;
+        }
+        return 0;
+
+    case WM_GETMINMAXINFO:
+        if (resizable_) {
+            auto* mm = reinterpret_cast<MINMAXINFO*>(lp);
+            mm->ptMinTrackSize.x = (LONG)std::lround(minW_ * scale_);
+            mm->ptMinTrackSize.y = (LONG)std::lround(minH_ * scale_);
+            return 0;
+        }
+        break;
 
     case WM_NCHITTEST: {
         POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(hwnd, &p);
         const float x = p.x / scale_, y = p.y / scale_;
+        if (fullScreen_) return HTCLIENT;
+        if (resizable_ && !IsZoomed(hwnd)) {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            const int edge = (int)std::lround(6 * scale_);
+            const bool l = p.x < edge, r = p.x >= rc.right - edge, t = p.y < edge, b = p.y >= rc.bottom - edge;
+            if (t && l) return HTTOPLEFT;
+            if (t && r) return HTTOPRIGHT;
+            if (b && l) return HTBOTTOMLEFT;
+            if (b && r) return HTBOTTOMRIGHT;
+            if (l) return HTLEFT;
+            if (r) return HTRIGHT;
+            if (t) return HTTOP;
+            if (b) return HTBOTTOM;
+        }
         // the title bar drags the window, except over the three buttons and over a control
         if (y >= 0 && y < kBar && x >= 78.0f && !at(x, y)) return HTCAPTION;
         return HTCLIENT;
@@ -1283,9 +1376,20 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_SIZE:
+        // minimised some other way (Win+M, taskbar): let the application hide it instead
+        if (wp == SIZE_MINIMIZED) { if (main_) onMinimize(); return 0; }
         if (rt_) rt_->Resize(D2D1::SizeU(std::max(1, (int)LOWORD(lp)), std::max(1, (int)HIWORD(lp))));
+        if (resizable_) {
+            w_ = std::max(1, (int)LOWORD(lp)) / scale_;
+            h_ = std::max(1, (int)HIWORD(lp)) / scale_;
+            onResize();
+        }
         repaint();
         return 0;
+
+    case WM_SYSCOMMAND:
+        if ((wp & 0xFFF0) == SC_MINIMIZE && main_ && onMinimize()) return 0;
+        break;
 
     case WM_DPICHANGED:
         applyScale(reinterpret_cast<const RECT*>(lp));
@@ -1330,7 +1434,7 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
             tracking_ = true;
         }
         if (captured_) { captured_->drag(x, y); return 0; }
-        const bool lights = y < kBar && x < 78.0f;
+        const bool lights = bar() && y < kBar && x < 78.0f;
         Control* c = at(x, y);
         if (lights != hoverLights_ || c != hover_) {
             if (hover_) hover_->hovered = false;
@@ -1357,7 +1461,7 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDBLCLK: {
         float x, y;
         toDip(lp, x, y);
-        pressedLight_ = y < kBar ? lightAt(x, y) : -1;
+        pressedLight_ = bar() && y < kBar ? lightAt(x, y) : -1;
         if (pressedLight_ >= 0) { SetCapture(hwnd); return 0; }
         Control* c = at(x, y);
         setFocus(c && c->focusable() ? c : nullptr, false);
@@ -1379,7 +1483,8 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
             ReleaseCapture();
             if (hit == was) {
                 if (hit == 0) close();
-                else if (hit == 1 && main_) ShowWindow(hwnd, SW_MINIMIZE);
+                else if (hit == 1 && main_ && !onMinimize()) ShowWindow(hwnd, SW_MINIMIZE);
+                else if (hit == 2 && resizable_) ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
             }
             return 0;
         }
@@ -1390,6 +1495,13 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
             c->release(x, y, c->hitRect().contains(x, y));
             repaint();
         }
+        return 0;
+    }
+
+    case WM_RBUTTONUP: {
+        float x, y;
+        toDip(lp, x, y);
+        if (Control* c = at(x, y)) c->contextMenu(x, y);
         return 0;
     }
 
@@ -1425,6 +1537,7 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
             repaint();
             return 0;
         }
+        if (onKey(wp, ctrl, shift)) return 0;
         if (wp == VK_ESCAPE && modal_) endModal(-1);
         else if (wp == VK_RETURN && defaultAction) defaultAction();
         return 0;
@@ -1494,7 +1607,7 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     default:
-        if (msg >= WM_APP && msg <= 0xBFFF) { onCommand(msg, wp, lp); return 0; }
+        if (msg >= WM_APP && onCommand(msg, wp, lp)) return 0;
         break;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);

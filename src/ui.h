@@ -54,7 +54,9 @@ struct Font {
 };
 enum class Align { Left, Center, Right };
 
-bool Init();            // factories, typeface, theme. False when Direct2D is unavailable.
+// Factories, typeface, theme. False when Direct2D is unavailable. `mainClass` is the window class
+// of main windows, which a second instance of the same application looks for.
+bool Init(const wchar_t* mainClass = L"FluxOMTMain");
 int  Run();             // message loop of the application
 void RepaintAll();
 int  ModalDepth();      // number of modal windows currently open
@@ -122,6 +124,7 @@ struct Control {
     virtual void release(float, float, bool /*inside*/) {}
     virtual void doubleClick(float x, float y) { press(x, y); }
     virtual void wheel(int /*delta*/) {}
+    virtual void contextMenu(float, float) {}   // right click
     virtual bool key(WPARAM /*vk*/, bool /*ctrl*/, bool /*shift*/) { return false; }   // true when handled
     virtual void character(wchar_t) {}
     virtual void activate() {}                  // Space, Enter, or a screen reader's default action
@@ -339,6 +342,12 @@ public:
     void repaint();                     // whole window
     void repaint(const Rect& area);     // only this area (the rest of the picture is kept)
     void resize(float width, float height);
+    // Lets the user resize and maximise the window (green button, double-click on the title bar).
+    // The content is then laid out again in onResize(), with width() and height() in DIPs.
+    void setResizable(float minWidth, float minHeight);
+    void setFullScreen(bool on);        // whole monitor, no title bar
+    bool fullScreen() const { return fullScreen_; }
+    bool maximized() const { return hwnd_ && IsZoomed(hwnd_); }
     void setTimer(UINT_PTR id, UINT ms);
     void animate();                     // start the animation clock (controls' tick())
     void setFocus(Control* c, bool fromKeyboard = false);
@@ -361,7 +370,10 @@ public:
 protected:
     virtual void onTimer(UINT_PTR) {}
     virtual void onClosing() {}
-    virtual void onCommand(UINT, WPARAM, LPARAM) {}     // WM_APP messages posted to the window
+    virtual bool onCommand(UINT, WPARAM, LPARAM) { return false; }  // WM_APP and registered messages; true = handled
+    virtual bool onMinimize() { return false; }         // true: handled (e.g. hidden to the notification area)
+    virtual void onResize() {}                          // resizable windows: the size changed
+    virtual bool onKey(WPARAM, bool /*ctrl*/, bool /*shift*/) { return false; }   // keys no control used
 
 private:
     friend struct Control;
@@ -380,6 +392,10 @@ private:
     View* owner_ = nullptr;
     bool  main_ = false, active_ = true, hoverLights_ = false, modal_ = false, modalDone_ = false, tracking_ = false;
     bool  keyboardFocus_ = false;
+    bool  resizable_ = false, fullScreen_ = false;
+    float minW_ = 0, minH_ = 0;
+    WINDOWPLACEMENT restore_{ sizeof(WINDOWPLACEMENT) };      // before full screen
+    bool  bar() const { return !fullScreen_; }                // the title bar is shown
     int   pressedLight_ = -1, modalCode_ = 0;
     float w_ = 0, h_ = 0, scale_ = 1.0f;
     ID2D1HwndRenderTarget* rt_ = nullptr;

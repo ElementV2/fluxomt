@@ -12,6 +12,7 @@ file(MAKE_DIRECTORY ${GEN_DIR})
 configure_file(src/version.h.in ${GEN_DIR}/version.h @ONLY)
 configure_file(src/app.manifest.in ${GEN_DIR}/app.manifest @ONLY)
 configure_file(src/app.rc.in ${GEN_DIR}/app.rc @ONLY)
+configure_file(src/viewer.rc.in ${GEN_DIR}/viewer.rc @ONLY)
 
 # --- hashes of the OBS plugin files: the elevated installer copies nothing else
 file(SHA256 ${CMAKE_SOURCE_DIR}/third_party/omt/obs-plugin/omtplugin.dll PLUGIN_SHA256)
@@ -51,6 +52,7 @@ add_executable(FluxOMT WIN32
   src/access.cpp
   src/video.cpp
   src/camera.cpp
+  src/scale.cpp
   src/audio.cpp
   src/obs.cpp
   ${GEN_DIR}/app.rc
@@ -82,6 +84,30 @@ add_custom_command(TARGET FluxOMT POST_BUILD
     $<TARGET_FILE_DIR:FluxOMT>/obs-plugin
   VERBATIM)
 
+# --- the multiviewer: several OMT sources in one window, received in preview quality
+add_executable(FluxOMTMultiviewer WIN32
+  src/viewer.cpp
+  src/receiver.cpp
+  src/receiver.h
+  src/ui.cpp
+  src/ui.h
+  src/access.cpp
+  ${GEN_DIR}/viewer.rc)
+target_include_directories(FluxOMTMultiviewer PRIVATE src third_party/omt ${GEN_DIR})
+target_compile_definitions(FluxOMTMultiviewer PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+target_compile_options(FluxOMTMultiviewer PRIVATE /W3 /utf-8 /permissive- /fp:fast /guard:cf
+  $<$<CONFIG:Release>:/O2 /GL /Gy>)
+target_link_options(FluxOMTMultiviewer PRIVATE /MANIFEST:NO /guard:cf /CETCOMPAT /DEPENDENTLOADFLAG:0x800 /DELAYLOAD:libomt.dll
+  $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO>)
+target_link_directories(FluxOMTMultiviewer PRIVATE third_party/omt)
+target_link_libraries(FluxOMTMultiviewer PRIVATE libomt delayimp d2d1 dwrite dwmapi ole32 oleaut32 oleacc imm32 advapi32)
+add_custom_command(TARGET FluxOMTMultiviewer POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    ${CMAKE_SOURCE_DIR}/third_party/omt/libomt.dll
+    ${CMAKE_SOURCE_DIR}/third_party/omt/libvmx.dll
+    $<TARGET_FILE_DIR:FluxOMTMultiviewer>
+  VERBATIM)
+
 # --- test tools, not shipped and not built by default:
 #     cmake --build build --config Release --target omtprobe motion camtest
 add_executable(omtprobe EXCLUDE_FROM_ALL tools/omtprobe.cpp)
@@ -97,3 +123,6 @@ target_include_directories(camtest PRIVATE src)
 target_compile_definitions(camtest PRIVATE UNICODE _UNICODE)
 target_compile_options(camtest PRIVATE /utf-8)
 target_link_libraries(camtest PRIVATE ole32 oleaut32 strmiids)
+
+add_executable(avsync EXCLUDE_FROM_ALL WIN32 tools/avsync.cpp)
+target_link_libraries(avsync PRIVATE winmm)

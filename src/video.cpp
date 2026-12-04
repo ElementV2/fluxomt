@@ -4,15 +4,13 @@
 //   * capture thread: paces the stream on an exact rational clock and fetches the newest picture,
 //     either from DXGI Desktop Duplication (converted to UYVY on the GPU, then mapped) or from a
 //     DirectShow capture device.
-//   * encoder thread: VMX-encodes straight from that memory (no copy) and hands the compressed
-//     frame to OMT. A slow encode or a network hiccup can therefore never disturb pacing.
+//   * sender thread: hands that memory (no copy) to libomt, which VMX-encodes it and sends it.
+//     A slow encode or a network hiccup can therefore never disturb pacing.
 //
-// When nothing changed on screen no GPU work and no encoding happens at all: the last compressed
-// frame is simply sent again, after the encoder has been given a few passes to converge to the
-// best quality the bitrate target allows.
+// When nothing changed on screen no GPU work happens: the last picture is simply sent again.
 #include "video.h"
 #include "camera.h"
-#include "vmx.h"
+#include "scale.h"
 #include "libomt.h"
 
 #include <objbase.h>
@@ -46,9 +44,6 @@ struct Msg {
     int      cs = 709;          // colour space of the picture (601 or 709)
     int64_t  ts = 0;
 };
-
-// libomt refuses frames above 10 MiB (OMTConstants.VIDEO_MAX_SIZE): stay well below.
-constexpr int kMaxFrameBytes = 10'000'000;
 
 // Sampling right at the instant the source delivers makes ticks alternately see 0 and 2 new
 // frames (visible stutter) when the source and the stream run at about the same rate. Watch how
@@ -85,15 +80,6 @@ struct ShaderParams {
 };
 static_assert(sizeof(ShaderParams) == 80, "constant buffer layout");
 
-
-// libvmx only knows these quality levels; any other value snaps DOWN to the next one, which can
-// trap its rate control below the floor. Always hand it a real level.
-int SnapQualityFloor(int q) {
-    static const int levels[] = { 44, 48, 52, 56, 60, 64, 68, 72, 76, 78, 80 };
-    for (int l : levels)
-        if (l >= q) return l;
-    return 80;
-}
 
 } // namespace
 
@@ -160,7 +146,6 @@ struct VideoEngine::Impl {
     int64_t     origin = 0;
     int64_t     freq = 1;
     int64_t     interval = 1;
-    VmxApi      vmx;
 
     HANDLE      stopEvent = nullptr;
     std::thread capThread, encThread;
@@ -175,6 +160,7 @@ struct VideoEngine::Impl {
 
     enum SlotState { Free, Pending, Busy } slotState[kSlots] = {};
     std::atomic<bool> receivers{ false };       // updated once per tick by the capture thread
+    std::atomic<int>* delay = nullptr;          // picture delay in ms, owned by the VideoEngine
 
     // Direct3D (capture thread only)
     ComPtr<IDXGIFactory1>          factory;
@@ -711,7 +697,7 @@ struct VideoEngine::Impl {
                     pending = -1;
                 } else if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
                     stillDrawing = true;
-                    stats->framesDropped++;
+                    stats->framesRepeated++;
                     if (hasReceivers && haveFrame && tick > 0) { Msg m; m.ts = TimestampOf(tick - 1); Post(m); }
                 } else {
                     slotState[pending] = Free;
@@ -742,7 +728,7 @@ struct VideoEngine::Impl {
                         pending = slot;
                         dirty = false;
                     } else if (dev) {
-                        stats->framesDropped++;
+                        stats->framesRepeated++;
                     }
                 }
             }
@@ -760,7 +746,7 @@ struct VideoEngine::Impl {
         for (;;) {
             const int64_t now = QpcNow();
             if (!cam.IsOpen() && now >= nextAttempt) {
-                if (cam.Open(cfg.cameraId, cfg.fpsN, cfg.fpsD)) {
+                if (cam.Open(cfg.cameraId, cfg.fpsN, cfg.fpsD, cfg.outW, cfg.outH)) {
                     openedAt = QpcNow();
                     failures = 0;
                     SetError(L"");
@@ -818,7 +804,7 @@ struct VideoEngine::Impl {
                 for (int i = 0; i < kSlots; i++)
                     if (slotState[i] == Free) { slot = i; break; }
                 if (slot < 0) {
-                    stats->framesDropped++;
+                    stats->framesRepeated++;
                 } else {
                     CameraFrame f;
                     if (cam.Latest(cpuSlot[slot], f)) {
@@ -850,118 +836,114 @@ struct VideoEngine::Impl {
         opener.join();      // stopEvent is set: the opener closes the device and leaves
     }
 
-    // ---------------------------------------------------------------- encoder
+    // ---------------------------------------------------------------- sender
+
+    // libomt does the VMX encoding itself: that is what lets it send a receiver in preview mode
+    // (multiviewers) only the 1/8 layer at the start of each frame, and follow the quality the
+    // receivers suggest. The picture stays in its capture slot until the next one replaces it,
+    // so it can be sent again on every tick while nothing changes.
+    static OMTCodec OmtCodec(PixFmt f) {
+        switch (f) {
+        case PixFmt::UYVY: return OMTCodec_UYVY;
+        case PixFmt::YUY2: return OMTCodec_YUY2;
+        case PixFmt::BGRX: return OMTCodec_BGRA;      // no alpha flag: encoded as BGRX
+        case PixFmt::NV12: return OMTCodec_NV12;
+        default:           return OMTCodec_YV12;      // I420 is reordered to YV12 first
+        }
+    }
+    static size_t FrameBytes(PixFmt f, int pitch, int h) {
+        const bool planar = f == PixFmt::NV12 || f == PixFmt::YV12 || f == PixFmt::I420;
+        return planar ? (size_t)pitch * h * 3 / 2 : (size_t)pitch * h;
+    }
 
     void EncodeThread() {
         SetThreadDescription(GetCurrentThread(), L"FluxOMT encoder");
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
-        void* codec = nullptr;
-        int   cw = 0, ch = 0, ccs = 709;
-        int   badW = 0, badH = 0;       // dimensions libvmx refused, so we do not retry every frame
-        std::vector<uint8_t> out, tight;
-        int   outLen = 0;
-        int   held = -1;
+        // the picture being sent: a capture slot, or our own copy (resized or repacked)
+        int      held = -1;
         uint8_t* heldData = nullptr;
-        int   heldPitch = 0;
-        PixFmt heldFmt = PixFmt::UYVY;
-        int   heldCs = 709;
-        bool  needEncode = false;   // the held picture has never been encoded
-        bool  refine = false;       // still converging on a static picture
-        bool  wentDown = false;
-        int   refinePasses = 0;
+        int      heldPitch = 0, heldW = 0, heldH = 0, heldCs = 709;
+        PixFmt   heldFmt = PixFmt::UYVY;
+        bool     havePicture = false;
+        std::vector<uint8_t> own, scaled;
+        // Picture delay ("Synchronisation" set to delay the image): copies of the raw frames wait
+        // here, their timestamps moved by the same amount. Repeats of a picture share one copy.
+        struct Delayed {
+            std::shared_ptr<std::vector<uint8_t>> data;
+            int64_t ts = 0, due = 0;
+            int w = 0, h = 0, pitch = 0, cs = 709;
+            PixFmt fmt = PixFmt::UYVY;
+        };
+        std::deque<Delayed> delayed;
+        std::vector<std::shared_ptr<std::vector<uint8_t>>> pool;     // reused copies
+        std::shared_ptr<std::vector<uint8_t>> heldCopy;               // copy of the held picture, if made
+        size_t delayedBytes = 0;
+        constexpr size_t kMaxDelayedBytes = 768ull << 20;
+        int64_t lastSentTs = INT64_MIN;
 
         auto giveBack = [&](int slot) {
             std::lock_guard<std::mutex> lock(mx);
             returned.push_back(slot);
         };
-        auto encode = [&]() {
-            uint8_t* src = heldData;
-            int pitch = heldPitch;
-            // libvmx mishandles one exact stride when the width is not a multiple of 64 (it allocates
-            // a scratch buffer, then neither fills nor frees it). Repack tightly in that one case.
-            const bool planar = heldFmt == PixFmt::NV12 || heldFmt == PixFmt::YV12 || heldFmt == PixFmt::I420;
-            const int bpp = heldFmt == PixFmt::BGRX ? 4 : planar ? 1 : 2;
-            if (!planar && (cw % 64) != 0 && pitch == ((cw + 63) & ~63) * bpp) {
-                const size_t row = (size_t)cw * bpp;
-                tight.resize(row * ch);
-                for (int y = 0; y < ch; y++) std::memcpy(tight.data() + row * y, src + (size_t)pitch * y, row);
-                src = tight.data();
-                pitch = (int)row;
-            }
-            const int q0 = vmx.GetQuality(codec);
-            const int64_t t0 = QpcNow();
-            int rc = 1;
-            switch (heldFmt) {
-            case PixFmt::UYVY: rc = vmx.EncodeUYVY(codec, src, pitch, 0); break;
-            case PixFmt::YUY2: rc = vmx.EncodeYUY2(codec, src, pitch, 0); break;
-            case PixFmt::BGRX: rc = vmx.EncodeBGRX(codec, src, pitch, 0); break;
-            case PixFmt::NV12: rc = vmx.EncodeNV12(codec, src, pitch, src + (size_t)pitch * ch, pitch, 0); break;
-            case PixFmt::YV12:
-            case PixFmt::I420: {
-                uint8_t* p1 = src + (size_t)pitch * ch;                     // first chroma plane
-                uint8_t* p2 = p1 + (size_t)(pitch / 2) * (ch / 2);          // second chroma plane
-                const bool vFirst = heldFmt == PixFmt::YV12;
-                rc = vmx.EncodeYV12(codec, src, pitch, vFirst ? p2 : p1, pitch / 2, vFirst ? p1 : p2, pitch / 2, 0);
-                break;
-            }
-            }
-            int len = rc == 0 ? vmx.SaveTo(codec, out.data(), (int)out.size()) : 0;
-            // above libomt's frame limit the frame would be dropped by every receiver: go down in
-            // quality right away rather than freezing the picture
-            for (int retry = 0; len > kMaxFrameBytes && retry < 4; retry++) {
-                vmx.SetQuality(codec, std::max(1, vmx.GetQuality(codec) - 12));
-                len = 0;
-                switch (heldFmt) {
-                case PixFmt::UYVY: rc = vmx.EncodeUYVY(codec, src, pitch, 0); break;
-                case PixFmt::YUY2: rc = vmx.EncodeYUY2(codec, src, pitch, 0); break;
-                case PixFmt::BGRX: rc = vmx.EncodeBGRX(codec, src, pitch, 0); break;
-                case PixFmt::NV12: rc = vmx.EncodeNV12(codec, src, pitch, src + (size_t)pitch * ch, pitch, 0); break;
-                default: {
-                    uint8_t* p1 = src + (size_t)pitch * ch;
-                    uint8_t* p2 = p1 + (size_t)(pitch / 2) * (ch / 2);
-                    const bool vFirst = heldFmt == PixFmt::YV12;
-                    rc = vmx.EncodeYV12(codec, src, pitch, vFirst ? p2 : p1, pitch / 2, vFirst ? p1 : p2, pitch / 2, 0);
-                }
-                }
-                if (rc == 0) len = vmx.SaveTo(codec, out.data(), (int)out.size());
-            }
-            if (len > kMaxFrameBytes) len = 0;
-            const int us = (int)((QpcNow() - t0) * 1'000'000 / QpcFreq());
-            if (len <= 0) { outLen = 0; needEncode = false; refine = false; return; }
-            outLen = len;
-            const int prev = stats->encodeMicros.load(std::memory_order_relaxed);
-            stats->encodeMicros = prev ? (prev * 7 + us) / 8 : us;
-            stats->quality = q0;
-            stats->framesEncoded++;
-            // SaveTo() retargets the quality for the next frame. On a static picture we keep
-            // re-encoding until it settles inside the bitrate target: stepping up while there is
-            // room, stepping down for as long as the frame is still too big.
-            const int q1 = vmx.GetQuality(codec);
-            if (needEncode) { refine = true; wentDown = false; refinePasses = 0; needEncode = false; }
-            if (q1 == q0) refine = false;               // inside the target, or pinned at a limit
-            else if (q1 < q0) wentDown = true;          // too big: keep going down
-            else if (wentDown) refine = false;          // was too big, now under: this one is it
-            if (++refinePasses > 60) refine = false;
+        auto release = [&]() {
+            if (held >= 0) giveBack(held);
+            held = -1;
+            havePicture = false;
+            heldCopy.reset();
         };
-        auto send = [&](int64_t ts) {
-            if (outLen <= 0) return;
+        // Hands one raw frame to OMT, which encodes it. Timestamps only ever move forward: when the
+        // picture delay is reduced, frames that would go back in time are skipped.
+        auto transmit = [&](const uint8_t* data, int pitch, int w, int h, PixFmt fmt, int cs, int64_t ts) {
+            if (ts <= lastSentTs) return;
+            lastSentTs = ts;
             OMTMediaFrame f{};
             f.Type = OMTFrameType_Video;
             f.Timestamp = ts;
-            f.Codec = OMTCodec_VMX1;
-            f.Width = cw; f.Height = ch;
-            f.Stride = cw * 2;
+            f.Codec = OmtCodec(fmt);
+            f.Width = w; f.Height = h;
+            f.Stride = pitch;
             f.Flags = OMTVideoFlags_None;
             f.FrameRateN = cfg.fpsN; f.FrameRateD = cfg.fpsD;
-            f.AspectRatio = (float)cw / (float)ch;
-            f.ColorSpace = ccs == 601 ? OMTColorSpace_BT601 : OMTColorSpace_BT709;
-            f.Data = out.data();
-            f.DataLength = outLen;
-            if (omt_send(sender, &f) > 0) {
-                stats->framesSent++;
-                stats->bytesSent += (uint64_t)outLen;
+            f.AspectRatio = (float)w / (float)h;
+            f.ColorSpace = cs == 601 ? OMTColorSpace_BT601 : OMTColorSpace_BT709;
+            f.Data = const_cast<uint8_t*>(data);
+            f.DataLength = (int)FrameBytes(fmt, pitch, h);
+            const int64_t t0 = QpcNow();
+            const int rc = omt_send(sender, &f);
+            const int us = (int)((QpcNow() - t0) * 1'000'000 / QpcFreq());
+            const int prev = stats->encodeMicros.load(std::memory_order_relaxed);
+            stats->encodeMicros = prev ? (prev * 7 + us) / 8 : us;
+            stats->framesEncoded++;
+            if (rc > 0) stats->framesSent++;
+            OMTStatistics vs{};
+            omt_send_getvideostatistics(sender, &vs);
+            stats->bytesSent = (uint64_t)vs.BytesSent;
+        };
+        auto flushDelayed = [&]() {
+            const int64_t now = QpcNow();
+            while (!delayed.empty() && delayed.front().due <= now) {
+                const Delayed& d = delayed.front();
+                transmit(d.data->data(), d.pitch, d.w, d.h, d.fmt, d.cs, d.ts);
+                delayedBytes -= d.data->size();
+                delayed.pop_front();
             }
+        };
+        auto send = [&](int64_t ts) {
+            if (!havePicture) return;
+            const int delayMs = delay ? std::clamp(delay->load(std::memory_order_relaxed), 0, 1000) : 0;
+            if (delayMs == 0 && delayed.empty()) { transmit(heldData, heldPitch, heldW, heldH, heldFmt, heldCs, ts); return; }
+            if (!heldCopy) {
+                const size_t bytes = FrameBytes(heldFmt, heldPitch, heldH);
+                if (delayedBytes + bytes > kMaxDelayedBytes) { stats->framesDropped++; flushDelayed(); return; }
+                for (auto& b : pool) if (b.use_count() == 1) { heldCopy = b; break; }
+                if (!heldCopy) { pool.push_back(std::make_shared<std::vector<uint8_t>>()); heldCopy = pool.back(); }
+                heldCopy->assign(heldData, heldData + bytes);
+            }
+            delayedBytes += heldCopy->size();
+            delayed.push_back({ heldCopy, ts + (int64_t)delayMs * 10'000, QpcNow() + (int64_t)delayMs * freq / 1000,
+                                heldW, heldH, heldPitch, heldCs, heldFmt });
+            flushDelayed();
         };
 
         for (;;) {
@@ -982,10 +964,15 @@ struct VideoEngine::Impl {
                 if (skip && m.type == MsgType::New) returned.push_back(m.slot);
             }
             if (skip) { stats->framesDropped++; continue; }
+            const bool watching = receivers.load(std::memory_order_relaxed);
+            if (!watching) {
+                for (const Delayed& d : delayed) delayedBytes -= d.data->size();
+                delayed.clear();
+            }
+            flushDelayed();
 
             if (m.type == MsgType::Reset) {
-                if (held >= 0) { giveBack(held); held = -1; }
-                needEncode = false; refine = false;
+                release();
                 std::lock_guard<std::mutex> lock(mx);
                 resetAck = true;
                 cvAck.notify_all();
@@ -993,39 +980,54 @@ struct VideoEngine::Impl {
             }
 
             if (m.type == MsgType::New) {
-                if (held >= 0) giveBack(held);
+                release();
                 held = m.slot; heldData = m.data; heldPitch = m.pitch; heldFmt = m.fmt; heldCs = m.cs;
-                if ((!codec || m.w != cw || m.h != ch || m.cs != ccs) && !(m.w == badW && m.h == badH)) {
-                    if (codec) vmx.Destroy(codec);
-                    cw = m.w; ch = m.h; ccs = m.cs;
-                    outLen = 0;
-                    codec = vmx.Create(VmxSize{ cw, ch }, kVmxProfileOmtHq, ccs == 601 ? kVmxColorSpaceBt601 : kVmxColorSpaceBt709);
-                    if (codec) {
-                        const double fps = (double)cfg.fpsN / cfg.fpsD;
-                        const double bytesPerFrame = cfg.mbps * 1'000'000.0 / 8.0 / fps;
-                        const int frameMax = (int)std::min(bytesPerFrame * 1.05, (double)kMaxFrameBytes * 0.95);
-                        const int frameMin = (int)std::min(bytesPerFrame * 0.95, frameMax * 0.9);
-                        vmx.SetEncodingParameters(codec, frameMin, frameMax, SnapQualityFloor(cfg.minQuality), cfg.dcShift);
-                        out.assign((size_t)cw * ch * 3 + 65536, 0);
-                        badW = badH = 0;
-                        if (CaptureErrorIs(L"format")) SetError(L"");
-                    } else {
-                        // libvmx refuses this size (wider than 7680, taller than 4320...): say so
-                        badW = m.w; badH = m.h;
-                        SetError(L"format");
+                heldW = m.w; heldH = m.h;
+                // A capture device delivers its own size: fit it into the chosen output size here
+                // (displays are resized on the GPU before they get this far).
+                if (!cfg.cameraId.empty() && cfg.outW > 0 && cfg.outH > 0 && (m.w != (cfg.outW & ~1) || m.h != (cfg.outH & ~1))) {
+                    int stride = 0;
+                    PixFmt fmt = m.fmt;
+                    if (ScaleFrame(m.data, m.w, m.h, m.pitch, m.fmt, cfg.outW, cfg.outH, scaled, stride, fmt)) {
+                        giveBack(held);
+                        held = -1;
+                        heldData = scaled.data(); heldPitch = stride; heldFmt = fmt;
+                        heldW = cfg.outW & ~1; heldH = cfg.outH & ~1;
                     }
                 }
-                needEncode = codec != nullptr && m.w == cw && m.h == ch;
+                const bool planar = heldFmt == PixFmt::NV12 || heldFmt == PixFmt::YV12 || heldFmt == PixFmt::I420;
+                const int bpp = heldFmt == PixFmt::BGRX ? 4 : planar ? 1 : 2;
+                if (heldFmt == PixFmt::I420) {
+                    // OMT takes YV12 (V before U): swap the chroma planes into our own copy
+                    const size_t y = (size_t)heldPitch * heldH, c = (size_t)(heldPitch / 2) * (heldH / 2);
+                    own.resize(y + 2 * c);
+                    std::memcpy(own.data(), heldData, y);
+                    std::memcpy(own.data() + y, heldData + y + c, c);
+                    std::memcpy(own.data() + y + c, heldData + y, c);
+                    heldData = own.data(); heldFmt = PixFmt::YV12;
+                } else if (!planar && (heldW % 64) != 0 && heldPitch == ((heldW + 63) & ~63) * bpp) {
+                    // libvmx mishandles one exact stride when the width is not a multiple of 64
+                    // (it allocates a scratch buffer, then neither fills nor frees it): repack tightly
+                    const size_t row = (size_t)heldW * bpp;
+                    own.resize(row * heldH);
+                    for (int r = 0; r < heldH; r++) std::memcpy(own.data() + row * r, heldData + (size_t)heldPitch * r, row);
+                    heldData = own.data(); heldPitch = (int)row;
+                }
+                if (held >= 0 && heldData != m.data) { giveBack(held); held = -1; }   // copied: the slot is free
+                // the VMX codec stops at 8K
+                if (heldW > 7680 || heldH > 4320 || heldW < 16 || heldH < 16) {
+                    SetError(L"format");
+                    release();
+                } else {
+                    if (CaptureErrorIs(L"format")) SetError(L"");
+                    havePicture = true;
+                }
+                stats->width = heldW; stats->height = heldH;
             }
 
-            if (codec && receivers.load(std::memory_order_relaxed)) {
-                if (held >= 0 && (needEncode || refine)) encode();
-                send(m.ts);
-            }
-            if (held >= 0 && !needEncode && !refine) { giveBack(held); held = -1; }
+            if (watching) send(m.ts);
         }
-        if (held >= 0) giveBack(held);
-        if (codec) vmx.Destroy(codec);
+        release();
     }
 };
 
@@ -1042,14 +1044,10 @@ bool VideoEngine::Start(void* sender, const VideoConfig& cfg, int64_t originQpc,
     Stop();
     auto d = new Impl();
     d->stats = &stats;
-    if (!d->vmx.Load()) {
-        delete d;
-        error = L"libvmx.dll est introuvable ou incompatible.";
-        return false;
-    }
-    stats.framesSent = 0; stats.framesEncoded = 0; stats.framesDropped = 0; stats.ticksLate = 0; stats.bytesSent = 0;
-    stats.encodeMicros = 0; stats.quality = 0; stats.width = 0; stats.height = 0; stats.captureOk = false;
+    stats.framesSent = 0; stats.framesEncoded = 0; stats.framesDropped = 0; stats.framesRepeated = 0; stats.ticksLate = 0; stats.bytesSent = 0;
+    stats.encodeMicros = 0; stats.width = 0; stats.height = 0; stats.captureOk = false;
     d->sender = static_cast<omt_send_t*>(sender);
+    d->delay = &delayMs_;
     d->cfg = cfg;
     if (d->cfg.fpsN <= 0 || d->cfg.fpsD <= 0) { d->cfg.fpsN = 60; d->cfg.fpsD = 1; }
     d->origin = originQpc;

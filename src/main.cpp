@@ -11,6 +11,8 @@
 
 #include <objbase.h>
 #include <mmsystem.h>
+#include <shellapi.h>
+#include <windowsx.h>
 #include <shlobj.h>
 #include <algorithm>
 #include <cmath>
@@ -31,12 +33,15 @@ constexpr int   kFaderUnity = 480;                 // 0 dB
 constexpr UINT_PTR kMeterTimer = 1, kStatsTimer = 2, kStartupTimer = 3, kSaveTimer = 4;
 constexpr UINT kMsgStart = WM_APP + 2;             // a second launch with --start asks this instance to go live
 constexpr UINT kMsgDevicesChanged = WM_APP + 3;    // the device lists were refreshed in the background
+constexpr UINT kMsgTray = WM_APP + 4;              // notification-area icon events
+enum : UINT { kTrayOpen = 1, kTrayStream, kTrayQuit };
+const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 // window geometry, in device-independent pixels
-constexpr float kW = 910.0f, kH = 594.0f;
+constexpr float kW = 910.0f, kH = 634.0f;
 constexpr float kLeft = 20.0f, kLeftW = 410.0f, kRight = 450.0f, kRightW = 440.0f;
 constexpr float kTop = 66.0f, kRow = 40.0f, kStateTop = 348.0f, kStateRow = 30.0f, kStrip = 80.0f;
-constexpr float kBarY = 548.0f;
+constexpr float kBarY = 588.0f;
 
 struct FpsOption { const wchar_t* label; int n, d; };
 const FpsOption kFps[] = {
@@ -48,9 +53,13 @@ const ResOption kRes[] = {
     { L"Native", 0, 0 }, { L"3840 × 2160", 3840, 2160 }, { L"2560 × 1440", 2560, 1440 },
     { L"1920 × 1080", 1920, 1080 }, { L"1280 × 720", 1280, 720 },
 };
-const wchar_t* const kRates[] = { L"Économique", L"Standard", L"Élevé", L"Maximum", L"Personnalisé" };
-constexpr int kRateCustom = 4;
-const int kDelays[] = { 0, 20, 40, 60, 80, 100, 150, 200, 250, 300 };
+// Encoding quality, done by libomt. "Automatique" follows what the receivers ask for.
+const wchar_t* const kQualities[] = { L"Automatique", L"Économique", L"Standard", L"Haute" };
+const OMTQuality kQualityValues[] = { OMTQuality_Default, OMTQuality_Low, OMTQuality_Medium, OMTQuality_High };
+// Synchronisation: which side is held back, and by how much.
+enum SyncDir { SyncNone = 0, SyncPicture = 1, SyncSound = 2 };
+enum SyncUnit { UnitMs = 0, UnitFrames = 1 };
+constexpr int kMaxSyncMs = 500;
 const wchar_t* const kStripNames[kAudioStrips] = { L"Son du PC", L"Son du PC 2", L"Micro", L"Micro 2" };
 
 float DbToLinear(float db) { return db <= kSilenceDb + 1.0f ? 0.0f : std::pow(10.0f, db / 20.0f); }
@@ -363,14 +372,36 @@ public:
         build();
         loadSettings();
         audio_.Start();
+        addTrayIcon();
         setTimer(kMeterTimer, 33);
         setTimer(kStatsTimer, 500);
         setTimer(kStartupTimer, 700);
     }
     ~MainView() override {
         stopStream();
+        removeTrayIcon();
         audio_.Stop();
         devices_.Stop();
+    }
+
+    // ---- notification area ("system tray")
+
+    void hideToTray() {
+        ShowWindow(hwnd(), SW_HIDE);
+        // the first time, say where the window went
+        if (IniInt(L"app", L"trayHintShown", 0) == 0) {
+            IniSet(L"app", L"trayHintShown", L"1");
+            NOTIFYICONDATAW nid = trayData(NIF_INFO);
+            wcscpy_s(nid.szInfoTitle, L"FluxOMT continue de tourner");
+            wcscpy_s(nid.szInfo, L"La fenêtre est réduite dans la zone de notification. Cliquez sur l'icône pour la rouvrir.");
+            nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+    void restoreFromTray() {
+        ShowWindow(hwnd(), SW_SHOW);
+        ShowWindow(hwnd(), SW_RESTORE);
+        SetForegroundWindow(hwnd());
     }
 
     void startStream() {
@@ -381,30 +412,22 @@ public:
 
         VideoConfig cfg;
         if (sourceIsCamera()) {
-            cfg.cameraId = sourceValue();       // sent at the device's own resolution
+            cfg.cameraId = sourceValue();
         } else {
             cfg.displayName = sourceValue();
             cfg.displayFriendly = MonitorFriendlyName(cfg.displayName.c_str());
             if (cfg.displayFriendly.empty()) cfg.displayFriendly = displayFriendly_;
             else displayFriendly_ = cfg.displayFriendly;
-            const ResOption& res = kRes[std::clamp(res_->current, 0, (int)std::size(kRes) - 1)];
-            cfg.outW = res.w; cfg.outH = res.h;
         }
+        // "Native" sends the source as it comes; any other size is fitted, proportions kept
+        const ResOption& res = kRes[std::clamp(res_->current, 0, (int)std::size(kRes) - 1)];
+        cfg.outW = res.w; cfg.outH = res.h;
         const FpsOption& fps = kFps[std::clamp(fps_->current, 0, (int)std::size(kFps) - 1)];
         cfg.fpsN = fps.n; cfg.fpsD = fps.d;
-        const int preset = rate_->current;
-        if (preset == kRateCustom) {
-            readCustomMbps();
-            cfg.mbps = customMbps_;
-            cfg.minQuality = 44;
-        } else {
-            cfg.mbps = presetMbps(preset);
-            cfg.dcShift = preset == 0 ? 3 : 0;
-        }
         cfg.cursor = cursor_->on && !sourceIsCamera();
         saveSettings();
 
-        sender_ = omt_send_create(Utf8(name).c_str(), OMTQuality_High);
+        sender_ = omt_send_create(Utf8(name).c_str(), kQualityValues[std::clamp(quality_->current, 0, (int)std::size(kQualities) - 1)]);
         if (!sender_) {
             ui::Alert(this, L"Impossible de créer l'émetteur OMT",
                       L"Vérifiez que les ports 6400 à 6600 ne sont pas utilisés par une autre application.", { L"OK" });
@@ -478,12 +501,23 @@ protected:
             if (!live_ && !startRequested_) offerObsPlugin();
         }
     }
-    void onCommand(UINT msg, WPARAM, LPARAM) override {
-        if (msg == kMsgStart) { if (ui::ModalDepth() == 0) startStream(); }
-        else if (msg == kMsgDevicesChanged && !ui::MenuOpen()) {
-            fillSources();
-            for (int i = 0; i < kAudioStrips; i++) fillDevices(i);
+    bool onCommand(UINT msg, WPARAM wp, LPARAM lp) override {
+        if (msg == kMsgStart) { if (ui::ModalDepth() == 0) startStream(); return true; }
+        if (msg == kMsgDevicesChanged) {
+            if (!ui::MenuOpen()) {
+                fillSources();
+                for (int i = 0; i < kAudioStrips; i++) fillDevices(i);
+            }
+            return true;
         }
+        if (msg == kMsgTray) { trayEvent(LOWORD(lp), wp); return true; }
+        if (msg == taskbarCreated_) { addTrayIcon(); return true; }     // Explorer restarted
+        return false;
+    }
+    bool onMinimize() override {
+        if (!trayMinimize_) return false;
+        hideToTray();
+        return true;
     }
     void onClosing() override {
         stopStream();
@@ -530,7 +564,7 @@ private:
         label(L"Vidéo", { kLeft + 6, kBar, 200, 26 }, header);
         ui::Panel* video = panel({ kLeft, kTop, kLeftW, kRow * 6 });
         for (int i = 1; i < 6; i++) video->separators.push_back(kTop + kRow * i);
-        const wchar_t* rows[6] = { L"Nom du flux", L"Source", L"Résolution", L"Images par seconde", L"Débit",
+        const wchar_t* rows[6] = { L"Nom du flux", L"Source", L"Résolution", L"Images par seconde", L"Qualité",
                                    L"Afficher le pointeur de la souris" };
         for (int i = 0; i < 6; i++) label(rows[i], { kLeft + 14, kTop + kRow * i, 240, kRow });
 
@@ -544,28 +578,18 @@ private:
         source_->activated = [this](int i) {
             sourceId_ = source_->data[i];
             updateSourceState();
-            updateRateField();
             saveSettings();
         };
         res_ = popUp(rowRight, kTop + kRow * 2 + 8, 230, rows[2]);
         for (const auto& r : kRes) res_->add(r.label);
-        res_->activated = [this](int) { updateRateField(); saveSettings(); };
+        res_->activated = [this](int) { saveSettings(); };
         fps_ = popUp(rowRight, kTop + kRow * 3 + 8, 230, rows[3]);
         for (const auto& f : kFps) fps_->add(f.label);
-        fps_->activated = [this](int) { updateRateField(); saveSettings(); };
+        fps_->activated = [this](int) { updateSync(); saveSettings(); };
 
-        mbpsText_ = label(L"", { 0, kTop + kRow * 4, 10, kRow }, Font{ 13.0f, Weight::Regular, true }, true, ui::Align::Right);
-        mbpsField_ = add(new ui::TextField);
-        mbpsField_->numeric = true;
-        mbpsField_->alignRight = true;
-        mbpsField_->maxLength = 4;
-        mbpsField_->font = Font{ 13.0f, Weight::Regular, true };
-        mbpsField_->accName = L"Débit personnalisé, en mégabits par seconde";
-        mbpsField_->committed = [this] { readCustomMbps(); };
-        rate_ = popUp(rowRight, kTop + kRow * 4 + 8, 230, rows[4]);
-        for (const wchar_t* r : kRates) rate_->add(r);
-        rate_->activated = [this](int) { updateRateField(); saveSettings(); };
-        rate_->resized = [this] { layoutRate(); };
+        quality_ = popUp(rowRight, kTop + kRow * 4 + 8, 230, rows[4]);
+        for (const wchar_t* q : kQualities) quality_->add(q);
+        quality_->activated = [this](int) { saveSettings(); };
 
         cursor_ = add(new ui::Switch);
         cursor_->r = { rowRight - 34, kTop + kRow * 5 + 10, 34, 20 };
@@ -586,9 +610,10 @@ private:
 
         // ---- mixer
         label(L"Audio", { kRight + 6, kBar, 200, 26 }, header);
-        ui::Panel* mixer = panel({ kRight, kTop, kRightW, kStrip * kAudioStrips + 80 });
+        ui::Panel* mixer = panel({ kRight, kTop, kRightW, kStrip * kAudioStrips + 120 });
         for (int i = 1; i <= kAudioStrips; i++) mixer->separators.push_back(kTop + kStrip * i);
         mixer->separators.push_back(kTop + kStrip * kAudioStrips + 40);
+        mixer->separators.push_back(kTop + kStrip * kAudioStrips + 80);
         const float stripRight = kRight + kRightW - 10.0f;
         const float levelX = kRight + 14 + 30 + 10, levelW = stripRight - 58 - 10 - levelX;
         for (int i = 0; i < kAudioStrips; i++) {
@@ -639,16 +664,32 @@ private:
             limiter_ = label(L"Limiteur", { stripRight - 58, top, 58, 40 }, Font{ 12.0f, Weight::Regular, true }, true, ui::Align::Right);
             limiter_->accName = L"Limiteur";
 
-            const std::wstring delay = L"Retard du son";
-            label(delay, { kRight + 14, top + 40, 200, 40 });
-            delay_ = popUp(stripRight, top + 48, 120, delay);
-            for (int ms : kDelays) delay_->add(ms ? std::to_wstring(ms) + L" ms" : L"Aucun");
-            delay_->activated = [this](int i) { audio_.SetDelay(kDelays[i]); saveSettings(); };
+            label(L"Synchronisation", { kRight + 14, top + 40, 200, 40 });
+            syncDir_ = popUp(stripRight, top + 48, 220, L"Synchronisation du son et de l'image");
+            syncDir_->add(L"Aucun décalage");
+            syncDir_->add(L"Retarder l'image");
+            syncDir_->add(L"Retarder le son");
+            syncDir_->activated = [this](int) { updateSync(); saveSettings(); };
+
+            syncLabel_ = label(L"Décalage", { kRight + 14, top + 80, 200, 40 });
+            syncHint_ = label(L"", { 0, top + 80, 10, 40 }, Font{ 13.0f, Weight::Regular, true }, true, ui::Align::Right);
+            syncField_ = add(new ui::TextField);
+            syncField_->numeric = true;
+            syncField_->alignRight = true;
+            syncField_->maxLength = 3;
+            syncField_->font = Font{ 13.0f, Weight::Regular, true };
+            syncField_->accName = L"Décalage";
+            syncField_->committed = [this] { readSyncValue(); };
+            syncUnit_ = popUp(stripRight, top + 88, 120, L"Unité du décalage");
+            syncUnit_->add(L"ms");
+            syncUnit_->add(L"images");
+            syncUnit_->activated = [this](int unit) { changeSyncUnit(unit); };
+            syncUnit_->resized = [this] { layoutSync(); };
         }
         ui::Label* note = label(L"48 kHz, stéréo. Les sources « Par défaut » suivent le périphérique choisi dans Windows. "
-                                L"Un limiteur à −1 dBFS empêche le mix envoyé de saturer. Le retard du son recale "
-                                L"le son sur l'image quand celle-ci arrive en retard (sortie Bluetooth…).",
-                                { kRight + 6, kTop + kStrip * kAudioStrips + 88, kRightW - 12, 48 }, Font{ 11.0f }, true);
+                                L"Un limiteur à −1 dBFS empêche le mix envoyé de saturer. La synchronisation retarde "
+                                L"l'image ou le son pour les remettre ensemble (micro Bluetooth ou traité, sortie Bluetooth…).",
+                                { kRight + 6, kTop + kStrip * kAudioStrips + 128, kRightW - 12, 48 }, Font{ 11.0f }, true);
         note->wrap = true;
 
         // ---- bottom bar (help first: Tab follows the reading order)
@@ -662,8 +703,13 @@ private:
         const float helpW = help_->naturalWidth();
         help_->r = { start_->r.x - 10 - helpW, kBarY, helpW, 28 };
         help_->clicked = [this] { showReceiveDialog(); };
+        options_ = add(new ui::Button);
+        options_->text = L"Options…";
+        const float optionsW = options_->naturalWidth();
+        options_->r = { help_->r.x - 10 - optionsW, kBarY, optionsW, 28 };
+        options_->clicked = [this] { showOptions(); };
         status_ = add(new Status);
-        status_->r = { kLeft + 6, kBarY, help_->r.x - kLeft - 20, 28 };
+        status_->r = { kLeft + 6, kBarY, options_->r.x - kLeft - 20, 28 };
         status_->accName = L"État";
 
         defaultAction = [this] { if (!live_) startStream(); };
@@ -674,19 +720,66 @@ private:
         };
     }
 
-    // The rate row: [value or field] [unit] [preset pop-up], laid out from the right.
-    void layoutRate() {
-        const float y = kTop + kRow * 4;
-        const bool custom = rate_->current == kRateCustom;
-        const float textW = ui::TextWidth(mbpsText_->text, mbpsText_->font);
-        mbpsText_->r = { rate_->r.x - 6 - textW, y, textW, kRow };
-        mbpsField_->visible = custom;
-        mbpsField_->r = { mbpsText_->r.x - 6 - 56, y + 8, 56, 24 };
-    }
-
     // ---------------------------------------------------------------- settings
 
     void saveSoon() { setTimer(kSaveTimer, 600); }      // wheel and keyboard steps come in bursts
+
+    // ---- synchronisation: a value in ms or in frames, converted with the stream's frame rate
+
+    double syncFps() const { return currentFps(); }
+    int maxSyncValue(int unit) const {
+        return unit == UnitMs ? kMaxSyncMs : std::max(1, (int)std::floor(kMaxSyncMs * syncFps() / 1000.0 + 1e-6));
+    }
+    double syncMs() const {
+        return syncUnit_->current == UnitFrames ? syncValue_ * 1000.0 / syncFps() : (double)syncValue_;
+    }
+    // Only one side is ever delayed: the sound when it is early, the picture when it is early.
+    void applySync() {
+        const int ms = syncDir_->current == SyncNone ? 0 : (int)std::lround(syncMs());
+        audio_.SetDelay(syncDir_->current == SyncSound ? ms : 0);
+        video_.SetDelay(syncDir_->current == SyncPicture ? ms : 0);
+    }
+    // The value as typed, and its equivalent in the other unit beside it.
+    void updateSync() {
+        syncValue_ = std::clamp(syncValue_, 0, maxSyncValue(syncUnit_->current));
+        if (!syncField_->focused) syncField_->setText(std::to_wstring(syncValue_));
+        const bool on = syncDir_->current != SyncNone;
+        syncLabel_->enabled = on;
+        syncField_->enabled = on;
+        syncUnit_->enabled = on;
+        if (syncUnit_->current == UnitFrames) {
+            const double ms = syncMs();
+            syncHint_->text = L"= " + (std::fabs(ms - std::round(ms)) < 0.05 ? std::to_wstring((int)std::lround(ms)) : Fr(ms, 1)) + L" ms";
+        } else {
+            const double frames = syncValue_ * syncFps() / 1000.0;
+            const bool whole = std::fabs(frames - std::round(frames)) < 0.05;
+            const std::wstring n = whole ? std::to_wstring((int)std::lround(frames)) : Fr(frames, 1);
+            syncHint_->text = (whole ? L"= " : L"≈ ") + n + (frames >= 2.0 || (!whole && frames > 1.0) ? L" images" : L" image");
+        }
+        syncHint_->enabled = on;
+        layoutSync();
+        applySync();
+        repaint();
+    }
+    void layoutSync() {
+        const float y = kTop + kStrip * kAudioStrips + 80;
+        syncField_->r = { syncUnit_->r.x - 6 - 48, y + 8, 48, 24 };
+        const float hintW = ui::TextWidth(syncHint_->text, syncHint_->font);
+        syncHint_->r = { syncField_->r.x - 10 - hintW, y, hintW, 40 };
+    }
+    void readSyncValue() {
+        syncValue_ = _wtoi(syncField_->text().c_str());
+        updateSync();
+        saveSettings();
+    }
+    // Switching units keeps the same delay: 50 ms at 60 fps becomes 3 frames, and back.
+    void changeSyncUnit(int unit) {
+        const double fps = syncFps();
+        syncValue_ = unit == UnitFrames ? (int)std::lround(syncValue_ * fps / 1000.0)
+                                        : (int)std::lround(syncValue_ * 1000.0 / fps);
+        updateSync();
+        saveSettings();
+    }
 
     void loadSettings() {
         loading_ = true;
@@ -695,11 +788,11 @@ private:
         displayFriendly_ = IniGet(L"video", L"displayFriendly", L"");
         res_->select(std::clamp(IniInt(L"video", L"resolution", 0), 0, (int)std::size(kRes) - 1));
         fps_->select(std::clamp(IniInt(L"video", L"fps", 0), 0, (int)std::size(kFps) - 1));
-        rate_->select(std::clamp(IniInt(L"video", L"rate", 2), 0, kRateCustom));
-        customMbps_ = std::clamp(IniInt(L"video", L"customMbps", 200), 5, 4000);
+        // older versions stored a bitrate tier (Économique, Standard, Élevé, Maximum, Personnalisé)
+        const int oldRate = IniInt(L"video", L"rate", 2);
+        quality_->select(std::clamp(IniInt(L"video", L"quality", oldRate <= 1 ? oldRate + 1 : 3), 0, (int)std::size(kQualities) - 1));
         cursor_->set(IniInt(L"video", L"cursor", 1) != 0);
         fillSources();
-        updateRateField();
 
         // the microphone stays off until the user picks one: nothing is captured without consent
         const wchar_t* defaults[kAudioStrips] = { L"default", L"off", L"off", L"off" };
@@ -719,11 +812,12 @@ private:
             audio_.SetMuted(i, muted);
             updateStripState(i);
         }
-        const int delay = IniInt(L"audio", L"delay", 0);
-        int d = 0;
-        for (int i = 0; i < (int)std::size(kDelays); i++) if (kDelays[i] <= delay) d = i;
-        delay_->select(d);
-        audio_.SetDelay(kDelays[d]);
+        // synchronisation; the former "delay" setting (sound only, in ms) is taken over
+        const int legacy = IniInt(L"audio", L"delay", 0);
+        syncDir_->select(std::clamp(IniInt(L"audio", L"syncSide", legacy > 0 ? SyncSound : SyncNone), 0, 2));
+        syncUnit_->select(std::clamp(IniInt(L"audio", L"syncUnit", UnitMs), 0, 1));
+        syncValue_ = IniInt(L"audio", L"syncValue", legacy);
+        updateSync();
         loading_ = false;
         applyLiveState();
     }
@@ -737,8 +831,7 @@ private:
         IniSetText(L"video", L"displayFriendly", displayFriendly_);
         IniSet(L"video", L"resolution", std::to_wstring(res_->current));
         IniSet(L"video", L"fps", std::to_wstring(fps_->current));
-        IniSet(L"video", L"rate", std::to_wstring(rate_->current));
-        IniSet(L"video", L"customMbps", std::to_wstring(customMbps_));
+        IniSet(L"video", L"quality", std::to_wstring(quality_->current));
         IniSet(L"video", L"cursor", cursor_->on ? L"1" : L"0");
         for (int i = 0; i < kAudioStrips; i++) {
             const Strip& st = strip_[i];
@@ -747,7 +840,9 @@ private:
             IniSet(L"audio", L"gain" + n, std::to_wstring((int)std::lround(FaderToDb(st.fader->value) * 10.0f)));
             IniSet(L"audio", L"mute" + n, st.mute->on ? L"1" : L"0");
         }
-        IniSet(L"audio", L"delay", std::to_wstring(kDelays[std::clamp(delay_->current, 0, (int)std::size(kDelays) - 1)]));
+        IniSet(L"audio", L"syncSide", std::to_wstring(syncDir_->current));
+        IniSet(L"audio", L"syncUnit", std::to_wstring(syncUnit_->current));
+        IniSet(L"audio", L"syncValue", std::to_wstring(syncValue_));
     }
 
     // ---------------------------------------------------------------- lists
@@ -788,8 +883,7 @@ private:
 
     void updateSourceState() {
         const bool camera = sourceIsCamera();
-        if (camera) res_->select(0);
-        res_->enabled = !live_ && !camera;
+        res_->enabled = !live_;
         cursor_->enabled = !live_ && !camera;
         repaint();
     }
@@ -822,65 +916,154 @@ private:
         repaint();
     }
 
-    // ---------------------------------------------------------------- bitrate
+    // ---------------------------------------------------------------- frame rate
 
-    int outputHeight() const {
-        if (sourceIsCamera()) return 1080;      // the device decides; assume Full HD for the bitrate tier
-        const int r = res_->current;
-        if (r > 0 && r < (int)std::size(kRes)) return kRes[r].h;
-        const std::wstring name = sourceValue();
-        for (const auto& d : displays_)
-            if (d.deviceName == name) return d.height;
-        return displays_.empty() ? 1080 : displays_[0].height;
-    }
     double currentFps() const {
         const FpsOption& f = kFps[std::clamp(fps_->current, 0, (int)std::size(kFps) - 1)];
         return (double)f.n / f.d;
     }
-    // Targets follow the Open Media Transport quality tiers (defined at 60 fps), scaled to the frame rate.
-    double presetMbps(int preset) const {
-        static const struct { int h; double lq, sq, hq; } table[] = {
-            { 4320, 400, 600, 1200 }, { 2160, 200, 300, 600 }, { 1440, 120, 300, 450 },
-            { 1080, 86, 200, 260 },   { 720, 45, 68, 136 },    { 0, 24, 36, 72 },
-        };
-        const int h = outputHeight();
-        double v = 260;
-        for (const auto& row : table) {
-            if (h >= row.h) {
-                v = preset == 0 ? row.lq : preset == 1 ? row.sq : preset == 2 ? row.hq : row.hq * 2.0;
-                break;
-            }
-        }
-        return v * currentFps() / 60.0;
-    }
-    void readCustomMbps() {
-        if (rate_->current != kRateCustom) return;
-        customMbps_ = std::clamp(_wtoi(mbpsField_->text().c_str()), 5, 4000);
-        mbpsField_->setText(std::to_wstring(customMbps_));
-        saveSettings();
-        repaint();
-    }
-    // A preset shows its bitrate as plain text; "Personnalisé" turns it into an editable field.
-    void updateRateField() {
-        const int preset = rate_->current;
-        if (preset == kRateCustom) {
-            if (!mbpsField_->focused) mbpsField_->setText(std::to_wstring(customMbps_));
-            mbpsText_->text = L"Mb/s";
-        } else {
-            mbpsText_->text = std::to_wstring((int)std::lround(presetMbps(preset))) + L" Mb/s";
-        }
-        mbpsField_->enabled = !live_;
-        layoutRate();
-        repaint();
-    }
 
     // ---------------------------------------------------------------- state
 
+    // ---- notification area
+
+    NOTIFYICONDATAW trayData(UINT flags) const {
+        NOTIFYICONDATAW nid{ sizeof(nid) };
+        nid.hWnd = hwnd();
+        nid.uID = 1;
+        nid.uFlags = flags;
+        return nid;
+    }
+    void addTrayIcon() {
+        NOTIFYICONDATAW nid = trayData(NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP);
+        nid.uCallbackMessage = kMsgTray;
+        nid.hIcon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                      GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+        wcscpy_s(nid.szTip, live_ ? L"FluxOMT — en direct" : L"FluxOMT — hors ligne");
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        Shell_NotifyIconW(NIM_ADD, &nid);
+        nid.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        if (nid.hIcon) DestroyIcon(nid.hIcon);
+    }
+    void updateTrayTip() {
+        NOTIFYICONDATAW nid = trayData(NIF_TIP | NIF_SHOWTIP);
+        std::wstring tip = live_ ? L"FluxOMT — en direct" : L"FluxOMT — hors ligne";
+        if (live_ && !address_.empty()) tip += L"\n" + address_;
+        wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+    void removeTrayIcon() {
+        NOTIFYICONDATAW nid = trayData(0);
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+    void trayEvent(UINT event, WPARAM anchor) {
+        if (event == NIN_SELECT || event == NIN_KEYSELECT || event == WM_LBUTTONUP) {
+            if (IsWindowVisible(hwnd()) && !minimized() && GetForegroundWindow() == hwnd()) hideToTray();
+            else restoreFromTray();
+            return;
+        }
+        if (event != WM_CONTEXTMENU) return;
+        HMENU menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, kTrayOpen, L"Ouvrir FluxOMT");
+        AppendMenuW(menu, MF_STRING | (ui::ModalDepth() ? MF_GRAYED : 0), kTrayStream, live_ ? L"Arrêter le flux" : L"Démarrer le flux");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (ui::ModalDepth() ? MF_GRAYED : 0), kTrayQuit, L"Quitter");
+        SetMenuDefaultItem(menu, kTrayOpen, FALSE);
+        SetForegroundWindow(hwnd());        // so that the menu closes when clicking elsewhere
+        const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                                          GET_X_LPARAM(anchor), GET_Y_LPARAM(anchor), hwnd(), nullptr);
+        DestroyMenu(menu);
+        PostMessageW(hwnd(), WM_NULL, 0, 0);
+        if (cmd == kTrayOpen) restoreFromTray();
+        else if (cmd == kTrayStream) { if (live_) stopStream(); else startStream(); }
+        else if (cmd == kTrayQuit) {
+            if (live_) restoreFromTray();       // the confirmation needs the window
+            close();
+        }
+    }
+
+    // ---- launch with Windows
+
+    static std::wstring ExePath() {
+        std::wstring path(1024, L'\0');
+        const DWORD n = GetModuleFileNameW(nullptr, path.data(), (DWORD)path.size());
+        path.resize(n);
+        return path;
+    }
+    static bool AutostartEnabled() {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return false;
+        const bool present = RegQueryValueExW(key, L"FluxOMT", nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+        RegCloseKey(key);
+        return present;
+    }
+    static void SetAutostart(bool on) {
+        HKEY key = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return;
+        if (on) {
+            const std::wstring command = L"\"" + ExePath() + L"\" --autorun";
+            RegSetValueExW(key, L"FluxOMT", 0, REG_SZ, reinterpret_cast<const BYTE*>(command.c_str()), (DWORD)((command.size() + 1) * sizeof(wchar_t)));
+        } else {
+            RegDeleteValueW(key, L"FluxOMT");
+        }
+        RegCloseKey(key);
+    }
+
+    void showOptions() {
+        const float width = 480.0f, margin = 20.0f, rowH = 40.0f, panelW = width - 2 * margin;
+        ui::View dlg(this, L"Options", width, 100, false);
+        const float top = ui::View::kBar + 10;
+        const wchar_t* texts[4] = { L"Lancer FluxOMT au démarrage de Windows",
+                                    L"Démarrer réduit dans la zone de notification",
+                                    L"Démarrer le flux automatiquement",
+                                    L"Réduire la fenêtre dans la zone de notification" };
+        ui::Panel* group = dlg.panel({ margin, top, panelW, rowH * 4 });
+        for (int i = 1; i < 4; i++) group->separators.push_back(top + rowH * i);
+        ui::Switch* sw[4] = {};
+        ui::Label* lbl[4] = {};
+        for (int i = 0; i < 4; i++) {
+            const float indent = (i == 1 || i == 2) ? 16.0f : 0.0f;     // the two that depend on the first
+            lbl[i] = dlg.label(texts[i], { margin + 14 + indent, top + rowH * i, panelW - 80 - indent, rowH });
+            sw[i] = dlg.add(new ui::Switch);
+            sw[i]->r = { margin + panelW - 10 - 34, top + rowH * i + 10, 34, 20 };
+            sw[i]->accName = texts[i];
+        }
+        sw[0]->set(AutostartEnabled());
+        sw[1]->set(IniInt(L"app", L"startMinimized", 1) != 0);
+        sw[2]->set(IniInt(L"app", L"autoStream", 0) != 0);
+        sw[3]->set(trayMinimize_);
+        auto sync = [&] {
+            for (int i = 1; i <= 2; i++) { sw[i]->enabled = sw[0]->on; lbl[i]->enabled = sw[0]->on; }
+            dlg.repaint();
+        };
+        sw[0]->toggled = [&](bool on) { SetAutostart(on); sync(); };
+        sw[1]->toggled = [](bool on) { IniSet(L"app", L"startMinimized", on ? L"1" : L"0"); };
+        sw[2]->toggled = [](bool on) { IniSet(L"app", L"autoStream", on ? L"1" : L"0"); };
+        sw[3]->toggled = [this](bool on) { trayMinimize_ = on; IniSet(L"app", L"trayMinimize", on ? L"1" : L"0"); };
+        sync();
+        float y = top + rowH * 4 + 10;
+        ui::Label* note = dlg.label(L"Les deux réglages du milieu s'appliquent au lancement avec Windows. L'icône dans la zone de "
+                                    L"notification rouvre la fenêtre ; son clic droit démarre ou arrête le flux, ou quitte.",
+                                    { margin + 6, y, panelW - 12, 48 }, Font{ 11.0f }, true);
+        note->wrap = true;
+        y += 48 + 10;
+        auto* done = dlg.add(new ui::Button);
+        done->text = L"OK";
+        done->accName = L"OK";
+        done->kind = ui::Button::Primary;
+        done->r = { width - margin - 90, y, 90, 28 };
+        done->clicked = [&dlg] { dlg.endModal(0); };
+        dlg.defaultAction = done->clicked;
+        dlg.resize(width, y + 28 + 18);
+        dlg.setFocus(done, false);
+        dlg.runModal();
+    }
+
     void applyLiveState() {
         name_->enabled = !live_;
-        for (ui::PopUp* p : { source_, fps_, rate_ }) p->enabled = !live_;
+        for (ui::PopUp* p : { source_, fps_, quality_ }) p->enabled = !live_;
         updateSourceState();
-        updateRateField();
         start_->text = live_ ? L"Arrêter le flux" : L"Démarrer le flux";
         start_->kind = live_ ? ui::Button::Destructive : ui::Button::Primary;
         for (ui::Label* l : stat_) {
@@ -888,6 +1071,7 @@ private:
             l->secondary = !live_;
         }
         if (focused() && !focused()->enabled) setFocus(nullptr);
+        updateTrayTip();
         updateStatus();
         repaint();
     }
@@ -924,7 +1108,7 @@ private:
     }
 
     void updateMeters() {
-        if (minimized()) return;
+        if (minimized() || !IsWindowVisible(hwnd())) return;
         const int64_t now = QpcNow() * 1000 / QpcFreq();
         const float dt = lastMeterAt_ ? std::min(0.25f, (now - lastMeterAt_) / 1000.0f) : 0.033f;
         lastMeterAt_ = now;
@@ -1128,16 +1312,22 @@ private:
     // ---------------------------------------------------------------- data
 
     bool startRequested_ = false, showInCapture_ = false;
+    bool trayMinimize_ = IniInt(L"app", L"trayMinimize", 1) != 0;
+    const UINT taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
+    ui::Button* options_ = nullptr;
     DeviceCache devices_;
 
     ui::TextField* name_ = nullptr;
     ui::PopUp*  source_ = nullptr;
     ui::PopUp*  res_ = nullptr;
     ui::PopUp*  fps_ = nullptr;
-    ui::PopUp*  rate_ = nullptr;
-    ui::PopUp*  delay_ = nullptr;
-    ui::TextField* mbpsField_ = nullptr;
-    ui::Label*  mbpsText_ = nullptr;
+    ui::PopUp*  quality_ = nullptr;
+    ui::PopUp*  syncDir_ = nullptr;
+    ui::PopUp*  syncUnit_ = nullptr;
+    ui::TextField* syncField_ = nullptr;
+    ui::Label*  syncLabel_ = nullptr;
+    ui::Label*  syncHint_ = nullptr;
+    int syncValue_ = 0;
     ui::Switch* cursor_ = nullptr;
     ui::Button* start_ = nullptr;
     ui::Button* help_ = nullptr;
@@ -1151,7 +1341,6 @@ private:
     std::wstring sourceId_;             // "screen|<display>" or "camera|<device>"
     std::wstring displayFriendly_;      // the monitor's name, to find it again after a renumbering
     bool loading_ = false;
-    int customMbps_ = 200;
 
     AudioEngine audio_;
     VideoEngine video_;
@@ -1216,11 +1405,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
         for (const auto& c : EnumerateCameras()) PrintLine(L"camera|" + c.id + L"\t" + c.name);
         return 0;
     }
-    const bool start = cmd.find(L"--start") != std::wstring::npos;
+    // launched by Windows at sign-in (Options): settings decide whether to stay hidden and go live
+    const bool autorun = cmd.find(L"--autorun") != std::wstring::npos;
+    const bool start = cmd.find(L"--start") != std::wstring::npos || (autorun && IniInt(L"app", L"autoStream", 0) != 0);
+    const bool hidden = cmd.find(L"--minimized") != std::wstring::npos || (autorun && IniInt(L"app", L"startMinimized", 1) != 0);
 
     HANDLE single = CreateMutexW(nullptr, TRUE, L"FluxOMT.SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND other = FindWindowW(L"FluxOMTMain", nullptr)) {
+            ShowWindow(other, SW_SHOW);
             ShowWindow(other, SW_RESTORE);
             SetForegroundWindow(other);
             if (start) PostMessageW(other, kMsgStart, 0, 0);
@@ -1240,7 +1433,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
     int code = 0;
     {
         MainView window(start, cmd.find(L"--show-in-capture") != std::wstring::npos);
-        window.show(show);
+        if (!hidden) window.show(show);         // hidden: only the notification-area icon
         // "FluxOMT.exe --start" goes live immediately (handy for a shortcut in the Startup folder).
         if (start) window.startStream();
         code = ui::Run();

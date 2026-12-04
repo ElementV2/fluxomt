@@ -25,10 +25,11 @@ public:
     CameraCapture();
     ~CameraCapture();
 
-    // Opens the device and starts streaming, preferring its largest mode that reaches the
-    // requested frame rate. Only ids of devices currently enumerated are accepted.
+    // Opens the device and starts streaming, preferring a mode that reaches the requested frame
+    // rate and, when wantW x wantH is given, the smallest mode at least that large (else the
+    // largest). Only ids of devices currently enumerated are accepted.
     // Open and Close may block for a while: call them from a worker thread with COM initialised.
-    bool Open(const std::wstring& id, int fpsN, int fpsD);
+    bool Open(const std::wstring& id, int fpsN, int fpsD, int wantW = 0, int wantH = 0);
     void Close();
     bool IsOpen() const;
 

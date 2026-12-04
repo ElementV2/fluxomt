@@ -484,17 +484,22 @@ struct CameraCapture::Impl : FrameTarget {
         fresh = true;
     }
 
-    // Picks the device mode: the largest picture among those reaching the wanted frame rate.
+    // A device mode worth trying, best first.
+    struct Mode {
+        AM_MEDIA_TYPE* mt = nullptr;
+        double score = 0;
+        REFERENCE_TIME interval = 0;        // frame interval to ask for
+    };
+
+    // Ranks the device modes: the largest picture among those reaching the wanted frame rate.
     // MJPEG modes count as Full HD at most: above that, decoding costs more than the picture gains,
     // and a native YUV mode that reaches the frame rate in Full HD is preferred.
-    // Only for hardware: a virtual camera already outputs what its application was set to.
-    void ChooseFormat(ICaptureGraphBuilder2* builder, double wantFps) {
-        ComPtr<IAMStreamConfig> config;
-        if (FAILED(builder->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, source.Get(), IID_PPV_ARGS(&config))) || !config) return;
+    // Many webcams list every mode twice, with a VIDEOINFOHEADER and a VIDEOINFOHEADER2 header;
+    // Windows' MJPEG decoder only takes the former, so at equal merit it comes first.
+    static std::vector<Mode> RankModes(IAMStreamConfig* config, double wantFps, int wantW, int wantH) {
+        std::vector<Mode> list;
         int count = 0, size = 0;
-        if (FAILED(config->GetNumberOfCapabilities(&count, &size)) || size != sizeof(VIDEO_STREAM_CONFIG_CAPS)) return;
-        struct Candidate { AM_MEDIA_TYPE* mt; double score; REFERENCE_TIME interval; };
-        std::vector<Candidate> list;
+        if (FAILED(config->GetNumberOfCapabilities(&count, &size)) || size != sizeof(VIDEO_STREAM_CONFIG_CAPS)) return list;
         for (int i = 0; i < count; i++) {
             AM_MEDIA_TYPE* mt = nullptr;
             VIDEO_STREAM_CONFIG_CAPS caps{};
@@ -508,27 +513,36 @@ struct CameraCapture::Impl : FrameTarget {
             const REFERENCE_TIME chosen = std::clamp(wanted, fastest, std::max(fastest, slowest));
             const double fps = chosen > 0 ? (double)kTicksPerSecond / chosen : 0.0;
             double area = (double)vh.bih.biWidth * std::abs(vh.bih.biHeight);
-            if (mt->subtype == MEDIASUBTYPE_MJPG && area > kFullHdArea) area = kFullHdArea - 1.0;
-            const double score = (fps >= wantFps * 0.98 ? 1e13 : fps * 1e9) + area * 10.0 + rank;
+            if (wantW > 0 && wantH > 0) {
+                // a chosen output size: the smallest mode that covers it (no upscaling, no wasted
+                // decoding), otherwise the largest one below it
+                const bool covers = vh.bih.biWidth >= wantW && std::abs(vh.bih.biHeight) >= wantH;
+                area = covers ? 2e7 - (area - (double)wantW * wantH) : area;
+            } else if (mt->subtype == MEDIASUBTYPE_MJPG && area > kFullHdArea) {
+                area = kFullHdArea - 1.0;
+            }
+            const double score = (fps >= wantFps * 0.98 ? 1e13 : fps * 1e9) + area * 10.0 + rank +
+                                 (mt->formattype == FORMAT_VideoInfo ? 0.5 : 0.0);
             list.push_back({ mt, score, chosen });
         }
-        std::sort(list.begin(), list.end(), [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
-        // the device may refuse a frame interval it advertised as a range: retry with its own
-        // nominal interval, then fall back to the next mode
-        for (Candidate& c : list) {
-            auto setInterval = [&](REFERENCE_TIME interval) {
-                if (c.mt->formattype == FORMAT_VideoInfo) reinterpret_cast<VIDEOINFOHEADER*>(c.mt->pbFormat)->AvgTimePerFrame = interval;
-                else if (c.mt->formattype == FORMAT_VideoInfo2) reinterpret_cast<VIDEOINFOHEADER2*>(c.mt->pbFormat)->AvgTimePerFrame = interval;
-            };
-            VideoHeaderInfo vh;
-            VideoHeader(*c.mt, vh);
-            const REFERENCE_TIME nominal = vh.interval;
-            if (c.interval > 0) setInterval(c.interval);
-            if (SUCCEEDED(config->SetFormat(c.mt))) break;
-            setInterval(nominal);
-            if (SUCCEEDED(config->SetFormat(c.mt))) break;
-        }
-        for (Candidate& c : list) DeleteMediaType(c.mt);
+        std::stable_sort(list.begin(), list.end(), [](const Mode& a, const Mode& b) { return a.score > b.score; });
+        return list;
+    }
+
+    // Asks the device for `mode`; it may refuse a frame interval it advertised as a range, then
+    // its own nominal interval is used.
+    static bool ApplyMode(IAMStreamConfig* config, Mode& mode) {
+        auto setInterval = [&](REFERENCE_TIME interval) {
+            if (mode.mt->formattype == FORMAT_VideoInfo) reinterpret_cast<VIDEOINFOHEADER*>(mode.mt->pbFormat)->AvgTimePerFrame = interval;
+            else if (mode.mt->formattype == FORMAT_VideoInfo2) reinterpret_cast<VIDEOINFOHEADER2*>(mode.mt->pbFormat)->AvgTimePerFrame = interval;
+        };
+        VideoHeaderInfo vh;
+        VideoHeader(*mode.mt, vh);
+        const REFERENCE_TIME nominal = vh.interval;
+        if (mode.interval > 0) setInterval(mode.interval);
+        if (SUCCEEDED(config->SetFormat(mode.mt))) return true;
+        setInterval(nominal);
+        return SUCCEEDED(config->SetFormat(mode.mt));
     }
 
     bool Fail(const wchar_t* step, HRESULT hr) {
@@ -539,7 +553,52 @@ struct CameraCapture::Impl : FrameTarget {
         return false;
     }
 
-    bool Open(const std::wstring& id, int fpsN, int fpsD) {
+    // Builds the graph device -> (decoder) -> sink, with `mode` when given (else the device's own
+    // current mode), and starts it.
+    bool Build(IMoniker* moniker, IBindCtx* bind, Mode* mode) {
+        HRESULT hr;
+        if (FAILED(hr = moniker->BindToObject(bind, nullptr, IID_PPV_ARGS(&source))) || !source) return Fail(L"BindToObject", hr);
+        ComPtr<ICaptureGraphBuilder2> builder;
+        if (FAILED(hr = CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&graph)))) return Fail(L"FilterGraph", hr);
+        if (FAILED(hr = CoCreateInstance(CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&builder)))) return Fail(L"CaptureGraphBuilder2", hr);
+        builder->SetFiltergraph(graph.Get());
+        sink = new SinkFilter(this);
+        if (FAILED(hr = graph->AddFilter(source.Get(), L"Source"))) return Fail(L"AddFilter source", hr);
+        if (FAILED(hr = graph->AddFilter(sink, L"FluxOMT sink"))) return Fail(L"AddFilter sink", hr);
+        if (mode) {
+            ComPtr<IAMStreamConfig> config;
+            if (FAILED(builder->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, source.Get(), IID_PPV_ARGS(&config))) || !config ||
+                !ApplyMode(config.Get(), *mode))
+                return Fail(L"mode refusé", VFW_E_TYPE_NOT_ACCEPTED);
+        }
+        // The sink only accepts layouts the encoder takes as they are; when the device offers
+        // something else (MJPEG webcams...), DirectShow inserts the decoder by itself.
+        hr = builder->RenderStream(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, source.Get(), nullptr, sink);
+        if (FAILED(hr) || !sink->Pin().Connected())
+            hr = builder->RenderStream(nullptr, &MEDIATYPE_Video, source.Get(), nullptr, sink);
+        if (FAILED(hr) || !sink->Pin().Connected()) return Fail(L"RenderStream", FAILED(hr) ? hr : E_FAIL);
+        if (!Configure(sink->Pin().Type())) return Fail(L"format vidéo", E_FAIL);
+
+        // Webcams lengthen their exposure in dim light and drop to 15 fps or less to do it ("low
+        // light compensation"). For a live stream a steady frame rate matters more: ask for it
+        // (KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY = 19, value 0 = keep the frame rate).
+        ComPtr<IAMCameraControl> camera;
+        if (SUCCEEDED(source.As(&camera))) {
+            long minV = 0, maxV = 0, step = 0, def = 0, caps = 0;
+            if (SUCCEEDED(camera->GetRange(19, &minV, &maxV, &step, &def, &caps)) && minV <= 0 && maxV >= 0)
+                camera->Set(19, 0, CameraControl_Flags_Manual);
+        }
+
+        // No reference clock: deliver every frame as soon as the device produces it.
+        ComPtr<IMediaFilter> mediaFilter;
+        if (SUCCEEDED(graph.As(&mediaFilter))) mediaFilter->SetSyncSource(nullptr);
+        if (FAILED(hr = graph.As(&control))) return Fail(L"IMediaControl", hr);
+        if (FAILED(hr = control->Run())) return Fail(L"Run", hr);
+        open = true;
+        return true;
+    }
+
+    bool Open(const std::wstring& id, int fpsN, int fpsD, int wantW, int wantH) {
         { std::lock_guard<std::mutex> lock(mx); error.clear(); }
         // Only a device that is actually present: the id comes from a settings file, and binding an
         // arbitrary moniker string could instantiate anything.
@@ -554,33 +613,45 @@ struct CameraCapture::Impl : FrameTarget {
         ULONG eaten = 0;
         ComPtr<IMoniker> moniker;
         if (FAILED(hr = MkParseDisplayName(bind.Get(), id.c_str(), &eaten, &moniker)) || !moniker) return Fail(L"MkParseDisplayName", hr);
-        if (FAILED(hr = moniker->BindToObject(bind.Get(), nullptr, IID_PPV_ARGS(&source))) || !source) return Fail(L"BindToObject", hr);
 
-        ComPtr<ICaptureGraphBuilder2> builder;
-        if (FAILED(hr = CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&graph)))) return Fail(L"FilterGraph", hr);
-        if (FAILED(hr = CoCreateInstance(CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&builder)))) return Fail(L"CaptureGraphBuilder2", hr);
-        builder->SetFiltergraph(graph.Get());
-        sink = new SinkFilter(this);
-        if (FAILED(hr = graph->AddFilter(source.Get(), L"Source"))) return Fail(L"AddFilter source", hr);
-        if (FAILED(hr = graph->AddFilter(sink, L"FluxOMT sink"))) return Fail(L"AddFilter sink", hr);
+        // Hardware: rank its modes. A virtual camera already outputs what its application was set
+        // to, so it is taken as it is.
+        const double wantFps = (double)fpsN / fpsD;
+        std::vector<Mode> modes;
+        if (id.find(L"@device:sw:") == std::wstring::npos) {
+            ComPtr<IBaseFilter> probe;
+            if (SUCCEEDED(moniker->BindToObject(bind.Get(), nullptr, IID_PPV_ARGS(&probe))) && probe) {
+                ComPtr<ICaptureGraphBuilder2> builder;
+                ComPtr<IAMStreamConfig> config;
+                if (SUCCEEDED(CoCreateInstance(CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&builder))) &&
+                    SUCCEEDED(builder->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, probe.Get(), IID_PPV_ARGS(&config))) && config)
+                    modes = RankModes(config.Get(), wantFps, wantW, wantH);
+            }
+        }
 
-        if (id.find(L"@device:sw:") == std::wstring::npos) ChooseFormat(builder.Get(), (double)fpsN / fpsD);
-
-        // The sink only accepts layouts the encoder takes as they are; when the device offers
-        // something else (MJPEG webcams...), DirectShow inserts the decoder by itself.
-        hr = builder->RenderStream(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, source.Get(), nullptr, sink);
-        if (FAILED(hr) || !sink->Pin().Connected())
-            hr = builder->RenderStream(nullptr, &MEDIATYPE_Video, source.Get(), nullptr, sink);
-        if (FAILED(hr) || !sink->Pin().Connected()) return Fail(L"RenderStream", FAILED(hr) ? hr : E_FAIL);
-        if (!Configure(sink->Pin().Type())) return Fail(L"format vidéo", E_FAIL);
-
-        // No reference clock: deliver every frame as soon as the device produces it.
-        ComPtr<IMediaFilter> mediaFilter;
-        if (SUCCEEDED(graph.As(&mediaFilter))) mediaFilter->SetSyncSource(nullptr);
-        if (FAILED(hr = graph.As(&control))) return Fail(L"IMediaControl", hr);
-        if (FAILED(hr = control->Run())) return Fail(L"Run", hr);
-        open = true;
-        return true;
+        // A mode can be accepted by the device and still not connect (no decoder for that header,
+        // bandwidth): try the best few in turn, then the device's own default.
+        bool ok = false;
+        std::wstring firstError;
+        const size_t tries = std::min<size_t>(modes.size(), 6);
+        for (size_t i = 0; i <= tries && !ok; i++) {
+            Mode* mode = i < tries ? &modes[i] : nullptr;
+            ok = Build(moniker.Get(), bind.Get(), mode);
+            if (!ok) {
+                std::wstring why;
+                { std::lock_guard<std::mutex> lock(mx); why = error; }
+                if (firstError.empty()) firstError = why;
+                Close();
+                // a device in use by another application will not open in any mode: stop here
+                if (why.find(L"800705AA") != std::wstring::npos || why.find(L"80070005") != std::wstring::npos) break;
+            }
+        }
+        for (Mode& m : modes) DeleteMediaType(m.mt);
+        if (!ok) {
+            std::lock_guard<std::mutex> lock(mx);
+            if (!firstError.empty()) error = firstError;
+        }
+        return ok;
     }
 
     void Close() {
@@ -608,10 +679,10 @@ CameraCapture::~CameraCapture() {
     delete d_;
 }
 
-bool CameraCapture::Open(const std::wstring& id, int fpsN, int fpsD) {
+bool CameraCapture::Open(const std::wstring& id, int fpsN, int fpsD, int wantW, int wantH) {
     Close();
     if (fpsN <= 0 || fpsD <= 0) { fpsN = 60; fpsD = 1; }
-    if (d_->Open(id, fpsN, fpsD)) return true;
+    if (d_->Open(id, fpsN, fpsD, wantW, wantH)) return true;
     const std::wstring why = Error();
     d_->Close();
     std::lock_guard<std::mutex> lock(d_->mx);
