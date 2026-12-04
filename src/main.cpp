@@ -1474,16 +1474,24 @@ private:
         lastFrames_ = frames; lastBytes_ = bytes; lastStatsAt_ = now;
         const int connections = omt_send_connections(sender_);
         const int w = video_.stats.width.load(), h = video_.stats.height.load();
+        // Nobody connected: nothing is encoded nor sent (FluxOMT waits for a receiver), and the
+        // lines say so rather than showing a dash.
+        const bool waiting = connections <= 0;
         const std::wstring values[6] = {
-            connections > 0 ? Fr(fps, 2) : L"—",
-            connections > 0 ? Fr(mbps, 0) + L" Mb/s" : L"—",
-            connections > 0 ? Fr(video_.stats.encodeMicros.load() / 1000.0, 1) + L" ms" : L"—",
-            std::to_wstring(connections),
+            waiting ? L"en pause" : Fr(fps, 2),
+            waiting ? L"0 Mb/s" : Fr(mbps, 0) + L" Mb/s",
+            waiting ? L"en pause" : Fr(video_.stats.encodeMicros.load() / 1000.0, 1) + L" ms",
+            waiting ? L"en attente d'un récepteur" : std::to_wstring(connections),
             std::to_wstring(video_.stats.framesDropped.load() + video_.stats.ticksLate.load()),
             w > 0 ? std::to_wstring(w) + L" × " + std::to_wstring(h) : L"—",
         };
         for (int i = 0; i < 6; i++) {
-            if (stat_[i]->text != values[i]) { stat_[i]->text = values[i]; stat_[i]->repaint(); }
+            const bool grey = waiting && i < 4;         // a state, not a measure
+            if (stat_[i]->text != values[i] || stat_[i]->secondary != grey) {
+                stat_[i]->text = values[i];
+                stat_[i]->secondary = grey;
+                stat_[i]->repaint();
+            }
         }
     }
 
