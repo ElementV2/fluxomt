@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FluxOMT VERSION 1.6.11 LANGUAGES CXX RC)
+project(FluxOMT VERSION 1.6.12 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -57,6 +57,7 @@ add_executable(FluxOMT WIN32
   src/obs.cpp
   src/update.cpp
   src/preview.cpp
+  src/overlay.cpp
   ${GEN_DIR}/app.rc
   ${GEN_DIR}/convert_vs.h
   ${GEN_DIR}/convert_ps.h)

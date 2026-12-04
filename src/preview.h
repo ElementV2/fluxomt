@@ -11,6 +11,7 @@
 #include <memory>
 
 class VideoEngine;
+class OverlayCamera;
 
 struct PreviewSettings {
     bool camera = false;
@@ -18,9 +19,11 @@ struct PreviewSettings {
     int outW = 0, outH = 0;         // output size; 0 = native
     bool cursor = true;             // displays: draw the pointer
     VideoEngine* live = nullptr;    // live with a camera: thumbnails come from the engine
+    OverlayCamera* overlay = nullptr;   // displays: the camera laid over it, placed here with the mouse
     std::wstring caption;           // under the picture: what is sent
     bool operator==(const PreviewSettings& o) const {
-        return camera == o.camera && id == o.id && outW == o.outW && outH == o.outH && cursor == o.cursor && live == o.live;
+        return camera == o.camera && id == o.id && outW == o.outW && outH == o.outH && cursor == o.cursor && live == o.live &&
+               overlay == o.overlay;
     }
 };
 
@@ -33,6 +36,7 @@ public:
     void configure(const PreviewSettings& settings);   // restarts the capture when the source changed
     void pause();                                       // stops capturing (the camera is released) until configure()
     void placeBeside(ui::View* owner);
+    std::function<void()> placed;                       // the overlay camera was moved or resized
 
 protected:
     bool onCommand(UINT msg, WPARAM wp, LPARAM lp) override;

@@ -5,6 +5,7 @@
 #include "camera.h"
 #include "obs.h"
 #include "preview.h"
+#include "overlay.h"
 #include "ui.h"
 #include "update.h"
 #include "version.h"
@@ -45,10 +46,10 @@ enum : UINT { kTrayOpen = 1, kTrayStream, kTrayQuit, kTrayMultiviewer };
 const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 // window geometry, in device-independent pixels
-constexpr float kW = 910.0f, kH = 594.0f;     // the Multiviewer's minimum size too (viewer.cpp)
+constexpr float kW = 910.0f, kH = 634.0f;     // the Multiviewer's minimum size too (viewer.cpp)
 constexpr float kLeft = 20.0f, kLeftW = 410.0f, kRight = 450.0f, kRightW = 440.0f;
-constexpr float kTop = 66.0f, kRow = 40.0f, kStateTop = 348.0f, kStateRow = 30.0f, kStrip = 80.0f;
-constexpr float kBarY = 548.0f;               // 20 below the "État du flux" panel
+constexpr float kTop = 66.0f, kRow = 40.0f, kStateTop = 388.0f, kStateRow = 30.0f, kStrip = 80.0f;
+constexpr float kBarY = 588.0f;               // 20 below the "État du flux" panel
 
 struct FpsOption { const wchar_t* label; int n, d; };
 const FpsOption kFps[] = {
@@ -570,6 +571,7 @@ public:
         const FpsOption& fps = kFps[std::clamp(fps_->current, 0, (int)std::size(kFps) - 1)];
         cfg.fpsN = fps.n; cfg.fpsD = fps.d;
         cfg.cursor = cursor_->on && !sourceIsCamera();
+        if (!sourceIsCamera()) cfg.overlay = overlay_;      // laid over screens only
         saveSettings();
 
         sender_ = omt_send_create(Utf8(name).c_str(), kQualityValues[std::clamp(quality_->current, 0, (int)std::size(kQualities) - 1)]);
@@ -728,11 +730,11 @@ private:
 
         // ---- video
         label(L"Vidéo", { kLeft + 6, kBar, 200, 26 }, header);
-        ui::Panel* video = panel({ kLeft, kTop, kLeftW, kRow * 6 });
-        for (int i = 1; i < 6; i++) video->separators.push_back(kTop + kRow * i);
-        const wchar_t* rows[6] = { L"Nom du flux", L"Source", L"Résolution", L"Images par seconde", L"Qualité",
+        ui::Panel* video = panel({ kLeft, kTop, kLeftW, kRow * 7 });
+        for (int i = 1; i < 7; i++) video->separators.push_back(kTop + kRow * i);
+        const wchar_t* rows[7] = { L"Nom du flux", L"Source", L"Caméra incrustée", L"Résolution", L"Images par seconde", L"Qualité",
                                    L"Afficher le pointeur de la souris" };
-        for (int i = 0; i < 6; i++) label(rows[i], { kLeft + 14, kTop + kRow * i, 240, kRow });
+        for (int i = 0; i < 7; i++) label(rows[i], { kLeft + 14, kTop + kRow * i, 240, kRow });
 
         name_ = add(new ui::TextField);
         name_->r = { rowRight - 210, kTop + 8, 210, 24 };
@@ -751,21 +753,31 @@ private:
             saveSettings();
             showPreview();          // which one it was: see it
         };
-        res_ = popUp(rowRight, kTop + kRow * 2 + 8, 230, rows[2]);
+        // a camera over the screen: placed and resized in the preview, which opens for it
+        pipCam_ = popUp(rowRight, kTop + kRow * 2 + 8, 230, rows[2]);
+        pipCam_->refresh = [this] { devices_.RefreshSoon(); fillPipCameras(); };
+        pipCam_->activated = [this](int i) {
+            overlay_->SetDevice(pipCam_->data[i]);
+            updateOverlayActive();
+            saveSettings();
+            if (!pipCam_->data[i].empty()) showPreview();
+            else refreshPreview();
+        };
+        res_ = popUp(rowRight, kTop + kRow * 3 + 8, 230, rows[3]);
         for (const auto& r : kRes) res_->add(r.label);
         res_->activated = [this](int) { saveSettings(); refreshPreview(); };
-        fps_ = popUp(rowRight, kTop + kRow * 3 + 8, 230, rows[3]);
+        fps_ = popUp(rowRight, kTop + kRow * 4 + 8, 230, rows[4]);
         for (const auto& f : kFps) fps_->add(f.label);
         fps_->activated = [this](int) { updateSync(); saveSettings(); refreshPreview(); };
 
-        quality_ = popUp(rowRight, kTop + kRow * 4 + 8, 230, rows[4]);
+        quality_ = popUp(rowRight, kTop + kRow * 5 + 8, 230, rows[5]);
         for (const wchar_t* q : kQualities) quality_->add(q);
         quality_->activated = [this](int) { saveSettings(); };
         quality_->refresh = [this] { updateQualityLabels(); };
 
         cursor_ = add(new ui::Switch);
-        cursor_->r = { rowRight - 34, kTop + kRow * 5 + 10, 34, 20 };
-        cursor_->accName = rows[5];
+        cursor_->r = { rowRight - 34, kTop + kRow * 6 + 10, 34, 20 };
+        cursor_->accName = rows[6];
         cursor_->toggled = [this](bool) { saveSettings(); refreshPreview(); };
 
         // ---- stream state
@@ -974,7 +986,11 @@ private:
         const int oldRate = IniInt(L"video", L"rate", 2);
         quality_->select(std::clamp(IniInt(L"video", L"quality", oldRate <= 1 ? oldRate + 1 : 3), 0, (int)std::size(kQualities) - 1));
         cursor_->set(IniInt(L"video", L"cursor", 1) != 0);
+        overlay_->SetDevice(UnescapeLegacy(IniGet(L"video", L"overlay", L"")));
+        overlay_->SetPlace(IniInt(L"video", L"overlayX", 7000) / 10000.0f, IniInt(L"video", L"overlayY", 6600) / 10000.0f,
+                           IniInt(L"video", L"overlayW", 2700) / 10000.0f);
         fillSources();
+        fillPipCameras();
 
         // the microphone stays off until the user picks one: nothing is captured without consent
         const wchar_t* defaults[kAudioStrips] = { L"default", L"off", L"off", L"off" };
@@ -1018,6 +1034,12 @@ private:
         IniSet(L"video", L"fps", std::to_wstring(fps_->current));
         IniSet(L"video", L"quality", std::to_wstring(quality_->current));
         IniSet(L"video", L"cursor", cursor_->on ? L"1" : L"0");
+        IniSet(L"video", L"overlay", overlay_->Device());
+        float ox, oy, ow;
+        overlay_->Place(ox, oy, ow);
+        IniSet(L"video", L"overlayX", std::to_wstring((int)std::lround(ox * 10000)));
+        IniSet(L"video", L"overlayY", std::to_wstring((int)std::lround(oy * 10000)));
+        IniSet(L"video", L"overlayW", std::to_wstring((int)std::lround(ow * 10000)));
         for (int i = 0; i < kAudioStrips; i++) {
             const Strip& st = strip_[i];
             const std::wstring n = std::to_wstring(i);
@@ -1034,6 +1056,25 @@ private:
     // ---------------------------------------------------------------- lists
 
     bool sourceIsCamera() const { return sourceId_.rfind(L"camera|", 0) == 0; }
+
+    // The cameras that can be laid over the screen ("Aucune" first).
+    void fillPipCameras() {
+        const auto snap = devices_.Get();
+        const std::wstring chosen = overlay_->Device();
+        pipCam_->clear();
+        pipCam_->add(L"Aucune", L"");
+        for (const auto& c : snap.cameras) pipCam_->add(c.name, c.id);
+        int sel = pipCam_->find(chosen);
+        if (sel < 0) {
+            pipCam_->add(L"Caméra déconnectée", chosen);
+            sel = (int)pipCam_->items.size() - 1;
+        }
+        pipCam_->select(sel);
+    }
+    // The overlay camera is open only while its picture is used: on air, or in the preview.
+    void updateOverlayActive() {
+        overlay_->SetActive(!sourceIsCamera() && !overlay_->Device().empty() && (live_ || preview_ != nullptr));
+    }
     std::wstring sourceValue() const {
         const size_t bar = sourceId_.find(L'|');
         return bar == std::wstring::npos ? std::wstring() : sourceId_.substr(bar + 1);
@@ -1071,6 +1112,8 @@ private:
         const bool camera = sourceIsCamera();
         res_->enabled = !live_;
         cursor_->enabled = !live_ && !camera;
+        pipCam_->enabled = !camera;     // laid over screens; it can change while on air
+        updateOverlayActive();
         updateQualityLabels();          // another source: another native size
         repaint();
     }
@@ -1391,6 +1434,7 @@ private:
         p.outW = res.w; p.outH = res.h;
         p.cursor = cursor_->on && !p.camera;
         p.live = live_ && p.camera ? &video_ : nullptr;
+        p.overlay = p.camera ? nullptr : overlay_.get();
         std::wstring size;
         if (res.w) size = std::to_wstring(res.w) + L" × " + std::to_wstring(res.h);
         else if (!p.camera) {
@@ -1404,10 +1448,12 @@ private:
         if (sourceId_.empty()) return;
         if (!preview_) {
             preview_ = std::make_unique<PreviewWindow>(this, [this] { PostMessageW(hwnd(), kMsgPreviewClosed, 0, 0); });
+            preview_->placed = [this] { saveSettings(); };      // the overlay camera was moved
             preview_->placeBeside(this);
             preview_->show(SW_SHOWNOACTIVATE);
         }
         video_.WantThumbnails(true);
+        updateOverlayActive();
         preview_->configure(previewSettings());
         eye_->on = true;
         eye_->repaint();
@@ -1441,6 +1487,7 @@ private:
         if (!preview_) return;
         preview_.reset();
         video_.WantThumbnails(false);
+        updateOverlayActive();
         eye_->on = false;
         eye_->repaint();
     }
@@ -1731,6 +1778,8 @@ private:
     ui::PopUp*  res_ = nullptr;
     ui::PopUp*  fps_ = nullptr;
     ui::PopUp*  quality_ = nullptr;
+    ui::PopUp*  pipCam_ = nullptr;
+    std::shared_ptr<OverlayCamera> overlay_ = std::make_shared<OverlayCamera>();
     ui::PopUp*  syncDir_ = nullptr;
     ui::PopUp*  syncUnit_ = nullptr;
     int syncUnitShown_ = UnitMs;            // the unit syncValue_ is expressed in

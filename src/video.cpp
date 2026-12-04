@@ -10,6 +10,7 @@
 // When nothing changed on screen no GPU work happens: the last picture is simply sent again.
 #include "video.h"
 #include "camera.h"
+#include "overlay.h"
 #include "scale.h"
 #include "libomt.h"
 
@@ -77,8 +78,9 @@ struct ShaderParams {
     int   taps;
     int   linearInput;      // the desktop arrived as linear scRGB (HDR desktop, old duplication API)
     float pad[2];
+    float pipRect[4];       // the camera laid over the picture: x0, y0, x1, y1 in output pixels (empty: none)
 };
-static_assert(sizeof(ShaderParams) == 80, "constant buffer layout");
+static_assert(sizeof(ShaderParams) == 96, "constant buffer layout");
 
 
 } // namespace
@@ -236,6 +238,14 @@ struct VideoEngine::Impl {
     ComPtr<ID3D11Texture2D>        staging[kSlots];
     int outW = 0, outH = 0;
 
+    // the camera laid over the screen: its picture at its size on screen, in a texture
+    ComPtr<ID3D11Texture2D>          pipTex;
+    ComPtr<ID3D11ShaderResourceView> pipSrv;
+    int      pipW = 0, pipH = 0;
+    uint64_t pipSeq = 0;
+    RECT     pipRect{};                 // where it is drawn in the output (empty: not drawn)
+    std::vector<uint8_t> pipFrame, pipScaled, pipBgra;
+
     // pointer
     ComPtr<ID3D11ShaderResourceView> curColor, curXor;
     int   curW = 0, curH = 0;
@@ -302,6 +312,7 @@ struct VideoEngine::Impl {
         rt.Reset(); rtv.Reset();
         desk.Reset(); deskSrv.Reset();
         curColor.Reset(); curXor.Reset();
+        pipTex.Reset(); pipSrv.Reset(); pipW = pipH = 0; pipSeq = 0; pipRect = {};
         blankSrv.Reset(); raster.Reset(); sampler.Reset(); cb.Reset(); ps.Reset(); vs.Reset();
         dup.Reset(); output.Reset();
         if (ctx) { ctx->ClearState(); ctx->Flush(); }
@@ -591,6 +602,55 @@ struct VideoEngine::Impl {
         return true;
     }
 
+    // The camera laid over the screen: its newest picture, resized on the CPU to its size in the
+    // output and converted to BGRX, goes into a small texture the conversion pass reads. True
+    // when what is drawn changed (a new camera picture, or the camera moved).
+    bool UpdatePip() {
+        OverlayCamera* o = cfg.overlay.get();
+        if (!o || outW <= 0 || outH <= 0 || o->Device().empty()) {
+            const bool was = pipRect.right > pipRect.left;
+            pipRect = {};
+            return was;
+        }
+        const RECT r = o->RectIn(outW, outH);
+        const int w = r.right - r.left, h = r.bottom - r.top;
+        CameraFrame f;
+        const bool fresh = o->Frame(pipSeq, pipFrame, f);
+        const bool moved = r.left != pipRect.left || r.top != pipRect.top || r.right != pipRect.right || r.bottom != pipRect.bottom;
+        if (!fresh) {
+            // moved or resized between two pictures: the last one, stretched, until the next
+            if (!moved || !pipSrv) return false;
+            pipRect = r;
+            return true;
+        }
+        {
+            int stride = 0;
+            PixFmt fmt;
+            if (!ScaleFrame(pipFrame.data(), f.width, f.height, f.stride, f.fmt, w, h, pipScaled, stride, fmt)) return false;
+            const int cs = f.colorSpace ? f.colorSpace : (f.height >= 720 ? 709 : 601);
+            int tw = 0, th = 0;
+            MakeThumbnail(pipScaled.data(), w, h, stride, fmt, cs, w, h, w, h, pipBgra, tw, th);
+            if (tw != w || th != h) return false;
+            if (!pipTex || pipW != w || pipH != h) {
+                pipTex.Reset(); pipSrv.Reset();
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+                td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                td.SampleDesc.Count = 1;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                if (FAILED(dev->CreateTexture2D(&td, nullptr, &pipTex)) || FAILED(dev->CreateShaderResourceView(pipTex.Get(), nullptr, &pipSrv))) {
+                    pipTex.Reset(); pipSrv.Reset();
+                    return false;
+                }
+                pipW = w; pipH = h;
+            }
+            ctx->UpdateSubresource(pipTex.Get(), 0, nullptr, pipBgra.data(), (UINT)w * 4, 0);
+        }
+        pipRect = r;
+        return true;
+    }
+
     // Renders the current desktop into a free staging slot. Returns the slot, or -1.
     int Render() {
         const bool swap = rotation == DXGI_MODE_ROTATION_ROTATE90 || rotation == DXGI_MODE_ROTATION_ROTATE270;
@@ -630,6 +690,11 @@ struct VideoEngine::Impl {
         const double shrink = 1.0 / scale;
         p.taps = shrink <= 1.001 ? 1 : std::min(4, (int)std::ceil(shrink - 0.001));
         p.linearInput = texFmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1 : 0;
+        const bool showPip = pipSrv && pipRect.right > pipRect.left;
+        if (showPip) {
+            p.pipRect[0] = (float)pipRect.left;  p.pipRect[1] = (float)pipRect.top;
+            p.pipRect[2] = (float)pipRect.right; p.pipRect[3] = (float)pipRect.bottom;
+        }
 
         ctx->UpdateSubresource(cb.Get(), 0, nullptr, &p, 0, 0);
         D3D11_VIEWPORT vp{ 0, 0, (float)(w / 2), (float)h, 0, 1 };
@@ -644,8 +709,8 @@ struct VideoEngine::Impl {
         ID3D11Buffer* cbs[] = { cb.Get() };
         ctx->PSSetConstantBuffers(0, 1, cbs);
         ID3D11ShaderResourceView* srvs[] = { deskSrv.Get(), showCursor ? curColor.Get() : blankSrv.Get(),
-                                             showCursor ? curXor.Get() : blankSrv.Get() };
-        ctx->PSSetShaderResources(0, 3, srvs);
+                                             showCursor ? curXor.Get() : blankSrv.Get(), showPip ? pipSrv.Get() : blankSrv.Get() };
+        ctx->PSSetShaderResources(0, 4, srvs);
         ID3D11SamplerState* smps[] = { sampler.Get() };
         ctx->PSSetSamplers(0, 1, smps);
         ctx->Draw(3, 0);
@@ -784,7 +849,10 @@ struct VideoEngine::Impl {
                 ReleaseDevice();
                 pending = -1;
                 dirty = true;
-            } else if (dev && dirty && !stillDrawing) {
+            } else if (dev && hasReceivers && cfg.overlay && UpdatePip()) {
+                dirty = true;
+            }
+            if (!deviceLost && dev && dirty && !stillDrawing) {
                 if (!hasReceivers) {
                     // Nobody is watching: spend nothing on rendering, and make sure a receiver that
                     // connects later starts from the current desktop rather than from an old frame.

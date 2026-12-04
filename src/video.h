@@ -2,6 +2,9 @@
 // device (DirectShow) -> libomt (VMX encode, network).
 #pragma once
 #include "common.h"
+#include <memory>
+
+class OverlayCamera;
 
 struct VideoConfig {
     std::wstring displayName;   // GDI device name (\.\DISPLAY1); empty = first display
@@ -10,6 +13,7 @@ struct VideoConfig {
     int  outW = 0, outH = 0;    // 0 = native resolution
     int  fpsN = 60, fpsD = 1;
     bool cursor = true;
+    std::shared_ptr<OverlayCamera> overlay;     // a camera laid over the screen (screens only)
 };
 
 struct VideoStats {

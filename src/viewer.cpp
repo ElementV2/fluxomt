@@ -464,7 +464,7 @@ public:
         wakers_->set({ renderer_->waker() });
 
         load();
-        setResizable(910, 594);             // the size of FluxOMT's window (main.cpp)
+        setResizable(910, 634);             // the size of FluxOMT's window (main.cpp)
         discovery_ = std::make_unique<Discovery>([this] { PostMessageW(hwnd(), kMsgSources, 0, 0); });
         setTimer(kInfoTimer, 250);
         if (Updater::DueForAutomaticCheck()) updater_.check(hwnd(), kMsgUpdate, false, 4000);

@@ -12,7 +12,7 @@ Recevez-le dans vMix, OBS Studio ou le **FluxOMT Multiviewer** fourni avec.
 
 ## Points forts
 
-- **Écran ou caméra** : n'importe quel écran, webcam, carte d'acquisition, caméra virtuelle d'OBS ou de vMix.
+- **Écran ou caméra** : n'importe quel écran, webcam, carte d'acquisition, caméra virtuelle d'OBS ou de vMix. Une **caméra incrustée** par-dessus l'écran, placée et redimensionnée à la souris.
 - **Image maîtrisée** : native ou de 720p à 2160p, de 24 à 60 images/s à la cadence exacte (59,94 compris). Le débit estimé de chaque qualité s'affiche avant de diffuser.
 - **Mixeur audio** : quatre pistes (deux sons du PC, deux entrées) avec vumètres, limiteur et synchronisation son/image. Une piste peut prendre le son d'**une seule application** (le jeu, Chrome) ou **tout sauf une** (Discord : personne ne s'entend en retour). Le bouton **Mono** fait partir des deux côtés un micro branché sur une seule entrée d'une paire.
 - **Léger** : capture et conversion sur le GPU. Sans récepteur, rien n'est encodé ni envoyé.
@@ -30,6 +30,7 @@ Aucun droit administrateur : FluxOMT et FluxOMT Multiviewer s'ajoutent au menu D
 ## Démarrage rapide
 
 1. Choisissez la **source**, la **résolution**, la **cadence** et la **qualité**. L'œil à côté de « Source » ouvre un petit aperçu de ce qui sera envoyé.
+   Pour ajouter votre webcam par-dessus l'écran, choisissez-la dans **Caméra incrustée**, puis placez-la dans l'aperçu : glissez-la pour la déplacer, tirez un coin pour la redimensionner ; elle s'aimante aux bords.
 2. Réglez les pistes audio : le son du PC est actif, les micros sont désactivés par défaut.
 3. Cliquez sur **Démarrer le flux**. Il apparaît sur le réseau sous le nom `NOM-DU-PC (Nom du flux)`.
 
@@ -70,6 +71,7 @@ double-clic la ferment ; laissée ouverte, elle revient au lancement suivant.
 | Réglage | Choix |
 |---|---|
 | Source | un écran ou un périphérique vidéo ; deux écrans identiques sont distingués par leur place (« à gauche », « à droite ») |
+| Caméra incrustée | une caméra par-dessus l'écran, placée dans l'aperçu ; composée sur la carte graphique, elle peut changer ou disparaître en direct |
 | Résolution | native, 3840 × 2160, 2560 × 1440, 1920 × 1080, 1280 × 720 ; proportions conservées |
 | Images par seconde | 60, 59,94, 50, 30, 29,97, 25, 24 |
 | Qualité | Automatique (suit les récepteurs), Économique, Standard, Haute, avec le débit estimé de chacune |
