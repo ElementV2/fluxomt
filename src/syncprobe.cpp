@@ -37,7 +37,7 @@ void SyncProbe::Clear() {
     lastGrid_.clear();
 }
 
-void SyncProbe::Video(const uint8_t* data, int w, int h, int pitch, PixFmt fmt, int64_t ts) {
+void SyncProbe::Video(const uint8_t* data, int w, int h, int pitch, PixFmt fmt, int64_t ts, int64_t shown) {
     if (!data || w < kGridW || h < kGridH) return;
     // a 32 x 18 grid of brightness, 9 samples per cell
     std::vector<float> g(kGridW * kGridH);
@@ -81,7 +81,7 @@ void SyncProbe::Video(const uint8_t* data, int w, int h, int pitch, PixFmt fmt, 
     }
     lastGrid_ = std::move(g);
     if (pictures_.size() >= kMaxPictures) return;
-    pictures_.push_back({ ts, ns ? screen / ns : 0.0f, nc ? camera / nc : 0.0f, cameraRepeat ? -1.0f : (nc ? motion / nc : 0.0f) });
+    pictures_.push_back({ ts, ns ? screen / ns : 0.0f, nc ? camera / nc : 0.0f, cameraRepeat ? -1.0f : (nc ? motion / nc : 0.0f), shown });
 }
 
 void SyncProbe::Audio(int strip, const float* x, int frames, int64_t ts) {
@@ -133,8 +133,20 @@ std::vector<int64_t> FlashOnsets(const std::vector<SyncProbe::Picture>& p, bool 
     const float lo = Percentile(v, 0.2), hi = Percentile(v, 0.98);
     // a filmed screen flashes less than the screen itself, but still clearly
     if (hi - lo < (cameraPart ? 0.06f : 0.15f)) return {};
-    const float thr = (lo + hi) / 2;
-    return Crossings(p, [&](const SyncProbe::Picture& e) { return cameraPart ? e.camera : e.screen; }, thr, lo + (hi - lo) * 0.3f, gap);
+    const float thr = (lo + hi) / 2, rearm = lo + (hi - lo) * 0.3f;
+    // The screen's flashes are timed by when Windows presented the picture, when known: that is
+    // the picture's timestamp, except for a lone change behind pictures already sent, stamped a
+    // little late so that timestamps keep moving forward (what the stream carries on a screen in
+    // motion is the presentation time).
+    std::vector<int64_t> out;
+    bool armed = false;
+    int64_t last = INT64_MIN / 2;
+    for (const auto& e : p) {
+        const float x = cameraPart ? e.camera : e.screen;
+        if (x < rearm) armed = true;
+        if (armed && x >= thr && e.ts - last >= gap) { out.push_back(!cameraPart && e.shown ? e.shown : e.ts); last = e.ts; armed = false; }
+    }
+    return out;
 }
 
 std::vector<int64_t> BeepOnsets(const std::vector<SyncProbe::Sound>& s, int64_t gap) {
@@ -142,8 +154,10 @@ std::vector<int64_t> BeepOnsets(const std::vector<SyncProbe::Sound>& s, int64_t 
     std::vector<float> v;
     for (const auto& e : s) v.push_back(e.tone);
     const float floor = Percentile(v, 0.5), peak = Percentile(v, 0.995);
-    if (peak < std::max(0.0015f, floor * 10)) return {};
-    const float thr = std::max({ 0.001f, floor * 6, peak * 0.25f });
+    // a microphone far from the loudspeakers hears the beeps faintly: what counts is that they
+    // stand well clear of what it hears the rest of the time
+    if (peak < std::max(0.0004f, floor * 10)) return {};
+    const float thr = std::max({ 0.0003f, floor * 6, peak * 0.25f });
     return Crossings(s, [](const SyncProbe::Sound& e) { return e.tone; }, thr, thr * 0.5f, gap);
 }
 

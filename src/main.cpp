@@ -639,6 +639,7 @@ public:
         timeBeginPeriod(1);
         SetGpuPriority(true);
         const int64_t origin = QpcNow() + QpcFreq() / 20;
+        streamOrigin_ = origin;
         std::wstring error;
         if (preview_) preview_->pause();        // a camera opened by the preview must be free for the stream
         video_.WantThumbnails(preview_ != nullptr);
@@ -1884,6 +1885,7 @@ private:
     AudioEngine audio_;
     VideoEngine video_;
     omt_send_t* sender_ = nullptr;
+    int64_t streamOrigin_ = 0;          // the stream's clock origin, on the QPC clock
     bool live_ = false;
     std::wstring address_;
     int64_t liveSince_ = 0, lastMeterAt_ = 0, lastStatsAt_ = 0;
@@ -1901,7 +1903,7 @@ struct MainView::SyncDialog : ui::View {
     enum class Job { None, Screen, CameraMire, CameraClaps } job = Job::None;
     enum class Step { Idle, Warming, Running, Settling } step = Step::Idle;
     int64_t stepAt = 0;
-    bool startedStream = false;
+    bool startedStream = false, external = false;
     std::shared_ptr<SyncProbe> probe;
     std::unique_ptr<Mire> mire;
     int pcStrip = -1;
@@ -2078,7 +2080,13 @@ struct MainView::SyncDialog : ui::View {
         if (overlay && ow > 0 && oh > 0) cam = m->overlay_->RectIn(ow, oh);
         probe->SetCameraRect(cam);
         probe->Clear();
-        if (job == Job::CameraClaps) {
+        // FLUXOMT_SYNC_EXTERNAL (development): no pattern of ours; something else on the screen
+        // flashes and beeps at the same instants (the Multiviewer playing a synced test source)
+        wchar_t ext[8] = {};
+        external = job == Job::Screen && GetEnvironmentVariableW(L"FLUXOMT_SYNC_EXTERNAL", ext, 8) > 0;
+        if (external) {
+            screenText->markup = L"Mesure d'une mire externe…";
+        } else if (job == Job::CameraClaps) {
             camText->markup = L"<b>Tapez 8 fois dans vos mains face à la caméra</b>, une fois par seconde, mains bien visibles.";
         } else {
             // the pattern: on the screen sent, or (a filmed pattern) where FluxOMT is
@@ -2093,7 +2101,12 @@ struct MainView::SyncDialog : ui::View {
             std::wstring device;
             const std::wstring& id = m->strip_[pcStrip >= 0 ? pcStrip : 0].devId;
             if (job == Job::Screen && !id.empty() && id.rfind(L"app", 0) != 0) device = id;   // a playback device: the beeps go there
-            mire = std::make_unique<Mire>(where, device, 10, 1000, job == Job::Screen ? 2500 : 6000,
+            // 1007 ms apart, not one second: a camera's pictures come at a fixed pace (25, 30, 50,
+            // 60 a second, or half of it in dim light), and flashes a whole second apart would all
+            // fall at the same point between two of its pictures. The measure would then be off by
+            // up to half a camera picture, the same way each time, with nothing to show for it.
+            // 7 ms more each time walks the flashes across the camera's pace.
+            mire = std::make_unique<Mire>(where, device, 10, 1007, job == Job::Screen ? 2500 : 6000,
                                           job == Job::Screen ? L"Mesure de la synchronisation : ne touchez à rien"
                                                              : L"Tournez la caméra vers cet écran : la mesure commence dans quelques secondes");
             (job == Job::Screen ? screenText : camText)->markup = L"Mesure en cours…";
@@ -2124,6 +2137,7 @@ struct MainView::SyncDialog : ui::View {
                     if (n > 0) { text->markup = L"Mesure en cours… " + std::to_wstring(n) + L" sur 10"; repaint(); }
                     if (!mire->Done()) return;
                 }
+                if (external && since < 12.5) return;
             }
             // what was sent last is still on its way through the delays: wait for it
             step = Step::Settling;
@@ -2160,6 +2174,69 @@ struct MainView::SyncDialog : ui::View {
             const auto flashes = FlashOnsets(pictures, false, gap);
             const auto beeps = BeepOnsets(probe->Sounds(pcStrip), gap);
             const SyncResult r = PairEvents(flashes, beeps, RealDeltas(flashes.size()), window, 10);
+            // FLUXOMT_SYNC_LOG=<file>: every strip's figure, to compare the capture paths
+            wchar_t logPath[MAX_PATH] = {};
+            if (GetEnvironmentVariableW(L"FLUXOMT_SYNC_LOG", logPath, MAX_PATH)) {
+                if (FILE* log = _wfopen(logPath, L"a")) {
+                    // the same flashes, timed by when Windows presented the picture they are in
+                    std::vector<int64_t> shownAt;
+                    std::vector<double> stampLag;
+                    for (int64_t t : flashes)
+                        for (const auto& pic : pictures)
+                            if (pic.ts == t && pic.shown) { shownAt.push_back(pic.shown); stampLag.push_back((t - pic.shown) / 10'000.0); }
+                    fprintf(log, "screen stamps: %.1f ms before the tick; last window of new pictures: age min %.1f, mean %.1f ms (%d windows)\n",
+                            m->video_.stats.stampBackMicros.load() / 1000.0, m->video_.stats.ageMinMicros.load() / 1000.0,
+                            m->video_.stats.ageMeanMicros.load() / 1000.0, m->video_.stats.ageWindows.load());
+                    if (!stampLag.empty()) {
+                        for (double v : stampLag) fprintf(log, " %.1f", v);
+                        fprintf(log, "  <- each flash: stamp minus presentation\n");
+                        std::sort(stampLag.begin(), stampLag.end());
+                        fprintf(log, "picture: stamped %.1f ms after Windows presented it (median of %zu; min %.1f, max %.1f)\n",
+                                stampLag[stampLag.size() / 2], stampLag.size(), stampLag.front(), stampLag.back());
+                        const SyncResult y = PairEvents(shownAt, beeps, RealDeltas(shownAt.size()), window, 10);
+                        fprintf(log, "strip %d against the presentation time instead of the stamp: sound after picture %.1f ms, spread %.1f, %d pairs\n",
+                                pcStrip, y.offsetMs, y.spreadMs, y.pairs);
+                    }
+                    // a camera filming the pattern: how late it sees the flash, and each strip against it
+                    const auto seen = FlashOnsets(pictures, true, gap);
+                    for (int64_t t : flashes) fprintf(log, " %.1f", (t - kTimestampBase) / 10'000.0 + m->streamOrigin_ * 1000.0 / QpcFreq());
+                    fprintf(log, "  <- each flash: when Windows presented it (ms on the system clock)\n");
+                    {
+                        float lo = 1, hi = 0;
+                        int known = 0;
+                        for (const auto& pic : pictures) { lo = std::min(lo, pic.screen); hi = std::max(hi, pic.screen); if (pic.shown) known++; }
+                        fprintf(log, "found: %zu flashes on the screen, %zu by the camera, %zu beeps on strip %d; %zu pictures (%d with a presentation time), screen brightness %.3f to %.3f\n",
+                                flashes.size(), seen.size(), beeps.size(), pcStrip, pictures.size(), known, lo, hi);
+                    }
+                    if (overlay) {
+                        for (int64_t t : flashes) {
+                            int64_t best = 0;
+                            for (int64_t u : seen) if (!best || std::llabs(u - t) < std::llabs(best - t)) best = u;
+                            if (best) fprintf(log, " %.1f", (best - t) / 10'000.0);
+                        }
+                        fprintf(log, "  <- each flash: camera after screen\n");
+                        const SyncResult c = PairEvents(flashes, seen, {}, window, 10);
+                        fprintf(log, "camera: sees the flash %.1f ms after the screen shows it, spread %.1f, %d pairs\n", c.offsetMs, c.spreadMs, c.pairs);
+                        for (int i = 0; i < kAudioStrips; i++) {
+                            if (m->strip_[i].devId == L"off") continue;
+                            const SyncResult x = PairEvents(seen, BeepOnsets(probe->Sounds(i), gap), RealDeltas(seen.size()), window, 10);
+                            fprintf(log, "strip %d against the camera: sound after picture %.1f ms, spread %.1f, %d pairs\n", i, x.offsetMs, x.spreadMs, x.pairs);
+                        }
+                    }
+                    for (int i = 0; i < kAudioStrips; i++) {
+                        if (m->strip_[i].devId == L"off") continue;
+                        const auto snd = probe->Sounds(i);
+                        const SyncResult x = PairEvents(flashes, BeepOnsets(snd, gap), RealDeltas(flashes.size()), window, 10);
+                        std::vector<float> tone;
+                        for (const auto& e : snd) tone.push_back(e.tone);
+                        std::sort(tone.begin(), tone.end());
+                        fprintf(log, "strip %d (%ls): sound after picture %.1f ms, spread %.1f, %d pairs; device clock %.1f ms ahead of arrival; strip delay %d ms; 3150 Hz median %.5f, peak %.5f\n",
+                                i, m->strip_[i].devId.substr(0, 12).c_str(), x.offsetMs, x.spreadMs, x.pairs, m->audio_.StripClockAheadMs(i), m->strip_[i].delay->ms,
+                                tone.empty() ? 0.f : tone[tone.size() / 2], tone.empty() ? 0.f : tone.back());
+                    }
+                    fclose(log);
+                }
+            }
             if (r.ok) {
                 haveScreen = true; dPc = r.offsetMs;
                 text->markup = Describe(L"Le son du PC", r.offsetMs, L"l'image") + Detail(r);

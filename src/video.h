@@ -27,6 +27,9 @@ struct VideoStats {
     std::atomic<int> encodeMicros{0};         // time spent in omt_send (encode + queue)
     std::atomic<int> width{0}, height{0};
     std::atomic<bool> captureOk{false};
+    // diagnostics of the screen timestamps, in microseconds: how far before its tick a picture is
+    // stamped, and the ages (tick minus presentation) of the last window of new pictures
+    std::atomic<int> stampBackMicros{0}, ageMinMicros{0}, ageMeanMicros{0}, ageWindows{0};
 };
 
 struct DisplayInfo {

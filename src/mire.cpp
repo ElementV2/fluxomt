@@ -3,8 +3,11 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <dwmapi.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 namespace {
 const wchar_t* const kMireClass = L"FluxOMTMire";
@@ -35,12 +38,22 @@ Mire::Mire(const RECT& screen, const std::wstring& device, int count, int period
                             screen.left, screen.top, screen.right - screen.left, screen.bottom - screen.top, nullptr, nullptr, inst, this);
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     UpdateWindow(hwnd_);
+    if (!message_.empty()) {
+        // the message: a strip of its own over the bottom of the screen (the flashing window is
+        // drawn by Direct3D)
+        const int w = std::min<int>(screen.right - screen.left, 1100), h = 64;
+        label_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kMireClass, L"", WS_POPUP,
+                                 (screen.left + screen.right - w) / 2, screen.bottom - h - 40, w, h, nullptr, nullptr, inst, this);
+        ShowWindow(label_, SW_SHOWNOACTIVATE);
+        UpdateWindow(label_);
+    }
     thread_ = std::thread([this] { Run(); });
 }
 
 Mire::~Mire() {
     quit_ = true;
     if (thread_.joinable()) thread_.join();
+    if (label_) DestroyWindow(label_);
     if (hwnd_) DestroyWindow(hwnd_);
 }
 
@@ -55,7 +68,7 @@ LRESULT CALLBACK Mire::Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
-        if (self) self->Paint(dc);
+        if (self && (hwnd == self->label_ || self->gdi_)) self->Paint(hwnd, dc);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -64,21 +77,19 @@ LRESULT CALLBACK Mire::Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-void Mire::Paint(HDC dc) {
+void Mire::Paint(HWND hwnd, HDC dc) {
     RECT r;
-    GetClientRect(hwnd_, &r);
-    const bool white = white_.load();
+    GetClientRect(hwnd, &r);
+    const bool white = hwnd == hwnd_ && white_.load();
     HBRUSH b = CreateSolidBrush(white ? RGB(255, 255, 255) : RGB(0, 0, 0));
     FillRect(dc, &r, b);
     DeleteObject(b);
-    if (!white && !message_.empty()) {
+    if (hwnd == label_) {
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(150, 150, 150));
-        HFONT f = CreateFontW(-28, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        HFONT f = CreateFontW(-26, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
         HGDIOBJ old = SelectObject(dc, f);
-        RECT t = r;
-        t.top = r.bottom - 120;
-        DrawTextW(dc, message_.c_str(), -1, &t, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        DrawTextW(dc, message_.c_str(), -1, &r, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         SelectObject(dc, old);
         DeleteObject(f);
     }
@@ -146,12 +157,66 @@ void Mire::Run() {
             const double posFrames = (double)pos * kRate / clockFreq;
             return (int64_t)qpc + (int64_t)std::llround((index - posFrames) * 10'000'000.0 / kRate);
         };
-        auto paintNow = [&](bool white) {
+        // The picture: a small Direct3D surface stretched over the window. Presenting it gives,
+        // through the swap chain's statistics, the refresh it was shown on.
+        ComPtr<ID3D11Device> gpu;
+        ComPtr<ID3D11DeviceContext> ctx;
+        ComPtr<IDXGISwapChain1> swap;
+        {
+            ComPtr<IDXGIDevice> dx;
+            ComPtr<IDXGIAdapter> adapter;
+            ComPtr<IDXGIFactory2> factory;
+            DXGI_SWAP_CHAIN_DESC1 d{};
+            d.Width = 16; d.Height = 16;
+            d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            d.SampleDesc.Count = 1;
+            d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            d.BufferCount = 2;
+            d.Scaling = DXGI_SCALING_STRETCH;
+            d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+            const bool ok = SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &gpu, nullptr, &ctx)) &&
+                            SUCCEEDED(gpu.As(&dx)) && SUCCEEDED(dx->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory))) &&
+                            SUCCEEDED(factory->CreateSwapChainForHwnd(gpu.Get(), hwnd_, &d, nullptr, nullptr, &swap));
+            if (ok) factory->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+            else { swap.Reset(); gdi_ = true; }
+        }
+        std::function<void()> keepFeeding;      // set below: the sound goes on while a present is awaited
+        // Shows white or black; returns when it reached the screen (100 ns units).
+        auto showNow = [&](bool white) -> int64_t {
             white_ = white;
+            if (swap) {
+                ComPtr<ID3D11Texture2D> back;
+                ComPtr<ID3D11RenderTargetView> rtv;
+                if (SUCCEEDED(swap->GetBuffer(0, IID_PPV_ARGS(&back))) && SUCCEEDED(gpu->CreateRenderTargetView(back.Get(), nullptr, &rtv))) {
+                    const float w[4] = { 1, 1, 1, 1 }, k[4] = { 0, 0, 0, 1 };
+                    ctx->ClearRenderTargetView(rtv.Get(), white ? w : k);
+                    rtv.Reset(); back.Reset();
+                    if (SUCCEEDED(swap->Present(1, 0))) {
+                        UINT mine = 0;
+                        swap->GetLastPresentCount(&mine);
+                        const int64_t f = QpcFreq();
+                        for (int i = 0; i < 150; i++) {            // the statistics follow within a refresh or two
+                            DXGI_FRAME_STATISTICS st{};
+                            if (SUCCEEDED(swap->GetFrameStatistics(&st)) && st.PresentCount >= mine && st.SyncQPCTime.QuadPart > 0) {
+                                const int64_t q = st.SyncQPCTime.QuadPart;
+                                return (q / f) * 10'000'000 + (q % f) * 10'000'000 / f;
+                            }
+                            if (keepFeeding) keepFeeding();
+                            Sleep(1);
+                        }
+                        // no statistics (remote session, unusual driver): the composition that follows
+                        DwmFlush();
+                        return Now100ns();
+                    }
+                }
+            }
             HDC dc = GetDC(hwnd_);
-            Paint(dc);
+            Paint(hwnd_, dc);
             ReleaseDC(hwnd_, dc);
             GdiFlush();
+            DwmFlush();
+            return Now100ns();
         };
         auto waitUntil = [&](int64_t t100) {
             for (;;) {
@@ -162,15 +227,15 @@ void Mire::Run() {
             }
         };
 
+        keepFeeding = feed;
+        showNow(false);
         const int64_t start = Now100ns() + (int64_t)lead_ * 10'000;
         for (int k = 0; k < count_ && !quit_; k++) {
             waitUntil(start + (int64_t)k * period_ * 10'000);
             if (quit_) break;
-            // the flash: painted, then the composition that shows it
-            paintNow(true);
-            DwmFlush();
+            // the flash, and the refresh that showed it
             MireEvent e;
-            e.flash = Now100ns();
+            e.flash = showNow(true);
             // the beep: from the next frame written; when it will be heard, from the device clock
             feed();
             beepLeft = kBeepFrames; beepPos = 0;
@@ -180,7 +245,7 @@ void Mire::Run() {
             { std::lock_guard<std::mutex> lock(mx_); events_.push_back(e); }
             flashes_++;
             waitUntil(e.flash + (int64_t)kFlashMs * 10'000);
-            paintNow(false);
+            showNow(false);
         }
         waitUntil(Now100ns() + 3'000'000);      // the last beep heard out
         if (audio) client->Stop();

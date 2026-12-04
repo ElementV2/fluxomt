@@ -33,15 +33,16 @@ int main(int argc, char** argv) {
     const double seconds = argc > 2 ? atof(argv[2]) : 5.0;
     const char* bmp = argc > 3 ? argv[3] : nullptr;
 
-    // "list": prints the sources discovered in two seconds, connects to none
-    if (address == "list") {
+    // "list", or nothing: prints the sources discovered in two seconds, connects to none
+    // (never to whichever source comes first, unless "auto" asks for it)
+    if (address.empty() || address == "list") {
         Sleep(2000);
         int count = 0;
         char** list = omt_discovery_getaddresses(&count);
         for (int i = 0; i < count; i++) printf("found: %s\n", list[i]);
         return 0;
     }
-    if (address.empty() || address == "auto") {
+    if (address == "auto") {
         address.clear();
         for (int tries = 0; tries < 50 && address.empty(); tries++) {
             int count = 0;

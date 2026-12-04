@@ -90,7 +90,7 @@ mises à jour et carte réseau.
 qui est réellement envoyé, puis propose les réglages qui les remettent ensemble (**Appliquer**) :
 
 - **Écran et son du PC** : une mire clignote et bipe 10 fois sur l'écran diffusé ;
-- **Caméra et micro** : la caméra filme la mire (le plus précis), ou vous tapez 8 fois dans vos mains face à elle.
+- **Caméra et micro** : vous tapez 8 fois dans vos mains face à la caméra, ou la caméra filme la mire.
 
 Ce qui arrive en avance attend ce qui arrive en retard (l'image, chaque piste, la caméra incrustée) ; sous 15 ms
 d'écart, rien n'est changé. Une nouvelle mesure après **Appliquer** doit trouver « synchro ».
@@ -129,7 +129,8 @@ Mesures sur un PC à 32 threads, Windows 11.
 | Écran 5120 × 1440 à 60 images/s, qualité Haute | 475 Mb/s, environ 2 ms d'encodage par image |
 | Même flux, reçu en aperçu par le Multiviewer | environ 65 Mb/s |
 | Application cachée, flux arrêté | moins de 1 % d'un cœur, 23 Mo |
-| Synchronisation dans le Multiviewer | source écoutée : son et image à 0 ms d'écart en moyenne (de −8 à +11 ms selon les repères, finesse de la mesure) |
+| Synchronisation à l'émission | écran et son du PC : le son à 2 ms de l'image (de +1,5 à +3,6 ms sur 5 mesures), sans réglage |
+| Synchronisation dans le Multiviewer | source écoutée : son et image à 0 ms d'écart (de −2,5 à +2,0 ms sur 14 mesures, en fenêtre comme en plein écran) |
 | Multiviewer, 16 sources 720p à 60 images/s | 960 images/s affichées, 9 ms au plus entre deux affichages, 25 % d'un cœur |
 
 ## Ligne de commande
@@ -175,7 +176,7 @@ Les applications installées comparent leur version à l'étiquette de la derni�
 | Outil | Rôle |
 |---|---|
 | `omtprobe list` / `omtprobe "PC (Nom)" 10` | liste les sources ; reçoit une source et mesure cadence, débit, son (`OMTPROBE_PREVIEW=1` : en aperçu) |
-| `omtgen 16 1280 720 60` | publie des sources de test, mire animée et son (`OMTGEN_STATS=1` : débit envoyé ; `OMTGEN_SYNC=1` : mire de synchro, flash et bip aux mêmes dates) |
+| `omtgen 16 1280 720 60` | publie des sources de test, mire animée et son (`OMTGEN_STATS=1` : débit envoyé ; `OMTGEN_SYNC=1` : mire de synchro, flash et bip aux mêmes dates ; `OMTGEN_SYNC=53` : un flash toutes les 53 images) |
 | `avsync 30` | mire de synchronisation son/image ; `avsync calibrate` mesure la latence de la carte son |
 | `camtest "nom"` | ouvre un périphérique vidéo et liste ses modes |
 | `motion 15` | fenêtre animée pour charger la capture |

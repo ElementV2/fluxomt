@@ -46,6 +46,10 @@ public:
     // Holds one strip back against the others, up to 500 ms: the PC's sound waits for a microphone
     // that arrives late, or the other way round. Can change while live (with fades).
     void SetStripDelay(int strip, int ms);
+    // Diagnostics: how far ahead of its arrival the device dates the strip's sound, in ms.
+    // Positive for a loopback (heard after it is handed over), negative for an input (recorded
+    // before it arrives).
+    float StripClockAheadMs(int strip) const;
     // Delays the whole mix (and its timestamps) by `ms`, to line the sound up with a picture that
     // reaches the screen later than it reaches the speakers' tap (Bluetooth output, slow source).
     void SetDelay(int ms);

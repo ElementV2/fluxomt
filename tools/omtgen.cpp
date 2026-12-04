@@ -66,8 +66,11 @@ static void Source(int index, int w, int h, int fps, int64_t origin) {
 
         // OMTGEN_SYNC=1: a lip-sync pattern instead: every second, 100 ms of white picture and of a
         // 3150 Hz beep, with exactly the same timestamps (black and silence in between)
+        // OMTGEN_SYNC=<frames> (2 or more): that many frames from one flash to the next, so that
+        // a camera filming the screen does not catch every flash at the same point of its own pace
         static const bool syncPattern = getenv("OMTGEN_SYNC") != nullptr;
-        const bool flash = syncPattern && (n % fps) < std::max<int64_t>(1, fps / 10);
+        static const int64_t syncEvery = syncPattern && atoi(getenv("OMTGEN_SYNC")) >= 2 ? atoi(getenv("OMTGEN_SYNC")) : fps;
+        const bool flash = syncPattern && (n % syncEvery) < std::max<int64_t>(1, fps / 10);
         if (syncPattern) {
             const uint8_t yv = flash ? 235 : 16;
             for (size_t i = 0; i < frame.size(); i += 4) { frame[i] = 128; frame[i + 1] = yv; frame[i + 2] = 128; frame[i + 3] = yv; }

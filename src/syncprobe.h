@@ -20,10 +20,11 @@ public:
     void Clear();
 
     // From the engines (their own threads).
-    void Video(const uint8_t* data, int w, int h, int pitch, PixFmt fmt, int64_t ts);
+    // `shown`: when Windows presented this picture, on the stream's clock (0: unknown).
+    void Video(const uint8_t* data, int w, int h, int pitch, PixFmt fmt, int64_t ts, int64_t shown = 0);
     void Audio(int strip, const float* interleaved, int frames, int64_t ts);
 
-    struct Picture { int64_t ts; float screen, camera, motion; };   // brightness 0..1; motion of the camera part
+    struct Picture { int64_t ts; float screen, camera, motion; int64_t shown; };   // brightness 0..1; motion of the camera part
     struct Sound { int64_t ts; float tone, level; };                // 3150 Hz amplitude, RMS
     std::vector<Picture> Pictures() const;
     std::vector<Sound> Sounds(int strip) const;

@@ -438,6 +438,7 @@ struct Renderer::Impl {
             }
 
             bool changed = sceneChanged;
+            bool flashOn = false;       // diagnostics: this pass draws the first white picture of a flash
             float fastest = 0;
             int64_t nextDue = -1;
             for (auto& g : gpu) g.second.seen = false;
@@ -463,6 +464,12 @@ struct Renderer::Impl {
                         }
                     }
                     if (g.bitmap) g.bitmap->CopyFromMemory(nullptr, g.pic->bgra.data(), g.pic->stride);
+                    if (log && g.pic->width > 0 && g.pic->height > 0) {
+                        static bool wasBright = false;
+                        const bool bright = g.pic->bgra[(size_t)(g.pic->height / 2) * g.pic->stride + (size_t)(g.pic->width / 2) * 4 + 1] > 128;
+                        if (bright && !wasBright) flashOn = true;
+                        wasBright = bright;
+                    }
                     uploads++;
                     changed = true;
                 }
@@ -504,6 +511,19 @@ struct Renderer::Impl {
             armed = false;
             if (log) {
                 const int64_t t = QpcNow();
+                if (flashOn) {
+                    // when the flash really reached the screen, by the swap chain's own statistics
+                    UINT target = 0;
+                    swap->GetLastPresentCount(&target);
+                    DXGI_FRAME_STATISTICS st{};
+                    for (int i = 0; i < 80; i++) {
+                        if (SUCCEEDED(swap->GetFrameStatistics(&st)) && st.PresentCount >= target) break;
+                        Sleep(1);
+                    }
+                    fprintf(log, "flash: drawn at %.1f ms, presented at %.1f ms, on screen at %.1f ms (present %u, statistics of %u)\n",
+                            lastDraw * 1000.0 / QpcFreq(), t * 1000.0 / QpcFreq(), st.SyncQPCTime.QuadPart * 1000.0 / QpcFreq(), target, st.PresentCount);
+                    fflush(log);
+                }
                 if (lastPresent) maxGap = std::max(maxGap, t - lastPresent);
                 lastPresent = t;
                 presents++;

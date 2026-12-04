@@ -45,6 +45,8 @@ constexpr int    kHist = kHalf - 1;             // frames kept behind the read p
 constexpr int    kPhases = 256;
 constexpr int    kRingCap = kRate * 2;          // 2 s: room for the delay, the margin and a backlog
 constexpr double kBaseAhead = kBlock + 960;     // one block + 20 ms of safety
+constexpr double kLeadRoom = 960;               // 20 ms every strip waits, so that one that arrives late (an input, an
+                                                // application's sound) can be played that much earlier than the others
 constexpr double kMaxMargin = 4320;             // extra safety a jittery device may earn (90 ms)
 constexpr int    kMaxDelay = kRate / 2;         // synchronisation delay, up to 500 ms
 constexpr float  kLimiterCeiling = 0.891f;      // -1 dBFS
@@ -57,7 +59,7 @@ constexpr REFERENCE_TIME kDeviceBuffer = 10'000'000;   // 1 s of device bufferin
 // packet the 10 ms that are about to be played. The stamp sits in the middle of the two, so
 // either kind is within about 5 ms of its true time.
 // The user delay is deliberately not included: it shifts the sound and its timestamps together.
-constexpr int64_t kLatencyTicks = (int64_t)((kBaseAhead / kRate + (double)kLook / kRate) * kTicksPerSecond);
+constexpr int64_t kLatencyTicks = (int64_t)(((kBaseAhead + kLeadRoom) / kRate + (double)kLook / kRate) * kTicksPerSecond);
 
 const GUID kSubtypeFloat = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 const PROPERTYKEY kFriendlyName = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
@@ -322,6 +324,7 @@ struct Source {
     std::atomic<bool>  muted{ false };
     std::atomic<bool>  mono{ false };
     std::atomic<int>   delayFrames{ 0 };        // this strip held back against the others (a late microphone's partners)
+    std::atomic<float> clockAhead{ 0.0f };      // ms between a packet's arrival and the device's own time for it (diagnostics)
     std::atomic<float> peakL{ 0.0f }, peakR{ 0.0f };
     std::atomic<bool>  open{ false };
     std::atomic<bool>  lost{ false };       // set by the mix thread when the device stopped answering
@@ -497,7 +500,7 @@ struct Source {
             hr = cap->GetBuffer(&data, &frames, &flags, &devicePos, &playedAt);
             if (FAILED(hr)) return false;
             if (hr == AUDCLNT_S_BUFFER_EMPTY) return true;
-            if (kind == AudioKind::Output && frames && !(flags & (AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR | AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)))
+            if (frames && !(flags & (AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR | AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)))
                 TrackLead(playedAt, frames);
             Push((flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : reinterpret_cast<const float*>(data), (int)frames);
             cap->ReleaseBuffer(frames);
@@ -515,11 +518,19 @@ struct Source {
         const int64_t q = QpcNow(), f = QpcFreq();
         const int64_t now = (q / f) * kTicksPerSecond + (q % f) * kTicksPerSecond / f;
         const double ahead = ((int64_t)playedAt - now) * (double)kRate / kTicksPerSecond + frames;     // in frames, end of packet
-        if (ahead < -kRate * 0.05 || ahead > kRate * 0.5) return;       // not a usable clock
+        if (ahead < -kRate * 0.25 || ahead > kRate * 0.5) return;       // not a usable clock
         leadAvg += (ahead - leadAvg) * (leadCount < 50 ? 1.0 / (leadCount + 1) : 0.02);
         leadCount++;
-        // settle first, then follow only real changes (another buffer size): each change is a splice
-        if (leadCount >= 20 && std::fabs(leadAvg - lead) > kBlock) lead = std::clamp(std::round(leadAvg), 0.0, kRate * 0.25);
+        clockAhead.store((float)(leadAvg * 1000.0 / kRate), std::memory_order_relaxed);
+        // Every strip is lined up on its device's clock: a loopback of the output is held back by
+        // its lead (heard after it is handed over); an input was recorded before it arrived (a
+        // negative figure) and waits that much less than the others, within the room they all
+        // leave. The capture of one application dates its packets too, but not by when they are
+        // heard (measured: following it makes that sound 10 ms early): only a lead counts there.
+        // Settled on the first 20 packets, then following only real changes (another buffer
+        // size): each change is a splice.
+        const double floor = kind == AudioKind::Input ? -kLeadRoom : 0.0;
+        if (leadCount == 20 || (leadCount > 20 && std::fabs(leadAvg - lead) > kBlock)) lead = std::clamp(std::round(leadAvg), floor, kRate * 0.25);
     }
 
     // An underrun while packets keep arriving means the device delivers in bursts larger than our
@@ -1058,7 +1069,7 @@ struct AudioEngine::Impl {
             }
 
             // --- capture
-            const double baseTarget = kBaseAhead + delayFrames.load(std::memory_order_relaxed);
+            const double baseTarget = kBaseAhead + kLeadRoom + delayFrames.load(std::memory_order_relaxed);
             for (auto& s : src) {
                 if (!s.client) continue;
                 if (!s.Drain(n)) {
@@ -1231,6 +1242,9 @@ void AudioEngine::SetProbe(std::shared_ptr<SyncProbe> probe) {
     if (!d_) return;
     std::lock_guard<std::mutex> lock(d_->probeMx);
     d_->probe = std::move(probe);
+}
+float AudioEngine::StripClockAheadMs(int strip) const {
+    return d_ && strip >= 0 && strip < kAudioStrips ? d_->src[strip].clockAhead.load() : 0.0f;
 }
 void AudioEngine::SetStripDelay(int strip, int ms) {
     if (d_ && strip >= 0 && strip < kAudioStrips) d_->src[strip].delayFrames = std::clamp(ms * kRate / 1000, 0, kMaxDelay);

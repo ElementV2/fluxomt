@@ -45,6 +45,7 @@ struct Msg {
     PixFmt   fmt = PixFmt::UYVY;
     int      cs = 709;          // colour space of the picture (601 or 709)
     int64_t  ts = 0;
+    int64_t  shownLag = INT64_MIN;  // screens: timestamp minus the instant Windows presented this picture (unknown: INT64_MIN)
 };
 
 // Sampling right at the instant the source delivers makes ticks alternately see 0 and 2 new
@@ -242,6 +243,8 @@ struct VideoEngine::Impl {
     ComPtr<ID3D11RenderTargetView> rtv;
     ComPtr<ID3D11Texture2D>        staging[kSlots];
     int outW = 0, outH = 0;
+    int64_t deskPresent = 0;            // QPC time Windows presented the desktop picture now held
+    int64_t slotPresent[kSlots] = {};
 
     // the camera laid over the screen: its picture at its size on screen, in a texture
     ComPtr<ID3D11Texture2D>          pipTex;
@@ -298,10 +301,60 @@ struct VideoEngine::Impl {
                (tick % cfg.fpsN) * cfg.fpsD * kTicksPerSecond / cfg.fpsN;
     }
 
-    // The desktop sampled at a tick changed at some point since the previous tick: on average half
-    // an interval ago. Its timestamp says so, which keeps the picture lined up with the sound.
+    // The timestamp of a desktop picture is the instant Windows presented it, which comes with the
+    // picture: that keeps it lined up with the sound, dated when it is heard. (The delay between
+    // the presentation and the tick that samples it is anything from nothing, on a screen that
+    // changes all the time, to more than a frame for a lone change: no fixed figure fits.)
+    // Without that instant (the same picture sent again, only the pointer moved), the tick less
+    // the longest such delay seen lately (two intervals until known): a picture sent again must
+    // not be dated after a change that happened meanwhile and has not been handed over yet.
     int64_t ScreenStamp(int64_t tick) const {
-        return TimestampOf(tick) - kTicksPerSecond * cfg.fpsD / cfg.fpsN / 2;
+        return TimestampOf(tick) - stampBack * kTicksPerSecond / freq;
+    }
+    int64_t lastStamp = INT64_MIN, lastPresentUsed = 0;
+    int64_t Later(int64_t ts) {             // timestamps only move forward, by a quarter of a frame at least
+        const int64_t step = kTicksPerSecond * cfg.fpsD / cfg.fpsN / 4;
+        if (lastStamp != INT64_MIN && ts < lastStamp + step) ts = lastStamp + step;
+        lastStamp = ts;
+        return ts;
+    }
+    int64_t StampNew(int slot, int64_t tick) {
+        // new without a new desktop picture (the camera laid over it, the pointer): what changed
+        // did so since the previous tick, half an interval ago on average
+        int64_t ts = TimestampOf(tick) - kTicksPerSecond * cfg.fpsD / cfg.fpsN / 2;
+        const int64_t p = slotPresent[slot];
+        if (p && p != lastPresentUsed) {
+            lastPresentUsed = p;
+            const int64_t exact = kTimestampBase + (int64_t)((double)(p - origin) * kTicksPerSecond / freq);
+            // a sane instant: within 100 ms before its tick (a stall apart)
+            if (exact <= TimestampOf(tick) + kTicksPerSecond * cfg.fpsD / cfg.fpsN && exact >= TimestampOf(tick) - kTicksPerSecond / 10) ts = exact;
+        }
+        return Later(ts);
+    }
+    int64_t StampRepeat(int64_t tick) { return Later(ScreenStamp(tick)); }
+    int64_t stampBack = 0;                      // QPC units; set from the interval at start
+    int64_t ageMin = INT64_MAX, ageSum = 0, ageMax = 0;     // of the new pictures of the current window, against their tick
+    int     ageCount = 0;
+    bool    ageKnown = false;
+    void TrackPresent(int64_t tick) {
+        const int64_t age = TickQpc(tick) - deskPresent;
+        if (!deskPresent || age < -interval || age > freq / 5) return;      // no clock, or a stall
+        ageMin = std::min(ageMin, age);
+        ageMax = std::max(ageMax, age);
+        ageSum += age;
+        // a longer delay than known counts at once; a shorter one only after a window without it
+        const int64_t reach = std::clamp<int64_t>(age + interval / 4, 0, freq / 10);
+        if (reach > stampBack) stampBack = reach;
+        if (++ageCount < (ageKnown ? 240 : 8)) return;
+        const int64_t back = std::clamp<int64_t>(std::max(ageMax + interval / 4, interval), 0, freq / 10);
+        if (back < stampBack) stampBack -= (stampBack - back) / 4;
+        ageMax = 0;
+        ageKnown = true;
+        stats->stampBackMicros = (int)(stampBack * 1'000'000 / freq);
+        stats->ageMinMicros = (int)(ageMin * 1'000'000 / freq);
+        stats->ageMeanMicros = (int)(ageSum / ageCount * 1'000'000 / freq);
+        stats->ageWindows++;
+        ageMin = INT64_MAX; ageSum = 0; ageCount = 0;
     }
 
     // ---------------------------------------------------------------- device
@@ -529,7 +582,7 @@ struct VideoEngine::Impl {
 
         bool changed = false;
         if (info.LastPresentTime.QuadPart != 0 || !desk) {
-            if (info.LastPresentTime.QuadPart != 0) presentAge = QpcNow() - info.LastPresentTime.QuadPart;
+            if (info.LastPresentTime.QuadPart != 0) { presentAge = QpcNow() - info.LastPresentTime.QuadPart; deskPresent = info.LastPresentTime.QuadPart; }
             ComPtr<ID3D11Texture2D> tex;
             if (SUCCEEDED(res.As(&tex))) {
                 D3D11_TEXTURE2D_DESC td{};
@@ -722,6 +775,7 @@ struct VideoEngine::Impl {
         ctx->CopyResource(staging[slot].Get(), rt.Get());
         ctx->Flush();   // start the GPU work now so the readback is ready by the next tick
         slotState[slot] = Pending;
+        slotPresent[slot] = deskPresent;
         return slot;
     }
 
@@ -811,7 +865,7 @@ struct VideoEngine::Impl {
             }
             if (dev) {
                 int64_t age = -1;
-                if (Sample(deviceLost, age)) dirty = true;
+                if (Sample(deviceLost, age)) { dirty = true; if (age >= 0) TrackPresent(tick); }
                 phase.feed(age, refreshQpc, interval, freq);
             }
 
@@ -828,24 +882,27 @@ struct VideoEngine::Impl {
                     m.data = static_cast<uint8_t*>(map.pData); m.pitch = (int)map.RowPitch;
                     // delivered in the slot of the previous tick, even if the GPU made it a tick late:
                     // the repeat sent meanwhile already used the earlier timestamp
-                    m.w = outW; m.h = outH; m.fmt = PixFmt::UYVY; m.cs = 709; m.ts = ScreenStamp(tick - 1);
+                    m.w = outW; m.h = outH; m.fmt = PixFmt::UYVY; m.cs = 709; m.ts = StampNew(pending, tick - 1);
+                    // when Windows presented this desktop picture, on the stream's clock (diagnostics)
+                    if (slotPresent[pending])
+                        m.shownLag = m.ts - (kTimestampBase + (int64_t)((double)(slotPresent[pending] - origin) * kTicksPerSecond / freq));
                     Post(m);
                     haveFrame = true;
                     pending = -1;
                 } else if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
                     stillDrawing = true;
                     stats->framesRepeated++;
-                    if (hasReceivers && haveFrame && tick > 0) { Msg m; m.ts = ScreenStamp(tick - 1); Post(m); }
+                    if (hasReceivers && haveFrame && tick > 0) { Msg m; m.ts = StampRepeat(tick - 1); Post(m); }
                 } else {
                     slotState[pending] = Free;
                     pending = -1;
                     dirty = true;
                     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) deviceLost = true;
-                    if (hasReceivers && haveFrame && tick > 0) { Msg m; m.ts = ScreenStamp(tick - 1); Post(m); }
+                    if (hasReceivers && haveFrame && tick > 0) { Msg m; m.ts = StampRepeat(tick - 1); Post(m); }
                 }
             } else if (hasReceivers && haveFrame && tick > 0) {
                 Msg m;
-                m.ts = ScreenStamp(tick - 1);
+                m.ts = StampRepeat(tick - 1);
                 Post(m);
             }
 
@@ -1017,6 +1074,7 @@ struct VideoEngine::Impl {
         int      held = -1;
         uint8_t* heldData = nullptr;
         int      heldPitch = 0, heldW = 0, heldH = 0, heldCs = 709;
+        int64_t  heldLag = INT64_MIN, curLag = INT64_MIN;     // see Msg::shownLag; curLag: of the picture being transmitted
         PixFmt   heldFmt = PixFmt::UYVY;
         bool     havePicture = false;
         std::vector<uint8_t> own, scaled;
@@ -1029,6 +1087,7 @@ struct VideoEngine::Impl {
             int64_t ts = 0;         // timestamp it is sent with = the tick it is sent on
             int w = 0, h = 0, pitch = 0, cs = 709;
             PixFmt fmt = PixFmt::UYVY;
+            int64_t lag = INT64_MIN;
         };
         std::deque<Delayed> delayed;
         std::vector<std::shared_ptr<std::vector<uint8_t>>> pool;     // reused copies
@@ -1057,7 +1116,7 @@ struct VideoEngine::Impl {
             if (measuring.load(std::memory_order_relaxed)) {
                 std::shared_ptr<SyncProbe> probe;
                 { std::lock_guard<std::mutex> lock(probeMx); probe = this->probe; }
-                if (probe) probe->Video(data, w, h, pitch, fmt, ts);
+                if (probe) probe->Video(data, w, h, pitch, fmt, ts, curLag == INT64_MIN ? 0 : ts - curLag);
             }
             OMTMediaFrame f{};
             f.Type = OMTFrameType_Video;
@@ -1095,6 +1154,7 @@ struct VideoEngine::Impl {
             while (!delayed.empty() && delayed.front().ts <= now + halfTick) {
                 const Delayed& d = delayed.front();
                 // long overdue (the stream stood still meanwhile): old pictures are not sent late
+                curLag = d.lag;
                 if (d.ts >= now - kTicksPerSecond / 4) transmit(d.data->data(), d.pitch, d.w, d.h, d.fmt, d.cs, d.ts);
                 delayed.pop_front();
             }
@@ -1104,6 +1164,7 @@ struct VideoEngine::Impl {
             const int64_t wait = delay ? std::clamp<int64_t>(delay->load(std::memory_order_relaxed), 0, kTicksPerSecond) : 0;
             if (wait == 0 && delayed.empty()) {
                 if (!pool.empty()) { heldCopy.reset(); pool.clear(); }      // the delay was switched off
+                curLag = heldLag;
                 transmit(heldData, heldPitch, heldW, heldH, heldFmt, heldCs, ts);
                 return;
             }
@@ -1118,7 +1179,7 @@ struct VideoEngine::Impl {
                 if (!heldCopy) { pool.push_back(std::make_shared<std::vector<uint8_t>>()); heldCopy = pool.back(); }
                 heldCopy->assign(heldData, heldData + bytes);
             }
-            delayed.push_back({ heldCopy, ts + wait, heldW, heldH, heldPitch, heldCs, heldFmt });
+            delayed.push_back({ heldCopy, ts + wait, heldW, heldH, heldPitch, heldCs, heldFmt, heldLag });
             flushDelayed(ts);
         };
 
@@ -1165,6 +1226,7 @@ struct VideoEngine::Impl {
                 release();
                 held = m.slot; heldData = m.data; heldPitch = m.pitch; heldFmt = m.fmt; heldCs = m.cs;
                 heldW = m.w; heldH = m.h;
+                heldLag = m.shownLag;
                 // A capture device delivers its own size: fit it into the chosen output size here
                 // (displays are resized on the GPU before they get this far).
                 if (!cfg.cameraId.empty() && cfg.outW > 0 && cfg.outH > 0 && (m.w != (cfg.outW & ~1) || m.h != (cfg.outH & ~1))) {
@@ -1252,6 +1314,7 @@ bool VideoEngine::Start(void* sender, const VideoConfig& cfg, int64_t originQpc,
     d->origin = originQpc;
     d->freq = QpcFreq();
     d->interval = d->freq * d->cfg.fpsD / d->cfg.fpsN;
+    d->stampBack = d->interval * 2;
     d->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     d->encThread = std::thread([d] { d->EncodeThread(); });
     d->capThread = std::thread([d] { d->CaptureThread(); });
