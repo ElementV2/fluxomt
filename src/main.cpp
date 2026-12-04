@@ -1905,7 +1905,7 @@ struct MainView::SyncDialog : ui::View {
     enum class Job { None, Screen, CameraClaps } job = Job::None;
     enum class Step { Idle, Warming, Running, Settling } step = Step::Idle;
     int64_t stepAt = 0;
-    bool startedStream = false, external = false;
+    bool startedStream = false, external = false, region = false;
     std::shared_ptr<SyncProbe> probe;
     std::unique_ptr<Mire> mire;
     int pcStrip = -1;
@@ -2031,7 +2031,11 @@ struct MainView::SyncDialog : ui::View {
         // the beeps of the pattern must reach the strip: one that captures another program
         // captures FluxOMT for the time of the measurement
         pcRestore.clear();
-        if (j == Job::Screen && m->strip_[pcStrip].devId.rfind(L"app:", 0) == 0) {
+        // FLUXOMT_SYNC_EXTERNAL (development): no pattern of ours; something else on the screen
+        // flashes and beeps (a test tool, the Multiviewer playing a test source)
+        wchar_t ext[8] = {};
+        external = j == Job::Screen && GetEnvironmentVariableW(L"FLUXOMT_SYNC_EXTERNAL", ext, 8) > 0;
+        if (j == Job::Screen && !external && m->strip_[pcStrip].devId.rfind(L"app:", 0) == 0) {
             pcRestore = m->strip_[pcStrip].devId;
             wchar_t path[MAX_PATH];
             GetModuleFileNameW(nullptr, path, MAX_PATH);
@@ -2054,12 +2058,16 @@ struct MainView::SyncDialog : ui::View {
         RECT cam{};
         const int ow = m->video_.stats.width.load(), oh = m->video_.stats.height.load();
         if (overlay && ow > 0 && oh > 0) cam = m->overlay_->RectIn(ow, oh);
+        // FLUXOMT_SYNC_REGION=left,top,right,bottom (development; thousandths of the picture):
+        // that part of the screen is timed apart, as a camera's would be (a window replaying the
+        // stream, against the pattern it replays)
+        wchar_t reg[64] = {};
+        int rl = 0, rt = 0, rr = 0, rb = 0;
+        region = job == Job::Screen && ow > 0 && oh > 0 && GetEnvironmentVariableW(L"FLUXOMT_SYNC_REGION", reg, 64) > 0 &&
+                 swscanf(reg, L"%d,%d,%d,%d", &rl, &rt, &rr, &rb) == 4 && rr > rl && rb > rt;
+        if (region) cam = { ow * rl / 1000, oh * rt / 1000, ow * rr / 1000, oh * rb / 1000 };
         probe->SetCameraRect(cam);
         probe->Clear();
-        // FLUXOMT_SYNC_EXTERNAL (development): no pattern of ours; something else on the screen
-        // flashes and beeps at the same instants (the Multiviewer playing a synced test source)
-        wchar_t ext[8] = {};
-        external = job == Job::Screen && GetEnvironmentVariableW(L"FLUXOMT_SYNC_EXTERNAL", ext, 8) > 0;
         if (external) {
             screenText->markup = L"Mesure d'une mire externe…";
         } else if (job == Job::CameraClaps) {
@@ -2180,7 +2188,7 @@ struct MainView::SyncDialog : ui::View {
                         fprintf(log, "found: %zu flashes on the screen, %zu by the camera, %zu beeps on strip %d; %zu pictures (%d with a presentation time), screen brightness %.3f to %.3f\n",
                                 flashes.size(), seen.size(), beeps.size(), pcStrip, pictures.size(), known, lo, hi);
                     }
-                    if (overlay) {
+                    if (overlay || region) {
                         for (int64_t t : flashes) {
                             int64_t best = 0;
                             for (int64_t u : seen) if (!best || std::llabs(u - t) < std::llabs(best - t)) best = u;

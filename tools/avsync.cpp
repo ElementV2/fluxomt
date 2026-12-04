@@ -1,6 +1,6 @@
 // avsync - lip-sync test pattern: every 2 seconds a white flash on screen and a short 3150 Hz beep
 // on the default playback device, at the same instant. omtprobe measures how far apart they arrive.
-// Usage: avsync [seconds]
+// Usage: avsync [seconds [period_ms x y width height]]   (2013 ms apart, 960 x 540 at 40,40 by default)
 //        avsync calibrate   measures how long after it is asked for the beep really enters Windows'
 //                           audio mix (written to avsync-calibration.txt): that much is the tool's
 //                           own lateness, to subtract from what omtprobe reports.
@@ -85,16 +85,16 @@ static int Calibrate(HWAVEOUT out, WAVEHDR* hdr) {
 }
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
-    const int seconds = cmd && *cmd ? atoi(cmd) : 20;
+    int seconds = 20, period = 2013, wx = 40, wy = 40, w = 960, h = 540;
+    if (cmd && *cmd && !strstr(cmd, "calibrate")) sscanf(cmd, "%d %d %d %d %d %d", &seconds, &period, &wx, &wy, &w, &h);
     WNDCLASSW wc{};
     wc.lpfnWndProc = DefWindowProcW;
     wc.hInstance = inst;
     wc.lpszClassName = L"FluxAvSync";
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClassW(&wc);
-    const int w = 960, h = 540;
     HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, wc.lpszClassName, L"FluxOMT A/V sync",
-                                WS_POPUP | WS_VISIBLE, 40, 40, w, h, nullptr, nullptr, inst, nullptr);
+                                WS_POPUP | WS_VISIBLE, wx, wy, w, h, nullptr, nullptr, inst, nullptr);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
     // 60 ms tone, 5 ms ramps, 48 kHz stereo 16-bit, kept open so each beep starts with minimal delay
@@ -137,7 +137,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
             waveOutWrite(out, &hdr, sizeof(hdr));
             white = true;
             whiteUntil = now + 150;
-            next += 2013;      // not a whole number of frames: the flash sweeps through the frame period
+            next += period;    // not a whole number of frames: the flash sweeps through the frame period
         }
         if (white && now >= whiteUntil) {
             FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
