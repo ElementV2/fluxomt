@@ -91,7 +91,6 @@ std::wstring RoundMbps(double v) {
     return std::to_wstring((long long)(std::round(v / step) * step));
 }
 // Synchronisation: which side is held back, and by how much.
-enum SyncDir { SyncNone = 0, SyncPicture = 1, SyncSound = 2 };
 enum SyncUnit { UnitMs = 0, UnitFrames = 1 };
 constexpr int kMaxSyncMs = 500;
 const wchar_t* const kStripNames[kAudioStrips] = { L"Son du PC", L"Son du PC 2", L"Micro", L"Micro 2" };
@@ -842,10 +841,9 @@ private:
 
         // ---- mixer
         label(L"Audio", { kRight + 6, kBar, 200, 26 }, header);
-        ui::Panel* mixer = panel({ kRight, kTop, kRightW, kStrip * kAudioStrips + 120 });
+        ui::Panel* mixer = panel({ kRight, kTop, kRightW, kStrip * kAudioStrips + 80 });
         for (int i = 1; i <= kAudioStrips; i++) mixer->separators.push_back(kTop + kStrip * i);
         mixer->separators.push_back(kTop + kStrip * kAudioStrips + 40);
-        mixer->separators.push_back(kTop + kStrip * kAudioStrips + 80);
         const float stripRight = kRight + kRightW - 10.0f;
         // the meter and fader leave room, at their right, for the strip's delay
         const float levelX = kRight + 14 + 30 + 10, levelW = stripRight - 58 - 10 - levelX - DelayPill::kWidth - 10;
@@ -909,23 +907,17 @@ private:
             limiter_ = label(L"Limiteur", { stripRight - 58, top, 58, 40 }, Font{ 12.0f, Weight::Regular, true }, true, ui::Align::Right);
             limiter_->accName = L"Limiteur";
 
-            label(L"Synchronisation", { kRight + 14, top + 40, 200, 40 });
-            syncDir_ = popUp(stripRight, top + 48, 220, L"Synchronisation du son et de l'image");
-            syncDir_->add(L"Aucun décalage");
-            syncDir_->add(L"Retarder l'image");
-            syncDir_->add(L"Retarder le son");
-            syncDir_->activated = [this](int) { updateSync(); saveSettings(); };
-
-            syncLabel_ = label(L"Décalage", { kRight + 14, top + 80, 200, 40 });
-            syncHint_ = label(L"", { 0, top + 80, 10, 40 }, Font{ 13.0f, Weight::Regular, true }, true, ui::Align::Right);
+            // The picture's delay; the sound is delayed strip by strip (the pill of each strip).
+            syncLabel_ = label(L"Décalage de l'image", { kRight + 14, top + 40, 200, 40 });
+            syncHint_ = label(L"", { 0, top + 40, 10, 40 }, Font{ 13.0f, Weight::Regular, true }, true, ui::Align::Right);
             syncField_ = add(new ui::TextField);
             syncField_->numeric = true;
             syncField_->alignRight = true;
             syncField_->maxLength = 3;
             syncField_->font = Font{ 13.0f, Weight::Regular, true };
-            syncField_->accName = L"Décalage";
+            syncField_->accName = L"Décalage de l'image";
             syncField_->committed = [this] { readSyncValue(); };
-            syncUnit_ = popUp(stripRight, top + 88, 120, L"Unité du décalage");
+            syncUnit_ = popUp(stripRight, top + 48, 120, L"Unité du décalage de l'image");
             syncUnit_->add(L"ms");
             syncUnit_->add(L"images");
             syncUnit_->activated = [this](int unit) { changeSyncUnit(unit); };
@@ -980,20 +972,16 @@ private:
     double syncMs() const {
         return syncUnit_->current == UnitFrames ? syncValue_ * 1000.0 / syncFps() : (double)syncValue_;
     }
-    // Only one side is ever delayed: the sound when it is early, the picture when it is early.
+    // The picture waits; each sound strip has its own delay.
     void applySync() {
-        const int ms = syncDir_->current == SyncNone ? 0 : (int)std::lround(syncMs());
-        audio_.SetDelay(syncDir_->current == SyncSound ? ms : 0);
-        video_.SetDelay(syncDir_->current == SyncPicture ? (int64_t)std::llround(syncMs() * 10'000.0) : 0);
+        audio_.SetDelay(0);
+        video_.SetDelay((int64_t)std::llround(syncMs() * 10'000.0));
     }
     // The value as typed, and its equivalent in the other unit beside it.
     void updateSync() {
         syncValue_ = std::clamp(syncValue_, 0, maxSyncValue(syncUnit_->current));
         if (!syncField_->focused) syncField_->setText(std::to_wstring(syncValue_));
-        const bool on = syncDir_->current != SyncNone;
-        syncLabel_->enabled = on;
-        syncField_->enabled = on;
-        syncUnit_->enabled = on;
+        const bool on = true;
         if (syncUnit_->current == UnitFrames) {
             const double ms = syncMs();
             syncHint_->text = L"= " + (std::fabs(ms - std::round(ms)) < 0.05 ? std::to_wstring((int)std::lround(ms)) : Fr(ms, 1)) + L" ms";
@@ -1009,7 +997,7 @@ private:
         repaint();
     }
     void layoutSync() {
-        const float y = kTop + kStrip * kAudioStrips + 80;
+        const float y = kTop + kStrip * kAudioStrips + 40;
         syncField_->r = { syncUnit_->r.x - 6 - 48, y + 8, 48, 24 };
         const float hintW = ui::TextWidth(syncHint_->text, syncHint_->font);
         syncHint_->r = { syncField_->r.x - 10 - hintW, y, hintW, 40 };
@@ -1032,6 +1020,7 @@ private:
 
     void loadSettings() {
         loading_ = true;
+        bool migrated = false;
         name_->setText(IniGet(L"video", L"name", L"FluxOMT"));
         sourceId_ = UnescapeLegacy(IniGet(L"video", L"source", L""));
         displayFriendly_ = IniGet(L"video", L"displayFriendly", L"");
@@ -1069,15 +1058,34 @@ private:
             audio_.SetStripDelay(i, st.delay->ms);
             updateStripState(i);
         }
-        // synchronisation; the former "delay" setting (sound only, in ms) is taken over
-        const int legacy = IniInt(L"audio", L"delay", 0);
-        syncDir_->select(std::clamp(IniInt(L"audio", L"syncSide", legacy > 0 ? SyncSound : SyncNone), 0, 2));
-        syncUnit_->select(std::clamp(IniInt(L"audio", L"syncUnit", UnitMs), 0, 1));
+        // the picture's delay
+        if (!IniGet(L"video", L"pictureDelay", L"").empty()) {
+            syncUnit_->select(std::clamp(IniInt(L"video", L"pictureDelayUnit", UnitMs), 0, 1));
+            syncValue_ = IniInt(L"video", L"pictureDelay", 0);
+        } else {
+            // Settings of an earlier version: one delay, of the picture or of the whole sound (and,
+            // before that, "delay": the sound, in ms). A sound delay now goes to every strip.
+            const int legacy = IniInt(L"audio", L"delay", 0);
+            const int side = IniInt(L"audio", L"syncSide", legacy > 0 ? 2 : 0);      // 1 picture, 2 sound
+            const int unit = std::clamp(IniInt(L"audio", L"syncUnit", UnitMs), 0, 1);
+            const int value = IniInt(L"audio", L"syncValue", legacy);
+            syncUnit_->select(unit);
+            syncValue_ = side == 1 ? value : 0;
+            if (side == 2 && value > 0) {
+                const int ms = (int)std::lround(unit == UnitFrames ? value * 1000.0 / syncFps() : (double)value);
+                for (int i = 0; i < kAudioStrips; i++) {
+                    Strip& st = strip_[i];
+                    st.delay->ms = std::clamp(st.delay->ms + ms, 0, kMaxSyncMs);
+                    audio_.SetStripDelay(i, st.delay->ms);
+                }
+            }
+            migrated = true;
+        }
         syncUnitShown_ = syncUnit_->current;
-        syncValue_ = IniInt(L"audio", L"syncValue", legacy);
         updateSync();
         loading_ = false;
         applyLiveState();
+        if (migrated) saveSettings();       // written once in the new form
     }
 
     void saveSettings() {
@@ -1106,9 +1114,8 @@ private:
             IniSet(L"audio", L"mono" + n, st.mono->on ? L"1" : L"0");
             IniSet(L"audio", L"delay" + n, std::to_wstring(st.delay->ms));
         }
-        IniSet(L"audio", L"syncSide", std::to_wstring(syncDir_->current));
-        IniSet(L"audio", L"syncUnit", std::to_wstring(syncUnit_->current));
-        IniSet(L"audio", L"syncValue", std::to_wstring(syncValue_));
+        IniSet(L"video", L"pictureDelay", std::to_wstring(syncValue_));
+        IniSet(L"video", L"pictureDelayUnit", std::to_wstring(syncUnit_->current));
     }
 
     // ---------------------------------------------------------------- lists
@@ -1839,7 +1846,6 @@ private:
     ui::PopUp*  quality_ = nullptr;
     ui::PopUp*  pipCam_ = nullptr;
     std::shared_ptr<OverlayCamera> overlay_ = std::make_shared<OverlayCamera>();
-    ui::PopUp*  syncDir_ = nullptr;
     ui::PopUp*  syncUnit_ = nullptr;
     int syncUnitShown_ = UnitMs;            // the unit syncValue_ is expressed in
     ui::TextField* syncField_ = nullptr;

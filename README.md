@@ -76,7 +76,7 @@ double-clic la ferment ; laissée ouverte, elle revient au lancement suivant.
 | Images par seconde | 60, 59,94, 50, 30, 29,97, 25, 24 |
 | Qualité | Automatique (suit les récepteurs), Économique, Standard, Haute, avec le débit estimé de chacune |
 | Pistes audio | 2 sons du PC (une sortie audio, **Une application** ou **Tout le son sauf** une application) et 2 entrées ; niveau de −48 à +12 dB, coupure, **Mono**, **retard** propre à la piste (jusqu'à 500 ms) ; mix 48 kHz stéréo limité à −1 dBFS |
-| Synchronisation | retarder l'image ou tout le son jusqu'à 500 ms, en millisecondes ou en images, en direct. Le **retard** d'une piste s'y ajoute : pour un micro qui arrive 80 ms en retard (Bluetooth, traité), retardez l'image de 80 ms et la piste du son du PC de 80 ms, et tout repart ensemble |
+| Décalage de l'image | retarder l'image jusqu'à 500 ms, en millisecondes ou en images, en direct ; le son se décale piste par piste (le **retard** de chaque piste). Pour un micro qui arrive 80 ms en retard (Bluetooth, traité) : image et piste du son du PC retardées de 80 ms, et tout repart ensemble |
 | État du flux | images par seconde, débit total envoyé, temps d'encodage, récepteurs connectés |
 
 **Options…** : lancement avec Windows, démarrage réduit, démarrage automatique du flux, zone de notification,
