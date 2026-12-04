@@ -14,7 +14,7 @@ Le flux se reçoit dans vMix, dans OBS Studio, ou dans le **FluxOMT Multiviewer*
 
 - **Écran ou caméra** : n'importe quel écran, webcam, carte d'acquisition, caméra virtuelle d'OBS ou de vMix.
 - **Image maîtrisée** : 720p à 2160p ou native, de 24 à 60 images/s, cadence exacte (59,94 compris).
-- **Mixeur audio** : son du PC et micros, quatre pistes avec vumètres, limiteur, synchronisation son/image réglable.
+- **Mixeur audio** : son du PC et micros, quatre pistes avec vumètres, limiteur, synchronisation son/image réglable. Le bouton **Mono** d'une piste envoie le son des deux côtés : pour un micro branché sur une seule entrée d'une paire (la gauche de « Analog 7+8 »), quelle que soit l'entrée.
 - **Léger** : capture et conversion sur le GPU, moins de 1 % d'un cœur quand l'application attend en arrière-plan.
 - **Multiviewer** : jusqu'à 16 sources OMT en mosaïque, en aperçu allégé, avec écoute du son.
 - **Discret** : zone de notification, lancement avec Windows, mises à jour proposées automatiquement.

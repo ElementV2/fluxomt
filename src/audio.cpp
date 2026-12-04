@@ -187,6 +187,7 @@ struct Source {
     // shared
     std::atomic<float> gain{ 1.0f };
     std::atomic<bool>  muted{ false };
+    std::atomic<bool>  mono{ false };
     std::atomic<float> peakL{ 0.0f }, peakR{ 0.0f };
     std::atomic<bool>  open{ false };
     std::atomic<bool>  lost{ false };       // set by the mix thread when the device stopped answering
@@ -212,6 +213,32 @@ struct Source {
     int    leadCount = 0;
     int64_t lastPacket = -1000;             // block index of the last packet received
     float  faderCur = 1.0f, mixCur = 1.0f;
+    float  monoRmsL = 0.0f, monoRmsR = 0.0f;   // smoothed level of each side, for the mono blend
+    float  monoWeight = 0.5f;                   // share of the left side in the mono signal
+
+    // Mono: both sides get the same signal. A microphone on one input of a stereo pair (the left
+    // of "Analog 7+8") is heard on both sides at its own level, whichever side it is on; the same
+    // signal on both sides stays at its level; two different signals are blended. Each side counts
+    // in proportion to its level, followed over about 300 ms, so the blend never pumps; on
+    // silence the blend stays as it was.
+    void MakeMono(float* x, int frames) {
+        double eL = 0.0, eR = 0.0;
+        for (int i = 0; i < frames; i++) { eL += (double)x[2 * i] * x[2 * i]; eR += (double)x[2 * i + 1] * x[2 * i + 1]; }
+        const float rmsL = (float)std::sqrt(eL / frames), rmsR = (float)std::sqrt(eR / frames);
+        const float k = 1.0f - std::exp(-(float)frames / (0.3f * kRate));
+        monoRmsL += (rmsL - monoRmsL) * k;
+        monoRmsR += (rmsR - monoRmsR) * k;
+        const float w0 = monoWeight;
+        const float total = monoRmsL + monoRmsR;
+        if (total > 3.2e-5f) monoWeight = monoRmsL / total;     // above -90 dBFS: someone is there
+        const float w1 = monoWeight;
+        for (int i = 0; i < frames; i++) {
+            const float w = w0 + (w1 - w0) * (float)(i + 1) / frames;
+            const float m = x[2 * i] * w + x[2 * i + 1] * (1.0f - w);
+            x[2 * i] = m;
+            x[2 * i + 1] = m;
+        }
+    }
 
     Source() : ring((size_t)kRingCap * 2, 0.0f) { ResetRing(); }
 
@@ -795,6 +822,7 @@ struct AudioEngine::Impl {
                     const float g1 = s.gain.load(std::memory_order_relaxed);
                     const float m1 = s.muted.load(std::memory_order_relaxed) ? 0.0f : 1.0f;
                     if (!s.Produce(tmp, baseTarget, catchingUp, n + b)) { s.faderCur = g1; s.mixCur = m1; continue; }
+                    if (s.mono.load(std::memory_order_relaxed)) s.MakeMono(tmp, kBlock);
                     const float g0 = s.faderCur, m0 = s.mixCur;
                     float pl = 0.0f, pr = 0.0f;
                     for (int i = 0; i < kBlock; i++) {
@@ -927,6 +955,9 @@ void AudioEngine::SetGain(int strip, float linear) {
 }
 void AudioEngine::SetMuted(int strip, bool muted) {
     if (d_ && strip >= 0 && strip < kAudioStrips) d_->src[strip].muted = muted;
+}
+void AudioEngine::SetMono(int strip, bool mono) {
+    if (d_ && strip >= 0 && strip < kAudioStrips) d_->src[strip].mono = mono;
 }
 void AudioEngine::SetDelay(int ms) {
     if (d_) d_->delayFrames = std::clamp(ms * kRate / 1000, 0, kMaxDelay);

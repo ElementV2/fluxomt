@@ -469,6 +469,36 @@ struct EyeButton : ui::Control {
     std::wstring accAction() const override { return on ? L"Fermer l'aperçu" : L"Afficher l'aperçu"; }
 };
 
+// "Mono", beside the name of an audio strip: a small pill, filled when on.
+struct MonoToggle : ui::Control {
+    bool on = false;
+    std::function<void(bool)> toggled;
+    static constexpr float kWidth = 42.0f, kHeight = 18.0f;
+    bool interactive() const override { return true; }
+    bool focusable() const override { return true; }
+    float focusRadius() const override { return kHeight / 2; }
+    void paint(ui::Canvas& c) override {
+        const float radius = r.h / 2;
+        if (on) c.fillRound(r, radius, enabled ? ui::T.accent : ui::T.hover);
+        else {
+            if (hovered || pressed) c.fillRound(r, radius, ui::T.hover);
+            c.strokeRound(r, radius, ui::T.separator, 1.0f);
+        }
+        const ui::Color ink = on ? (enabled ? ui::Rgb(255, 255, 255) : ui::T.secondary) : (enabled ? ui::T.secondary : ui::T.tertiary);
+        c.text(L"Mono", r, ui::Font{ 11.0f, ui::Weight::Medium }, ink, ui::Align::Center);
+    }
+    void release(float, float, bool inside) override { if (inside) activate(); }
+    void activate() override {
+        if (!enabled) return;
+        on = !on;
+        repaint();
+        if (toggled) toggled(on);
+    }
+    DWORD accRole() const override { return ROLE_SYSTEM_CHECKBUTTON; }
+    DWORD accState() const override { return ui::Control::accState() | (on ? STATE_SYSTEM_CHECKED : 0); }
+    std::wstring accAction() const override { return L"Basculer"; }
+};
+
 class MainView : public ui::View {
 public:
     MainView(bool startRequested, bool showInCapture)
@@ -659,6 +689,7 @@ private:
         ui::Label*      name = nullptr;
         ui::PopUp*      device = nullptr;
         ui::MuteButton* mute = nullptr;
+        MonoToggle*     mono = nullptr;
         Meter*          meter = nullptr;
         ui::Slider*     fader = nullptr;
         ui::Label*      db = nullptr;
@@ -757,7 +788,13 @@ private:
             const float top = kTop + kStrip * i;
             const std::wstring name = kStripNames[i];
             s.name = label(name, { kRight + 14, top + 8, 150, 24 });
-            s.device = popUp(stripRight, top + 8, 260, name + L", périphérique");
+            // Mono: for a microphone on one input of a stereo pair (the left of "Analog 7+8"),
+            // heard on both sides. Right after the name, above the mute button.
+            s.mono = add(new MonoToggle);
+            s.mono->r = { kRight + 14 + ui::TextWidth(name, Font{}) + 10, top + 11, MonoToggle::kWidth, MonoToggle::kHeight };
+            s.mono->accName = name + L", mono (le son sur les deux côtés)";
+            s.mono->toggled = [this, i](bool on) { audio_.SetMono(i, on); saveSettings(); };
+            s.device = popUp(stripRight, top + 8, 230, name + L", périphérique");
             s.device->refresh = [this, i] { devices_.RefreshSoon(); fillDevices(i); };
             s.device->activated = [this, i](int index) {
                 strip_[i].devId = strip_[i].device->data[index];
@@ -950,6 +987,8 @@ private:
             audio_.SetGain(i, DbToLinear(FaderToDb(st.fader->value)));
             st.mute->on = muted;
             audio_.SetMuted(i, muted);
+            st.mono->on = IniInt(L"audio", L"mono" + n, 0) != 0;
+            audio_.SetMono(i, st.mono->on);
             updateStripState(i);
         }
         // synchronisation; the former "delay" setting (sound only, in ms) is taken over
@@ -980,6 +1019,7 @@ private:
             IniSet(L"audio", L"device" + n, st.devId.empty() ? L"default" : st.devId);
             IniSet(L"audio", L"gain" + n, std::to_wstring((int)std::lround(FaderToDb(st.fader->value) * 10.0f)));
             IniSet(L"audio", L"mute" + n, st.mute->on ? L"1" : L"0");
+            IniSet(L"audio", L"mono" + n, st.mono->on ? L"1" : L"0");
         }
         IniSet(L"audio", L"syncSide", std::to_wstring(syncDir_->current));
         IniSet(L"audio", L"syncUnit", std::to_wstring(syncUnit_->current));
@@ -1052,6 +1092,7 @@ private:
         const bool enabled = st.devId != L"off";
         st.name->enabled = enabled;
         st.mute->enabled = enabled;
+        st.mono->enabled = enabled;
         st.fader->enabled = enabled;
         st.db->enabled = enabled;
         st.meter->active = enabled && !st.mute->on;
