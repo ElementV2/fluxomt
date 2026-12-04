@@ -84,5 +84,6 @@ struct SyncPlan {
 };
 // What is early waits for what is late; nothing is ever moved earlier. A strip that is off is
 // left alone; another "Son du PC" strip takes the delay measured for the first (the same capture,
-// the same lateness); a microphone not measured is left as it is (to be measured).
+// the same lateness); any other strip in use that was not measured moves with the picture, so
+// that it keeps its sync (a microphone not measured is reported, to be measured).
 SyncPlan PlanSync(const SyncState& s);

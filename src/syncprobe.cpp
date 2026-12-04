@@ -238,7 +238,9 @@ SyncPlan PlanSync(const SyncState& s) {
     if (useMic) { p.strip[s.micStrip] = std::clamp((int)std::lround(ov + p.picture - Lm), 0, 500); p.why[s.micStrip] = StripPlan::Measured; }
     for (int i = 0; i < kProbeStrips; i++) {
         if (!s.enabled[i] || p.why[i] == StripPlan::Measured) continue;
-        if (s.pcSound[i] && usePc) { p.strip[i] = p.strip[s.pcStrip]; p.why[i] = StripPlan::SamePath; }
+        if (s.pcSound[i] && usePc) { p.strip[i] = p.strip[s.pcStrip]; p.why[i] = StripPlan::SamePath; continue; }
+        // not measured: it keeps its place against the picture (what was in sync stays so)
+        p.strip[i] = std::clamp(s.strip[i] + (p.picture - s.picture), 0, 500);
     }
     return p;
 }
