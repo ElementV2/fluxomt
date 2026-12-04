@@ -33,12 +33,21 @@ void OverlayCamera::SetActive(bool active) {
 
 bool OverlayCamera::Frame(uint64_t& seq, std::vector<uint8_t>& buf, CameraFrame& frame) {
     std::lock_guard<std::mutex> lock(mx_);
-    if (seq_ == 0 || seq_ == seq || latest_.empty()) return false;
-    buf = latest_;
-    frame = format_;
-    seq = seq_;
-    return true;
+    // the newest picture old enough (all of them, without a delay)
+    const int64_t due = QpcNow() - (int64_t)delayMs_ * QpcFreq() / 1000;
+    for (auto it = held_.rbegin(); it != held_.rend(); ++it) {
+        if (it->at > due) continue;
+        if (it->seq == seq) return false;
+        buf = it->pixels;
+        frame = it->format;
+        seq = it->seq;
+        return true;
+    }
+    return false;
 }
+
+void OverlayCamera::SetDelay(int ms) { std::lock_guard<std::mutex> lock(mx_); delayMs_ = std::clamp(ms, 0, 500); }
+int OverlayCamera::Delay() const { std::lock_guard<std::mutex> lock(mx_); return delayMs_; }
 
 std::wstring OverlayCamera::Status() const { std::lock_guard<std::mutex> lock(mx_); return status_; }
 
@@ -88,8 +97,7 @@ void OverlayCamera::Run() {
                 cam.Close();
                 openId.clear();
                 std::lock_guard<std::mutex> lock(mx_);
-                latest_.clear();
-                seq_ = 0;
+                held_.clear();
             }
             if (want && !cam.IsOpen()) {
                 ResetEvent(abort_);
@@ -113,10 +121,13 @@ void OverlayCamera::Run() {
             if (cam.Latest(buf, f)) {
                 lastFrame = QpcNow();
                 std::lock_guard<std::mutex> lock(mx_);
-                std::swap(latest_, buf);
-                format_ = f;
+                // kept until a newer one is also old enough to be handed out
+                const int64_t due = lastFrame - (int64_t)delayMs_ * QpcFreq() / 1000;
+                while (held_.size() >= 2 && held_[1].at <= due) held_.pop_front();
+                Held h{ lastFrame, ++seq_, {}, f };
+                h.pixels.swap(buf);
+                held_.push_back(std::move(h));
                 if (f.width > 0 && f.height > 0) aspect_ = (float)f.width / f.height;
-                seq_++;
                 status_.clear();
             } else if (QpcNow() - lastFrame > QpcFreq() * 3) {
                 std::lock_guard<std::mutex> lock(mx_);

@@ -6,6 +6,8 @@
 #include "obs.h"
 #include "preview.h"
 #include "overlay.h"
+#include "syncprobe.h"
+#include "mire.h"
 #include "ui.h"
 #include "update.h"
 #include "version.h"
@@ -909,6 +911,11 @@ private:
 
             // The picture's delay; the sound is delayed strip by strip (the pill of each strip).
             syncLabel_ = label(L"Décalage de l'image", { kRight + 14, top + 40, 200, 40 });
+            measure_ = add(new ui::Button);
+            measure_->text = L"Mesurer…";
+            measure_->accName = L"Mesurer la synchronisation de l'image et du son";
+            measure_->r = { kRight + 14 + ui::TextWidth(L"Décalage de l'image", Font{}) + 10, top + 48, measure_->naturalWidth(), 24 };
+            measure_->clicked = [this] { showSyncDialog(); };
             syncHint_ = label(L"", { 0, top + 40, 10, 40 }, Font{ 13.0f, Weight::Regular, true }, true, ui::Align::Right);
             syncField_ = add(new ui::TextField);
             syncField_->numeric = true;
@@ -1001,6 +1008,8 @@ private:
         syncField_->r = { syncUnit_->r.x - 6 - 48, y + 8, 48, 24 };
         const float hintW = ui::TextWidth(syncHint_->text, syncHint_->font);
         syncHint_->r = { syncField_->r.x - 10 - hintW, y, hintW, 40 };
+        // the equivalence in the other unit only where it does not run into the button
+        syncHint_->visible = !measure_ || syncHint_->r.x >= measure_->r.right() + 8;
     }
     void readSyncValue() {
         syncValue_ = _wtoi(syncField_->text().c_str());
@@ -1033,6 +1042,7 @@ private:
         overlay_->SetDevice(UnescapeLegacy(IniGet(L"video", L"overlay", L"")));
         overlay_->SetPlace(IniInt(L"video", L"overlayX", 7000) / 10000.0f, IniInt(L"video", L"overlayY", 6600) / 10000.0f,
                            IniInt(L"video", L"overlayW", 2700) / 10000.0f);
+        overlay_->SetDelay(IniInt(L"video", L"overlayDelay", 0));
         fillSources();
         fillPipCameras();
 
@@ -1105,6 +1115,7 @@ private:
         IniSet(L"video", L"overlayX", std::to_wstring((int)std::lround(ox * 10000)));
         IniSet(L"video", L"overlayY", std::to_wstring((int)std::lround(oy * 10000)));
         IniSet(L"video", L"overlayW", std::to_wstring((int)std::lround(ow * 10000)));
+        IniSet(L"video", L"overlayDelay", std::to_wstring(overlay_->Delay()));
         for (int i = 0; i < kAudioStrips; i++) {
             const Strip& st = strip_[i];
             const std::wstring n = std::to_wstring(i);
@@ -1854,6 +1865,9 @@ private:
     int syncValue_ = 0;
     ui::Switch* cursor_ = nullptr;
     ui::Button* start_ = nullptr;
+    ui::Button* measure_ = nullptr;
+    struct SyncDialog;
+    void showSyncDialog();
     ui::Button* help_ = nullptr;
     ui::Label*  stat_[6] = {};
     Status*     status_ = nullptr;
@@ -1875,6 +1889,415 @@ private:
     float limiterDb_ = 0.0f;
     uint64_t lastFrames_ = 0, lastBytes_ = 0;
 };
+
+// ------------------------------------------------------------------ synchronisation check
+
+// "Vérifier la synchro": measures how far apart picture and sound leave in the stream, with a
+// test pattern (screen and the PC's sound; a camera filming the screen and its microphone) or
+// hand claps (a camera and its microphone), then proposes the delays that bring them together.
+struct MainView::SyncDialog : ui::View {
+    MainView* m;
+    enum class Job { None, Screen, CameraMire, CameraClaps } job = Job::None;
+    enum class Step { Idle, Warming, Running, Settling } step = Step::Idle;
+    int64_t stepAt = 0;
+    bool startedStream = false;
+    std::shared_ptr<SyncProbe> probe;
+    std::unique_ptr<Mire> mire;
+    int pcStrip = -1;
+    std::wstring pcRestore;                 // the strip's own setting, while it captures the pattern's beeps
+    std::vector<int> mics;                  // the input strips in use, as listed in the menu
+    // results
+    bool haveScreen = false, haveCam = false, haveOv = false;
+    double dPc = 0, dMic = 0, dOv = 0;      // ms: positive, the second one comes later
+    int micStrip = -1;
+    bool cameraIsSource = false, overlay = false;
+    // proposal
+    bool proposal = false;
+    int pS = 0, pOv = 0, pStrip[kAudioStrips] = {};
+
+    ui::Button* screenGo = nullptr;
+    ui::Button* camGo = nullptr;
+    ui::PopUp* micPick = nullptr;
+    ui::PopUp* method = nullptr;
+    Paragraph* screenText = nullptr;
+    Paragraph* camText = nullptr;
+    Paragraph* summary = nullptr;
+    ui::Button* apply = nullptr;
+    ui::Button* close = nullptr;
+    static constexpr float kW = 560.0f, kMargin = 20.0f;
+
+    explicit SyncDialog(MainView* owner) : ui::View(owner, L"Vérifier la synchro", kW, 100, false), m(owner) {
+        const float pw = kW - 2 * kMargin, row = 40.0f;
+        float y = kBar + 4;
+        auto* intro = add(new Paragraph);
+        intro->markup = L"Mesure l'écart entre l'image et le son de ce qui est envoyé, puis propose les retards qui les remettent ensemble.";
+        intro->secondary = true;
+        intro->font = Font{ 12.0f };
+        const float ih = ui::RichHeight(intro->markup, intro->font, pw - 12);
+        intro->r = { kMargin + 6, y, pw - 12, ih };
+        y += ih + 12;
+
+        // ---- screen and the PC's sound
+        panel({ kMargin, y, pw, row + 52 })->separators.push_back(y + row);
+        label(L"Écran et son du PC", { kMargin + 14, y, 300, row }, Font{ 13.0f, Weight::Semibold });
+        screenGo = add(new ui::Button);
+        screenGo->text = L"Mesurer";
+        screenGo->accName = L"Mesurer l'écran et le son du PC";
+        screenGo->r = { kMargin + pw - 10 - 96, y + 8, 96, 24 };
+        screenGo->clicked = [this] { begin(Job::Screen); };
+        screenText = add(new Paragraph);
+        screenText->secondary = true;
+        screenText->font = Font{ 12.0f };
+        screenText->r = { kMargin + 14, y + row + 6, pw - 28, 40 };
+        y += row + 52 + 14;
+
+        // ---- a camera and its microphone
+        panel({ kMargin, y, pw, row * 3 + 52 });
+        label(L"Caméra et micro", { kMargin + 14, y, 300, row }, Font{ 13.0f, Weight::Semibold });
+        camGo = add(new ui::Button);
+        camGo->text = L"Mesurer";
+        camGo->accName = L"Mesurer la caméra et le micro";
+        camGo->r = { kMargin + pw - 10 - 96, y + 8, 96, 24 };
+        camGo->clicked = [this] { begin(method->current == 0 ? Job::CameraMire : Job::CameraClaps); };
+        label(L"Micro", { kMargin + 14, y + row, 200, row });
+        micPick = add(new ui::PopUp);
+        micPick->right = kMargin + pw - 10; micPick->maxText = 300;
+        micPick->r = { micPick->right - 60, y + row + 8, 60, 24 };
+        micPick->accName = L"Micro de la caméra";
+        label(L"Méthode", { kMargin + 14, y + row * 2, 200, row });
+        method = add(new ui::PopUp);
+        method->right = kMargin + pw - 10; method->maxText = 320;
+        method->r = { method->right - 60, y + row * 2 + 8, 60, 24 };
+        method->accName = L"Méthode de mesure";
+        method->add(L"Mire filmée : la caméra tournée vers l'écran");
+        method->add(L"Claps : des mains face à la caméra");
+        method->select(0);
+        camText = add(new Paragraph);
+        camText->secondary = true;
+        camText->font = Font{ 12.0f };
+        camText->r = { kMargin + 14, y + row * 3 + 6, pw - 28, 40 };
+        y += row * 3 + 52 + 14;
+
+        // ---- what to change
+        summary = add(new Paragraph);
+        summary->font = Font{ 12.5f };
+        summary->r = { kMargin + 6, y, pw - 12, 64 };
+        y += 64 + 10;
+        apply = add(new ui::Button);
+        apply->text = L"Appliquer";
+        apply->accName = apply->text;
+        apply->kind = ui::Button::Primary;
+        apply->r = { kW - kMargin - 110, y, 110, 28 };
+        apply->clicked = [this] { applyProposal(); };
+        close = add(new ui::Button);
+        close->text = L"Fermer";
+        close->accName = close->text;
+        close->r = { apply->r.x - 10 - 90, y, 90, 28 };
+        close->clicked = [this] { endModal(0); };
+        resize(kW, y + 28 + 20);
+        canClose = [this] { stop(); return true; };
+        refresh();
+        setTimer(1, 100);
+    }
+
+    // which strips and cameras there are, and what can be measured
+    void refresh() {
+        cameraIsSource = m->sourceIsCamera();
+        overlay = !cameraIsSource && !m->overlay_->Device().empty();
+        pcStrip = -1;
+        for (int i = 0; i < kAudioStrips; i++)
+            if (StripKind(i) == AudioKind::Output && m->strip_[i].devId != L"off" && pcStrip < 0) pcStrip = i;
+        const int previous = micPick->current >= 0 && micPick->current < (int)mics.size() ? mics[micPick->current] : -1;
+        mics.clear();
+        micPick->clear();
+        for (int pass = 0; pass < 2; pass++)            // the microphones not cut first
+            for (int i = 0; i < kAudioStrips; i++) {
+                if (StripKind(i) != AudioKind::Input || m->strip_[i].devId == L"off" || m->strip_[i].mute->on != (pass == 1)) continue;
+                mics.push_back(i);
+                micPick->add(std::wstring(kStripNames[i]) + L" — " + m->strip_[i].device->label() + (pass ? L" (coupé)" : L""));
+            }
+        if (!micPick->items.empty()) {
+            int sel = 0;
+            for (size_t k = 0; k < mics.size(); k++) if (mics[k] == previous) sel = (int)k;
+            micPick->select(sel);
+        }
+        const bool busy = step != Step::Idle;
+        screenGo->enabled = !busy && !cameraIsSource && pcStrip >= 0;
+        camGo->enabled = !busy && (cameraIsSource || overlay) && !mics.empty();
+        micPick->enabled = method->enabled = !busy && camGo->enabled;
+        if (!busy && !haveScreen && screenText->markup.empty())
+            screenText->markup = cameraIsSource ? L"La source est une caméra : mesurez plutôt la caméra et son micro."
+                : pcStrip < 0 ? L"Aucune piste « Son du PC » n'est active."
+                : L"Une mire clignote et bipe 10 fois sur l'écran diffusé, pendant une quinzaine de secondes.";
+        if (!busy && !haveCam && camText->markup.empty())
+            camText->markup = !(cameraIsSource || overlay) ? L"Aucune caméra : choisissez une source caméra ou une caméra incrustée."
+                : mics.empty() ? L"Aucune piste de micro n'est active."
+                : L"Mire filmée : la plus précise. Claps : 8 claps, un par seconde, mains bien visibles.";
+        updateSummary();
+        repaint();
+    }
+
+    void begin(Job j) {
+        if (step != Step::Idle) return;
+        job = j;
+        micStrip = (j != Job::Screen && micPick->current >= 0 && micPick->current < (int)mics.size()) ? mics[micPick->current] : -1;
+        if (j != Job::Screen && micStrip < 0) return;
+        Paragraph* text = j == Job::Screen ? screenText : camText;
+        startedStream = false;
+        if (!m->live_) {
+            m->startStream();
+            if (!m->live_) { text->markup = L"Le flux n'a pas pu démarrer : la mesure en a besoin."; repaint(); return; }
+            startedStream = true;
+        }
+        // the beeps of the pattern must reach the strip: one that captures another program
+        // captures FluxOMT for the time of the measurement
+        pcRestore.clear();
+        if (j == Job::Screen && m->strip_[pcStrip].devId.rfind(L"app:", 0) == 0) {
+            pcRestore = m->strip_[pcStrip].devId;
+            wchar_t path[MAX_PATH];
+            GetModuleFileNameW(nullptr, path, MAX_PATH);
+            std::wstring exe = path;
+            exe = exe.substr(exe.find_last_of(L"\\/") + 1);
+            for (auto& c : exe) c = (wchar_t)towlower(c);
+            m->audio_.SetDevice(pcStrip, L"app:" + exe + L"|FluxOMT");
+        }
+        text->markup = startedStream ? L"Le flux démarre pour la mesure…" : L"Préparation…";
+        // measuring from now on: the engines make pictures even without a receiver
+        probe = std::make_shared<SyncProbe>();
+        m->video_.SetProbe(probe);
+        m->audio_.SetProbe(probe);
+        step = Step::Warming;
+        stepAt = QpcNow();
+        refresh();
+    }
+
+    void startRunning() {
+        RECT cam{};
+        const int ow = m->video_.stats.width.load(), oh = m->video_.stats.height.load();
+        if (overlay && ow > 0 && oh > 0) cam = m->overlay_->RectIn(ow, oh);
+        probe->SetCameraRect(cam);
+        probe->Clear();
+        if (job == Job::CameraClaps) {
+            camText->markup = L"<b>Tapez 8 fois dans vos mains face à la caméra</b>, une fois par seconde, mains bien visibles.";
+        } else {
+            // the pattern: on the screen sent, or (a filmed pattern) where FluxOMT is
+            RECT where{};
+            MONITORINFO mi{ sizeof(mi) };
+            bool found = false;
+            if (job == Job::Screen) {
+                for (const auto& d : m->displays_)
+                    if (d.deviceName == m->sourceValue()) { where = { d.left, d.top, d.left + d.width, d.top + d.height }; found = true; }
+            }
+            if (!found && GetMonitorInfoW(MonitorFromWindow(m->hwnd(), MONITOR_DEFAULTTONEAREST), &mi)) where = mi.rcMonitor;
+            std::wstring device;
+            const std::wstring& id = m->strip_[pcStrip >= 0 ? pcStrip : 0].devId;
+            if (job == Job::Screen && !id.empty() && id.rfind(L"app", 0) != 0) device = id;   // a playback device: the beeps go there
+            mire = std::make_unique<Mire>(where, device, 10, 1000, job == Job::Screen ? 2500 : 6000,
+                                          job == Job::Screen ? L"Mesure de la synchronisation : ne touchez à rien"
+                                                             : L"Tournez la caméra vers cet écran : la mesure commence dans quelques secondes");
+            (job == Job::Screen ? screenText : camText)->markup = L"Mesure en cours…";
+        }
+        step = Step::Running;
+        stepAt = QpcNow();
+        repaint();
+    }
+
+    void onTimer(UINT_PTR) override {
+        if (step == Step::Idle) return;
+        const double since = (double)(QpcNow() - stepAt) / QpcFreq();
+        Paragraph* text = job == Job::Screen ? screenText : camText;
+        if (step == Step::Warming) {
+            // the engines running, the strip on its new capture, the pictures sized
+            if (since >= (startedStream || !pcRestore.empty() ? 2.0 : 0.3) && m->video_.stats.width.load() > 0) startRunning();
+            return;
+        }
+        if (step == Step::Running) {
+            if (job == Job::CameraClaps) {
+                const auto claps = ClapOnsets(probe->Sounds(micStrip), 4'000'000);
+                text->markup = L"<b>Tapez dans vos mains face à la caméra</b> : " + std::to_wstring(std::min<size_t>(claps.size(), 8)) + L" sur 8";
+                repaint();
+                if (claps.size() < 8 && since < 20.0) return;
+            } else {
+                if (mire) {
+                    const int n = mire->Flashes();
+                    if (n > 0) { text->markup = L"Mesure en cours… " + std::to_wstring(n) + L" sur 10"; repaint(); }
+                    if (!mire->Done()) return;
+                }
+            }
+            // what was sent last is still on its way through the delays: wait for it
+            step = Step::Settling;
+            stepAt = QpcNow();
+            return;
+        }
+        if (step == Step::Settling) {
+            int longest = (int)std::lround(m->syncMs());
+            for (int i = 0; i < kAudioStrips; i++) longest = std::max(longest, m->strip_[i].delay->ms);
+            if (since * 1000 < longest + 800) return;
+            finish();
+        }
+    }
+
+    // pictures matched with the pattern's events, in order: how far apart each pair really was
+    std::vector<int64_t> RealDeltas(size_t pictures) {
+        std::vector<int64_t> out;
+        if (!mire) return out;
+        const auto ev = mire->Events();
+        std::vector<int64_t> d;
+        for (const auto& e : ev) if (e.beep) d.push_back(e.beep - e.flash);
+        if (d.empty()) return out;
+        if (d.size() == pictures) return d;
+        std::vector<int64_t> s = d;                // not one for one: their median for all
+        std::nth_element(s.begin(), s.begin() + s.size() / 2, s.end());
+        return std::vector<int64_t>(pictures, s[s.size() / 2]);
+    }
+
+    void finish() {
+        Paragraph* text = job == Job::Screen ? screenText : camText;
+        const auto pictures = probe->Pictures();
+        constexpr int64_t gap = 6'000'000, window = 4'000'000;    // 600 ms, 400 ms
+        if (job == Job::Screen) {
+            const auto flashes = FlashOnsets(pictures, false, gap);
+            const auto beeps = BeepOnsets(probe->Sounds(pcStrip), gap);
+            const SyncResult r = PairEvents(flashes, beeps, RealDeltas(flashes.size()), window, 10);
+            if (r.ok) {
+                haveScreen = true; dPc = r.offsetMs;
+                text->markup = Describe(L"Le son du PC", r.offsetMs, L"l'image") + Detail(r);
+            } else {
+                text->markup = L"Mesure impossible : " + r.why + (mire && !mire->Error().empty() ? L" (" + mire->Error() + L")" : L"") + L". Recommencez.";
+            }
+        } else if (job == Job::CameraMire) {
+            const auto flashes = FlashOnsets(pictures, true, gap);
+            const auto beeps = BeepOnsets(probe->Sounds(micStrip), gap);
+            const SyncResult r = PairEvents(flashes, beeps, RealDeltas(flashes.size()), window, 10);
+            if (r.ok) {
+                haveCam = true; dMic = r.offsetMs;
+                text->markup = Describe(L"Le micro", r.offsetMs, L"la caméra") + Detail(r);
+                // the pattern also on the screen sent: how the camera stands against the screen
+                haveOv = false;
+                if (overlay) {
+                    const SyncResult o = PairEvents(FlashOnsets(pictures, false, gap), flashes, {}, window, 10);
+                    if (o.ok) { haveOv = true; dOv = o.offsetMs; text->markup += L" " + Describe(L"La caméra", dOv, L"l'écran"); }
+                }
+            } else {
+                text->markup = L"Mesure impossible : " + r.why + L". La caméra voit-elle bien l'écran, et le micro entend-il les bips ?";
+            }
+        } else {
+            const auto claps = ClapOnsets(probe->Sounds(micStrip), 4'000'000);
+            std::vector<int64_t> seen, heard;
+            for (int64_t t : claps) {
+                const int64_t c = ClapContact(pictures, t);
+                if (c) { seen.push_back(c); heard.push_back(t); }
+            }
+            const SyncResult r = PairEvents(seen, heard, {}, 3'000'000, (int)std::max<size_t>(claps.size(), 4));
+            if (r.ok) {
+                haveCam = true; dMic = r.offsetMs; haveOv = false;
+                text->markup = Describe(L"Le micro", r.offsetMs, L"la caméra") + Detail(r);
+            } else {
+                text->markup = L"Mesure impossible : " + r.why +
+                    (claps.size() < 4 ? L". Les claps doivent être nets et le micro assez proche." : L". Mains bien visibles, assez de lumière ?");
+            }
+        }
+        stop();
+        refresh();
+    }
+
+    static std::wstring Describe(const std::wstring& who, double ms, const std::wstring& what) {
+        const int v = (int)std::lround(std::fabs(ms));
+        const std::wstring when = ms >= 0 ? L" après " : L" avant ";
+        const bool fine = std::fabs(ms) <= 15.0;
+        return who + L" arrive <b>" + std::to_wstring(v) + L" ms</b>" + when + what + (fine ? L" : c'est synchro." : L".");
+    }
+    static std::wstring Detail(const SyncResult& r) {
+        return L" (" + std::to_wstring(r.pairs) + L" repères sur " + std::to_wstring(r.wanted) + L", à ±" + std::to_wstring((int)std::lround(r.spreadMs)) + L" ms)";
+    }
+
+    // Puts everything back as it was before the measurement (the stream, the strip's capture).
+    void stop() {
+        if (step == Step::Idle) return;
+        m->video_.SetProbe(nullptr);
+        m->audio_.SetProbe(nullptr);
+        mire.reset();
+        if (!pcRestore.empty()) { m->audio_.SetDevice(pcStrip, pcRestore); pcRestore.clear(); }
+        if (startedStream && m->live_) m->stopStream();
+        startedStream = false;
+        step = Step::Idle;
+        job = Job::None;
+    }
+
+    // From what was measured (with the current delays in place), the delays that line
+    // everything up: what is early waits for what is late, nothing is ever moved earlier.
+    void updateSummary() {
+        proposal = false;
+        const int P0 = (int)std::lround(m->syncMs()), ov0 = m->overlay_->Delay();
+        int d0[kAudioStrips];
+        for (int i = 0; i < kAudioStrips; i++) d0[i] = m->strip_[i].delay->ms;
+        const bool usePc = haveScreen && pcStrip >= 0, useMic = haveCam && micStrip >= 0;
+        if (!usePc && !useMic) {
+            summary->markup = L"Faites une mesure : les réglages à changer s'afficheront ici.";
+            apply->enabled = false;
+            return;
+        }
+        // lateness of each against the picture as it is captured, current delays taken out
+        const double Lp = usePc ? dPc - d0[pcStrip] + P0 : 0;
+        const double Lc = haveOv ? dOv - ov0 : 0;
+        const double Lm = useMic ? dMic - d0[micStrip] + P0 + (overlay ? ov0 : 0) : 0;
+        const int ov = overlay ? (haveOv ? (int)std::lround(std::max(0.0, -Lc)) : ov0) : 0;
+        double S = 0;
+        if (usePc) S = std::max(S, Lp);
+        if (useMic) S = std::max(S, Lm - ov);
+        pS = std::clamp((int)std::lround(S), 0, kMaxSyncMs);
+        pOv = std::clamp(ov, 0, 500);
+        for (int i = 0; i < kAudioStrips; i++) pStrip[i] = std::clamp(d0[i] + (pS - P0), 0, kMaxSyncMs);   // unmeasured: as before against the picture
+        if (usePc) pStrip[pcStrip] = std::clamp((int)std::lround(pS - Lp), 0, kMaxSyncMs);
+        if (useMic) pStrip[micStrip] = std::clamp((int)std::lround(ov + pS - Lm), 0, kMaxSyncMs);
+        const bool fine = (!usePc || std::fabs(dPc) <= 15) && (!useMic || std::fabs(dMic) <= 15) && (!haveOv || std::fabs(dOv) <= 15);
+        bool same = pS == P0 && pOv == ov0;
+        for (int i = 0; i < kAudioStrips; i++) same = same && pStrip[i] == d0[i];
+        if (fine || same) {
+            summary->markup = L"<b>Tout est synchro</b> : rien à changer.";
+            apply->enabled = false;
+            return;
+        }
+        std::wstring t = L"<b>Réglages proposés</b> — décalage de l'image : " + std::to_wstring(pS) + L" ms";
+        if (overlay && pOv != ov0) t += L" ; caméra incrustée : " + std::to_wstring(pOv) + L" ms de plus";
+        for (int i = 0; i < kAudioStrips; i++)
+            if (m->strip_[i].devId != L"off" && (pStrip[i] != d0[i] || i == pcStrip || i == micStrip))
+                t += L" ; " + std::wstring(kStripNames[i]) + L" : " + std::to_wstring(pStrip[i]) + L" ms";
+        summary->markup = t + L".";
+        proposal = true;
+        apply->enabled = true;
+    }
+
+    void applyProposal() {
+        if (!proposal) return;
+        m->syncUnit_->select(UnitMs);
+        m->syncUnitShown_ = UnitMs;
+        m->syncValue_ = pS;
+        m->updateSync();
+        m->overlay_->SetDelay(pOv);
+        for (int i = 0; i < kAudioStrips; i++) {
+            m->strip_[i].delay->ms = pStrip[i];
+            m->strip_[i].delay->repaint();
+            m->audio_.SetStripDelay(i, pStrip[i]);
+        }
+        m->saveSettings();
+        // measured with the old delays: shown as such, and a new measure starts from the new ones
+        auto before = [](Paragraph* p) { if (!p->markup.empty() && p->markup.rfind(L"Avant le réglage", 0) != 0) p->markup = L"Avant le réglage : " + p->markup; };
+        if (haveScreen) before(screenText);
+        if (haveCam) before(camText);
+        haveScreen = haveCam = haveOv = false;
+        refresh();
+        summary->markup = L"<b>Appliqué.</b> Une nouvelle mesure doit maintenant trouver « synchro ».";
+        apply->enabled = false;
+        repaint();
+    }
+};
+
+void MainView::showSyncDialog() {
+    SyncDialog dlg(this);
+    dlg.runModal();
+}
+
 
 // The process keeps its cadence even when minimised: Windows must not throttle it in the
 // background. Priorities are left at normal: the capture and audio threads get theirs from MMCSS.

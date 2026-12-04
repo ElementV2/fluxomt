@@ -7,6 +7,7 @@
 #pragma once
 #include "common.h"
 #include "camera.h"
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -25,6 +26,10 @@ public:
     // The newest frame, when there is one newer than `seq` (updated). Tightly packed rows.
     bool Frame(uint64_t& seq, std::vector<uint8_t>& buf, CameraFrame& frame);
     std::wstring Status() const;                // empty while pictures arrive
+    // Holds the camera's pictures back (a camera faster than the screen it is laid over), up
+    // to 500 ms: a picture is handed out that long after it arrived.
+    void SetDelay(int ms);
+    int Delay() const;
 
     // Placement, in proportions of the picture sent.
     void SetPlace(float x, float y, float w);
@@ -40,8 +45,9 @@ private:
     bool active_ = false, quit_ = false;
     HANDLE wake_ = nullptr, abort_ = nullptr;
     std::thread thread_;
-    std::vector<uint8_t> latest_;
-    CameraFrame format_;
+    struct Held { int64_t at; uint64_t seq; std::vector<uint8_t> pixels; CameraFrame format; };
+    std::deque<Held> held_;                     // newest last
+    int delayMs_ = 0;
     uint64_t seq_ = 0;
     std::wstring status_;
     float x_ = 0.70f, y_ = 0.66f, w_ = 0.27f;

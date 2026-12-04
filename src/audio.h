@@ -3,6 +3,9 @@
 // fader, mute and meter, mixed to 48 kHz stereo float and sent over OMT while a stream is live.
 #pragma once
 #include "common.h"
+#include <memory>
+
+class SyncProbe;
 
 enum class AudioKind { Output, Input };
 
@@ -54,6 +57,9 @@ public:
     // Peak (linear, post-fader) since the previous call.
     void ReadStripPeak(int strip, float& left, float& right);
     void ReadMasterPeak(float& left, float& right);
+    // A synchronisation measurement: each strip's sound, as it goes into the mix, goes to the
+    // probe too, with the timestamp it is sent with (only while attached). Null to stop.
+    void SetProbe(std::shared_ptr<SyncProbe> probe);
     float ReadLimiterGain();            // lowest limiter gain since the previous call (1 = not limiting)
     bool StripOpen(int strip) const;    // the strip's device is currently being captured
 

@@ -14,7 +14,7 @@ Recevez-le dans vMix, OBS Studio ou le **FluxOMT Multiviewer** fourni avec.
 
 - **Écran ou caméra** : n'importe quel écran, webcam, carte d'acquisition, caméra virtuelle d'OBS ou de vMix. Une **caméra incrustée** par-dessus l'écran, placée et redimensionnée à la souris.
 - **Image maîtrisée** : native ou de 720p à 2160p, de 24 à 60 images/s à la cadence exacte (59,94 compris). Le débit estimé de chaque qualité s'affiche avant de diffuser.
-- **Mixeur audio** : quatre pistes (deux sons du PC, deux entrées) avec vumètres, limiteur et synchronisation son/image. Une piste peut prendre le son d'**une seule application** (le jeu, Chrome) ou **tout sauf une** (Discord : personne ne s'entend en retour). Le bouton **Mono** fait partir des deux côtés un micro branché sur une seule entrée d'une paire.
+- **Mixeur audio** : quatre pistes (deux sons du PC, deux entrées) avec vumètres et limiteur, un retard par piste, et une **mesure de la synchro** par mire ou par claps qui règle tout. Une piste peut prendre le son d'**une seule application** (le jeu, Chrome) ou **tout sauf une** (Discord : personne ne s'entend en retour). Le bouton **Mono** fait partir des deux côtés un micro branché sur une seule entrée d'une paire.
 - **Léger** : capture et conversion sur le GPU. Sans récepteur, rien n'est encodé ni envoyé.
 - **Multiviewer** : jusqu'à 16 sources OMT en mosaïque, la source sélectionnée en grand sur un autre écran, son de la source sélectionnée.
 - **Discret** : zone de notification, lancement avec Windows, mises à jour proposées toutes seules.
@@ -83,6 +83,17 @@ double-clic la ferment ; laissée ouverte, elle revient au lancement suivant.
 mises à jour et carte réseau.
 
 ![Options](docs/images/options.png)
+
+### Vérifier la synchro
+
+**Mesurer…**, à côté de « Décalage de l'image », ouvre une fenêtre qui mesure l'écart entre l'image et le son de ce
+qui est réellement envoyé, puis propose les réglages qui les remettent ensemble (**Appliquer**) :
+
+- **Écran et son du PC** : une mire clignote et bipe 10 fois sur l'écran diffusé ;
+- **Caméra et micro** : la caméra filme la mire (le plus précis), ou vous tapez 8 fois dans vos mains face à elle.
+
+Ce qui arrive en avance attend ce qui arrive en retard (l'image, chaque piste, la caméra incrustée) ; sous 15 ms
+d'écart, rien n'est changé. Une nouvelle mesure après **Appliquer** doit trouver « synchro ».
 
 ### Le son d'une application
 

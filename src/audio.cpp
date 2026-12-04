@@ -13,6 +13,7 @@
 // video locked for hours without ever dropping or repeating samples (the usual source of clicks).
 #include "audio.h"
 #include "libomt.h"
+#include "syncprobe.h"
 
 #include <objbase.h>
 #include <mmdeviceapi.h>
@@ -175,7 +176,7 @@ DWORD FindAppProcess(const std::wstring& exe) {
     const auto procs = ListProcesses();
     DWORD any = 0;
     for (const auto& [pid, e] : procs) {
-        if (e.exe != want || pid == GetCurrentProcessId()) continue;
+        if (e.exe != want) continue;     // FluxOMT itself too: the synchronisation measurement captures its own beeps
         const auto parent = procs.find(e.parent);
         if (parent == procs.end() || parent->second.exe != want) return pid;
         if (!any) any = pid;
@@ -816,6 +817,8 @@ struct AudioEngine::Impl {
     uint32_t attachGen = 0;
 
     std::atomic<float> masterL{ 0.0f }, masterR{ 0.0f }, limiterMin{ 1.0f };
+    std::mutex probeMx;
+    std::shared_ptr<SyncProbe> probe;
 
     HANDLE stopMix = nullptr, stopDevice = nullptr, deviceWake = nullptr, deviceDone = nullptr;
     std::thread mixThread, deviceThread;
@@ -1074,6 +1077,9 @@ struct AudioEngine::Impl {
             resync = false;
 
             // --- mix, block by block
+            std::shared_ptr<SyncProbe> measure;
+            { std::lock_guard<std::mutex> lock(probeMx); measure = probe; }
+            const bool stamped = measure && seenAttach == attachGen && sender;     // timestamps known: attached
             float ml = 0.0f, mr = 0.0f, lim = 1.0f;
             const int total = blocks * kBlock;
             for (int b = 0; b < blocks; b++) {
@@ -1087,6 +1093,7 @@ struct AudioEngine::Impl {
                     const double target = baseTarget + s.delayFrames.load(std::memory_order_relaxed);
                     if (!s.Produce(tmp, target, catchingUp, n + b)) { s.faderCur = g1; s.mixCur = m1; continue; }
                     if (s.mono.load(std::memory_order_relaxed)) s.MakeMono(tmp, kBlock);
+                    if (stamped) measure->Audio((int)(&s - src), tmp, kBlock, tsBase + (n + b - tsBlock0) * (kTicksPerSecond * kBlock / kRate));
                     const float g0 = s.faderCur, m0 = s.mixCur;
                     float pl = 0.0f, pr = 0.0f;
                     for (int i = 0; i < kBlock; i++) {
@@ -1219,6 +1226,11 @@ void AudioEngine::SetGain(int strip, float linear) {
 }
 void AudioEngine::SetMuted(int strip, bool muted) {
     if (d_ && strip >= 0 && strip < kAudioStrips) d_->src[strip].muted = muted;
+}
+void AudioEngine::SetProbe(std::shared_ptr<SyncProbe> probe) {
+    if (!d_) return;
+    std::lock_guard<std::mutex> lock(d_->probeMx);
+    d_->probe = std::move(probe);
 }
 void AudioEngine::SetStripDelay(int strip, int ms) {
     if (d_ && strip >= 0 && strip < kAudioStrips) d_->src[strip].delayFrames = std::clamp(ms * kRate / 1000, 0, kMaxDelay);

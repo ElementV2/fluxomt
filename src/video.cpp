@@ -11,6 +11,7 @@
 #include "video.h"
 #include "camera.h"
 #include "overlay.h"
+#include "syncprobe.h"
 #include "scale.h"
 #include "libomt.h"
 
@@ -207,6 +208,10 @@ struct VideoEngine::Impl {
         thumbW = w; thumbH = h;
         thumbFresh = true;
     }
+    // synchronisation measurement
+    std::atomic<bool> measuring{ false };
+    std::mutex probeMx;
+    std::shared_ptr<SyncProbe> probe;
     int64_t nextPoll = 0;                       // capture thread: tick of the next look at the connections
     bool    watched = false;
     std::vector<int> scratch;                   // capture thread: swapped with `returned`, keeps its capacity
@@ -277,7 +282,7 @@ struct VideoEngine::Impl {
     bool PollReceivers(int64_t tick) {
         if (tick >= nextPoll) {
             nextPoll = tick + std::max<int64_t>(1, cfg.fpsN / ((int64_t)cfg.fpsD * 10));
-            const bool now = omt_send_connections(sender) > 0;
+            const bool now = omt_send_connections(sender) > 0 || measuring.load(std::memory_order_relaxed);
             if (watched && !now) { Msg m; m.type = MsgType::Idle; Post(m); }
             watched = now;
             receivers.store(now, std::memory_order_relaxed);
@@ -1049,6 +1054,11 @@ struct VideoEngine::Impl {
         auto transmit = [&](const uint8_t* data, int pitch, int w, int h, PixFmt fmt, int cs, int64_t ts) {
             if (ts <= lastSentTs) return;
             lastSentTs = ts;
+            if (measuring.load(std::memory_order_relaxed)) {
+                std::shared_ptr<SyncProbe> probe;
+                { std::lock_guard<std::mutex> lock(probeMx); probe = this->probe; }
+                if (probe) probe->Video(data, w, h, pitch, fmt, ts);
+            }
             OMTMediaFrame f{};
             f.Type = OMTFrameType_Video;
             f.Timestamp = ts;
@@ -1221,6 +1231,12 @@ std::wstring VideoEngine::CaptureError() const {
 
 VideoEngine::VideoEngine() = default;
 VideoEngine::~VideoEngine() { Stop(); }
+
+void VideoEngine::SetProbe(std::shared_ptr<SyncProbe> probe) {
+    if (!d_) return;
+    { std::lock_guard<std::mutex> lock(d_->probeMx); d_->probe = probe; }
+    d_->measuring = probe != nullptr;
+}
 
 bool VideoEngine::Start(void* sender, const VideoConfig& cfg, int64_t originQpc, std::wstring& error) {
     Stop();

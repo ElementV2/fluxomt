@@ -5,6 +5,7 @@
 #include <memory>
 
 class OverlayCamera;
+class SyncProbe;
 
 struct VideoConfig {
     std::wstring displayName;   // GDI device name (\.\DISPLAY1); empty = first display
@@ -58,6 +59,9 @@ public:
     // kept up to date five times a second, also when nobody receives the stream. Displays are
     // previewed by the window itself, without the engine.
     void WantThumbnails(bool on) { thumbs_.store(on); }
+    // A synchronisation measurement: every picture sent goes to the probe too, and pictures are
+    // made even when nobody receives the stream. Null to stop.
+    void SetProbe(std::shared_ptr<SyncProbe> probe);
     bool Thumbnail(std::vector<uint8_t>& bgra, int& w, int& h);     // false: nothing new
 
 private:
