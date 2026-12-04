@@ -1,0 +1,4 @@
+# The libomt patch applies to sources with Windows line endings: kept byte for byte
+*.patch -text
+# cmd.exe scripts need CRLF
+*.cmd text eol=crlf
