@@ -45,10 +45,10 @@ enum : UINT { kTrayOpen = 1, kTrayStream, kTrayQuit, kTrayMultiviewer };
 const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 // window geometry, in device-independent pixels
-constexpr float kW = 910.0f, kH = 634.0f;
+constexpr float kW = 910.0f, kH = 594.0f;     // the Multiviewer's minimum size too (viewer.cpp)
 constexpr float kLeft = 20.0f, kLeftW = 410.0f, kRight = 450.0f, kRightW = 440.0f;
 constexpr float kTop = 66.0f, kRow = 40.0f, kStateTop = 348.0f, kStateRow = 30.0f, kStrip = 80.0f;
-constexpr float kBarY = 588.0f;
+constexpr float kBarY = 548.0f;               // 20 below the "État du flux" panel
 
 struct FpsOption { const wchar_t* label; int n, d; };
 const FpsOption kFps[] = {
@@ -822,11 +822,6 @@ private:
             syncUnit_->activated = [this](int unit) { changeSyncUnit(unit); };
             syncUnit_->resized = [this] { layoutSync(); };
         }
-        ui::Label* note = label(L"48 kHz, stéréo. Les sources « Par défaut » suivent le périphérique choisi dans Windows. "
-                                L"Un limiteur à −1 dBFS empêche le mix envoyé de saturer. La synchronisation retarde "
-                                L"l'image ou le son pour les remettre ensemble (micro Bluetooth ou traité, sortie Bluetooth…).",
-                                { kRight + 6, kTop + kStrip * kAudioStrips + 128, kRightW - 12, 48 }, Font{ 11.0f }, true);
-        note->wrap = true;
 
         // ---- bottom bar (help first: Tab follows the reading order)
         help_ = add(new ui::Button);

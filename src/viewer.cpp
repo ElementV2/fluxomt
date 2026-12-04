@@ -464,7 +464,7 @@ public:
         wakers_->set({ renderer_->waker() });
 
         load();
-        setResizable(480, 320);
+        setResizable(910, 594);             // the size of FluxOMT's window (main.cpp)
         discovery_ = std::make_unique<Discovery>([this] { PostMessageW(hwnd(), kMsgSources, 0, 0); });
         setTimer(kInfoTimer, 250);
         if (Updater::DueForAutomaticCheck()) updater_.check(hwnd(), kMsgUpdate, false, 4000);
@@ -852,17 +852,45 @@ private:
         onResize();
     }
 
+    // The controls of the title bar, from the right. When the window narrows, they make room in
+    // this order: the title goes, the quality says it in one word, the volume slider goes (the
+    // mute button and M remain). Nothing ever runs over the window buttons.
     void placeBar() {
-        const float bw = std::max(full_->naturalWidth(), 96.0f);
-        full_->r = { width() - 12 - bw, 8, bw, 24 };
-        layout_->right = full_->r.x - 10;
-        layout_->r.y = 8;
-        layout_->fit();
-        quality_->right = layout_->r.x - 6;
-        quality_->r.y = 8;
-        quality_->fit();
-        volume_->r = { quality_->r.x - 14 - 84, 9, 84, 22 };
-        mute_->r = { volume_->r.x - 6 - 28, 8, 28, 24 };
+        if (placing_) return;               // fit() below may call back here
+        placing_ = true;
+        constexpr float kLights = 86.0f;    // the three window buttons and a gap
+        auto lay = [&](bool shortQuality, bool withVolume) {
+            static const wchar_t* const kLong[] = { L"Aperçu (léger)", L"Auto (selon la taille)", L"Pleine qualité" };
+            static const wchar_t* const kShort[] = { L"Aperçu", L"Auto", L"Pleine" };
+            for (int i = 0; i < 3; i++) quality_->items[i] = shortQuality ? kShort[i] : kLong[i];
+            const float bw = std::max(full_->naturalWidth(), 96.0f);
+            full_->r = { width() - 12 - bw, 8, bw, 24 };
+            layout_->right = full_->r.x - 10;
+            layout_->r.y = 8;
+            layout_->fit();
+            quality_->right = layout_->r.x - 6;
+            quality_->r.y = 8;
+            quality_->fit();
+            float left = quality_->r.x;
+            if (withVolume) {
+                volume_->r = { left - 14 - 84, 9, 84, 22 };
+                left = volume_->r.x - 6;
+            } else {
+                left -= 14;
+            }
+            mute_->r = { left - 28, 8, 28, 24 };
+            return mute_->r.x;
+        };
+        bool withVolume = true;
+        float left = lay(false, true);
+        if (left < kLights) left = lay(true, true);
+        if (left < kLights) { left = lay(true, false); withVolume = false; }
+        volume_->visible = withVolume && !fullScreen();
+        // the title is centred on the window: shown only when it clears the controls
+        const float titleW = ui::TextWidth(L"Multiviewer", Font{ 13.0f, Weight::Semibold });
+        showTitle = left >= width() / 2 + titleW / 2 + 12;
+        placing_ = false;
+        repaint();
     }
 
     // room around the mosaic for the frames drawn outside the tiles (none in full screen)
@@ -1045,6 +1073,7 @@ private:
     uint64_t shown_ = 0;
     int solo_ = -1;
     bool paused_ = false;
+    bool placing_ = false;
     Updater updater_;
     bool updatePending_ = false;
     POINT lastCursor_{};

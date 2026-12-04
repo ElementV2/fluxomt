@@ -40,7 +40,7 @@ struct TileGpu {
     std::wstring details;                   // hover text last drawn
     ComPtr<IDWriteTextLayout> nameLayout, hostLayout;
     std::wstring nameText, hostText;
-    float nameMax = 0, nameWidth = 0, hostMax = 0;
+    float nameMax = 0, nameWidth = 0, hostMax = 0, barH = 0;     // what the cached layouts were made for
     bool seen = false;                      // still in the scene (swept otherwise)
 };
 
@@ -286,8 +286,13 @@ struct Renderer::Impl {
         if (!tv.rx && scene.output) {
             Text(L"Sélectionnez une source dans le Multiviewer", fmtStatus.Get(), { r.left, cy - 11 * s, r.right, cy + 11 * s }, White(0.55f));
         } else if (!tv.rx) {
-            Text(L"Aucune source", fmtStatus.Get(), { r.left, cy - 22 * s, r.right, cy }, White(0.75f));
-            Text(L"Clic droit pour en choisir une", fmtHint.Get(), { r.left, cy + 2 * s, r.right, cy + 22 * s }, White(0.55f));
+            // the hint only where it fits whole; a small tile just says it is empty
+            if (w >= 230 * s && h >= 70 * s) {
+                Text(L"Aucune source", fmtStatus.Get(), { r.left, cy - 22 * s, r.right, cy }, White(0.75f));
+                Text(L"Clic droit pour en choisir une", fmtHint.Get(), { r.left, cy + 2 * s, r.right, cy + 22 * s }, White(0.55f));
+            } else {
+                Text(L"Aucune source", fmtStatus.Get(), { r.left, cy - 11 * s, r.right, cy + 11 * s }, White(0.75f));
+            }
         } else if (!live) {
             Text(info.state == ReceiverInfo::NoSignal ? L"Pas de signal" : L"Connexion…", fmtStatus.Get(),
                  { r.left, cy - 11 * s, r.right, cy + 11 * s }, White(0.75f));
@@ -296,20 +301,29 @@ struct Renderer::Impl {
         // Full screen is immersive: nothing is drawn over the picture (no name bar, no meters, no
         // details). A tile without a picture still says why.
         const bool overlays = !scene.square;
+        // They sit on the picture itself, not on the black around it: the frame, drawn against the
+        // picture, never runs through them.
+        const D2D1_RECT_F o = framed;
+        const float ow = o.right - o.left, oh = o.bottom - o.top;
 
         // name bar: state, name, host, sound meter
         if (tv.rx && g && overlays) {
-            const float bar = 28.0f * s;
-            const D2D1_RECT_F strip = { r.left, r.bottom - bar, r.right, r.bottom };
+            // a thinner bar on a small tile: the picture keeps most of it
+            const float bar = (oh >= 140 * s ? 28.0f : oh >= 90 * s ? 22.0f : 18.0f) * s;
+            const D2D1_RECT_F strip = { o.left, o.bottom - bar, o.right, o.bottom };
             const float sy = (strip.top + strip.bottom) * 0.5f;
-            dc->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
+            dc->PushAxisAlignedClip(o, D2D1_ANTIALIAS_MODE_ALIASED);
             Fill(strip, Black(0.59f));
             brush->SetColor(info.state == ReceiverInfo::Live ? scene.green : info.state == ReceiverInfo::Connecting ? scene.yellow : scene.red);
             dc->FillEllipse(D2D1::Ellipse({ strip.left + 14 * s, sy }, 3.5f * s, 3.5f * s), brush.Get());
 
-            const float meterW = (info.audio ? 46.0f * s : 0.0f) + (tv.listening ? 22.0f * s : 0.0f);
-            if (tv.listening) DrawSpeaker(strip.right - (info.audio ? 64.0f : 22.0f) * s, sy, s, White());
-            const float nameMax = std::max(0.0f, w - 40 * s - meterW);
+            // The name comes first: on a narrow tile the meter, then the speaker, give it their room.
+            const bool meter = info.audio && ow >= 220 * s;
+            const bool speaker = tv.listening && ow >= 140 * s;
+            const float meterW = (meter ? 46.0f * s : 0.0f) + (speaker ? 22.0f * s : 0.0f);
+            if (speaker) DrawSpeaker(strip.right - (meter ? 64.0f : 22.0f) * s, sy, s, White());
+            const float nameMax = std::max(0.0f, ow - 40 * s - meterW);
+            if (g->barH != bar) { g->nameLayout.Reset(); g->hostLayout.Reset(); g->barH = bar; }      // laid out for another height
             if (!g->nameLayout || g->nameText != tv.name || g->nameMax != nameMax) {
                 g->nameLayout.Reset();
                 g->nameText = tv.name; g->nameMax = nameMax; g->nameWidth = 0;
@@ -323,7 +337,7 @@ struct Renderer::Impl {
                 brush->SetColor(White());
                 dc->DrawTextLayout({ strip.left + 24 * s, strip.top }, g->nameLayout.Get(), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
-            if (!tv.host.empty() && w > 260 * s) {
+            if (!tv.host.empty() && ow > 260 * s) {
                 const float hostMax = strip.right - 12 * s - meterW - (strip.left + 32 * s + g->nameWidth);
                 if (!g->hostLayout || g->hostText != tv.host || g->hostMax != hostMax) {
                     g->hostLayout.Reset();
@@ -331,12 +345,12 @@ struct Renderer::Impl {
                     if (fmtHost && hostMax > 0)
                         ui::DWrite()->CreateTextLayout(tv.host.c_str(), (UINT32)tv.host.size(), fmtHost.Get(), hostMax, bar, &g->hostLayout);
                 }
-                if (g->hostLayout) {
+                if (g->hostLayout && hostMax >= 40 * s) {
                     brush->SetColor(White(0.55f));
                     dc->DrawTextLayout({ strip.left + 32 * s + g->nameWidth, strip.top }, g->hostLayout.Get(), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
             }
-            if (info.audio) {
+            if (meter) {
                 // two bars, -60..0 dBFS: green, yellow above -12, red above -3
                 for (int ch = 0; ch < 2; ch++) {
                     const float db = info.peak[ch] > 0 ? 20.0f * std::log10(info.peak[ch]) : -100.0f;
@@ -350,8 +364,8 @@ struct Renderer::Impl {
         }
 
         // details while the pointer is over the tile
-        if (overlays && (tv.hovered || tv.pinInfo) && g && info.state == ReceiverInfo::Live && !g->details.empty() && w > 120 * s) {
-            const D2D1_RECT_F box = { r.left + 8 * s, r.top + 8 * s, r.right - 8 * s, r.top + 30 * s };
+        if (overlays && (tv.hovered || tv.pinInfo) && g && info.state == ReceiverInfo::Live && !g->details.empty() && ow > 120 * s) {
+            const D2D1_RECT_F box = { o.left + 8 * s, o.top + 8 * s, o.right - 8 * s, o.top + 30 * s };
             ComPtr<IDWriteTextLayout> layout;
             float tw = box.right - box.left - 16 * s;
             if (fmtDetail && SUCCEEDED(ui::DWrite()->CreateTextLayout(g->details.c_str(), (UINT32)g->details.size(), fmtDetail.Get(), tw, box.bottom - box.top, &layout))) {
