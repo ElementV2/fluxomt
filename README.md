@@ -22,7 +22,8 @@ Le flux se reçoit dans vMix, dans OBS Studio, ou dans le **FluxOMT Multiviewer*
 ## Installation
 
 1. Téléchargez `FluxOMT-Setup-x.y.z.exe` depuis la [dernière version](https://github.com/ElementV2/fluxomt/releases/latest).
-2. Lancez-le. Aucun droit administrateur n'est demandé ; FluxOMT et FluxOMT Multiviewer s'ajoutent au menu Démarrer.
+2. Lancez-le. Aucun droit administrateur n'est demandé ; FluxOMT et FluxOMT Multiviewer s'ajoutent au menu Démarrer,
+   et une icône sur le bureau peut être créée pour chacun.
 
 > Les exécutables ne sont pas signés. Si Windows affiche « Windows a protégé votre ordinateur », choisissez
 > **Informations complémentaires**, puis **Exécuter quand même**.
@@ -43,14 +44,16 @@ Au premier flux, le pare-feu Windows demande une autorisation : acceptez sur les
 
 ### Recevoir dans OBS Studio (31 ou plus récent)
 
-1. Dans FluxOMT : **Recevoir dans OBS ou vMix…** → **Installer le plugin OMT pour OBS**.
+1. Dans FluxOMT : **OBS / vMix…** → **Installer le plugin OMT pour OBS**.
 2. Relancez OBS, puis **Sources** → **+** → **OMT Source**.
 
 Le PC qui reçoit n'a besoin que du plugin : lancez FluxOMT une fois sur ce PC, il propose de l'installer.
 
 ## FluxOMT Multiviewer
 
-Plusieurs sources OMT du réseau (FluxOMT, vMix, OBS…) dans une seule fenêtre.
+Plusieurs sources OMT du réseau (FluxOMT, vMix, OBS…) dans une seule fenêtre. Il est installé avec FluxOMT ;
+pour l'ouvrir : le bouton **Multiviewer** en bas de FluxOMT, **Ouvrir le Multiviewer** dans le menu de l'icône de la
+zone de notification, ou **FluxOMT Multiviewer** dans le menu Démarrer.
 
 ![FluxOMT Multiviewer](docs/images/multiviewer.png)
 

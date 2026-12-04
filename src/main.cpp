@@ -38,7 +38,7 @@ constexpr UINT kMsgDevicesChanged = WM_APP + 3;    // the device lists were refr
 constexpr UINT kMsgTray = WM_APP + 4;              // notification-area icon events
 constexpr UINT kMsgUpdate = WM_APP + 5;            // the check for a newer version finished
 constexpr UINT kMsgPreviewClosed = WM_APP + 6;     // the preview window was closed
-enum : UINT { kTrayOpen = 1, kTrayStream, kTrayQuit };
+enum : UINT { kTrayOpen = 1, kTrayStream, kTrayQuit, kTrayMultiviewer };
 const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 // window geometry, in device-independent pixels
@@ -765,7 +765,8 @@ private:
 
         // ---- bottom bar (help first: Tab follows the reading order)
         help_ = add(new ui::Button);
-        help_->text = L"Recevoir dans OBS ou vMix…";
+        help_->text = L"OBS / vMix…";
+        help_->accName = L"Recevoir dans OBS ou vMix";
         start_ = add(new ui::Button);
         start_->kind = ui::Button::Primary;
         start_->text = L"Démarrer le flux";
@@ -779,8 +780,14 @@ private:
         const float optionsW = options_->naturalWidth();
         options_->r = { help_->r.x - 10 - optionsW, kBarY, optionsW, 28 };
         options_->clicked = [this] { showOptions(); };
+        multiviewer_ = add(new ui::Button);
+        multiviewer_->text = L"Multiviewer";
+        multiviewer_->accName = L"Ouvrir FluxOMT Multiviewer";
+        const float mvW = multiviewer_->naturalWidth();
+        multiviewer_->r = { options_->r.x - 10 - mvW, kBarY, mvW, 28 };
+        multiviewer_->clicked = [this] { openMultiviewer(); };
         status_ = add(new Status);
-        status_->r = { kLeft + 6, kBarY, options_->r.x - kLeft - 20, 28 };
+        status_->r = { kLeft + 6, kBarY, multiviewer_->r.x - kLeft - 20, 28 };
         status_->accName = L"État";
 
         defaultAction = [this] { if (!live_) startStream(); };
@@ -1040,6 +1047,7 @@ private:
         if (event != WM_CONTEXTMENU) return;
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, kTrayOpen, L"Ouvrir FluxOMT");
+        AppendMenuW(menu, MF_STRING, kTrayMultiviewer, L"Ouvrir le Multiviewer");
         AppendMenuW(menu, MF_STRING | (ui::ModalDepth() ? MF_GRAYED : 0), kTrayStream, live_ ? L"Arrêter le flux" : L"Démarrer le flux");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING | (ui::ModalDepth() ? MF_GRAYED : 0), kTrayQuit, L"Quitter");
@@ -1050,6 +1058,7 @@ private:
         DestroyMenu(menu);
         PostMessageW(hwnd(), WM_NULL, 0, 0);
         if (cmd == kTrayOpen) restoreFromTray();
+        else if (cmd == kTrayMultiviewer) openMultiviewer();
         else if (cmd == kTrayStream) { if (live_) stopStream(); else startStream(); }
         else if (cmd == kTrayQuit) {
             if (live_) restoreFromTray();       // the confirmation needs the window
@@ -1186,6 +1195,28 @@ private:
         dlg.resize(width, y + 28 + 18);
         dlg.setFocus(done, false);
         if (dlg.runModal() == 1) updater_.check(hwnd(), kMsgUpdate, true);
+    }
+
+    // ---- multiviewer
+
+    // Brings the Multiviewer forward if it runs, starts it otherwise (it is installed beside FluxOMT).
+    void openMultiviewer() {
+        if (HWND other = FindWindowW(L"FluxOMTMultiviewer", nullptr)) {
+            if (IsIconic(other)) ShowWindow(other, SW_RESTORE);
+            SetForegroundWindow(other);
+            return;
+        }
+        const std::wstring exe = AppDir() + L"\\FluxOMTMultiviewer.exe";
+        STARTUPINFOW si{ sizeof(si) };
+        PROCESS_INFORMATION pi{};
+        std::wstring command = L"\"" + exe + L"\"";
+        if (CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, AppDir().c_str(), &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return;
+        }
+        ui::Alert(this, L"FluxOMT Multiviewer est introuvable",
+                  L"FluxOMTMultiviewer.exe doit se trouver dans le même dossier que FluxOMT. Réinstallez FluxOMT pour le retrouver.", { L"OK" });
     }
 
     // ---- preview
@@ -1496,6 +1527,7 @@ private:
     const UINT taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     ui::Button* options_ = nullptr;
     EyeButton* eye_ = nullptr;
+    ui::Button* multiviewer_ = nullptr;
     std::unique_ptr<PreviewWindow> preview_;
     DeviceCache devices_;
 

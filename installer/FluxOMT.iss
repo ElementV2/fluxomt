@@ -53,8 +53,13 @@ RestartApplications=no
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[CustomMessages]
+french.MultiviewerDesktopIcon=Créer une icône du Multiviewer sur le bureau
+english.MultiviewerDesktopIcon=Create a desktop shortcut for the Multiviewer
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopiconmv"; Description: "{cm:MultiviewerDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -63,6 +68,7 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 Name: "{autoprograms}\FluxOMT"; Filename: "{app}\FluxOMT.exe"
 Name: "{autoprograms}\FluxOMT Multiviewer"; Filename: "{app}\FluxOMTMultiviewer.exe"
 Name: "{autodesktop}\FluxOMT"; Filename: "{app}\FluxOMT.exe"; Tasks: desktopicon
+Name: "{autodesktop}\FluxOMT Multiviewer"; Filename: "{app}\FluxOMTMultiviewer.exe"; Tasks: desktopiconmv
 
 [Registry]
 ; "Lancer FluxOMT au démarrage de Windows" (set by the application): gone with the application
