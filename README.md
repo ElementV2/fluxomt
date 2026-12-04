@@ -75,6 +75,10 @@ Un **clic droit** sur une vignette ouvre son menu ; **Changer de source** y ouvr
 
 ![Menu d'une vignette](docs/images/multiviewer-menu.png)
 
+Le bouton **Plein écran** envoie la source sélectionnée sur l'écran de votre choix :
+
+![Sortie sur un autre écran](docs/images/multiviewer-output.png)
+
 ## Réglages
 
 | Réglage | Choix |
