@@ -151,6 +151,8 @@ gh release create vx.y.z build\installer\FluxOMT-Setup-x.y.z.exe --title "FluxOM
 
 Les applications installées comparent leur version à l'étiquette `vx.y.z` de la dernière version publiée
 et téléchargent le fichier `FluxOMT-Setup-….exe` qui y est joint.
+Les notes de version commencent par la liste des nouveautés : c'est ce que la fenêtre de mise à jour
+affiche, jusqu'au premier titre (par exemple `## Installation`).
 
 ### Outils de développement
 

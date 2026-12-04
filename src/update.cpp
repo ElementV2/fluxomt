@@ -173,7 +173,8 @@ std::wstring PlainNotes(const std::string& body) {
         start = end + 1;
         size_t first = line.find_first_not_of(L" \t>");
         if (first == std::wstring::npos) continue;
-        if (line[first] == L'#') continue;          // headings ("Installation", "Nouveautés") say nothing on their own
+        // a heading ends what is new (the notes go on with "Installation" and the like)
+        if (line[first] == L'#') { if (!out.empty()) break; continue; }
         line = line.substr(first);
         if (line.rfind(L"- ", 0) == 0 || line.rfind(L"* ", 0) == 0) line = L"• " + line.substr(2);
         std::wstring clean;
