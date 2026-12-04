@@ -4,6 +4,7 @@
 #include "audio.h"
 #include "camera.h"
 #include "obs.h"
+#include "preview.h"
 #include "ui.h"
 #include "update.h"
 #include "version.h"
@@ -36,6 +37,7 @@ constexpr UINT kMsgStart = WM_APP + 2;             // a second launch with --sta
 constexpr UINT kMsgDevicesChanged = WM_APP + 3;    // the device lists were refreshed in the background
 constexpr UINT kMsgTray = WM_APP + 4;              // notification-area icon events
 constexpr UINT kMsgUpdate = WM_APP + 5;            // the check for a newer version finished
+constexpr UINT kMsgPreviewClosed = WM_APP + 6;     // the preview window was closed
 enum : UINT { kTrayOpen = 1, kTrayStream, kTrayQuit };
 const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -376,6 +378,33 @@ struct Paragraph : ui::Control {
 
 // ------------------------------------------------------------------ main window
 
+// Small eye beside "Source": opens or closes the preview. Lit while the preview is open.
+struct EyeButton : ui::Control {
+    bool on = false;
+    std::function<void()> clicked;
+    bool interactive() const override { return true; }
+    bool focusable() const override { return true; }
+    void paint(ui::Canvas& c) override {
+        if (hovered || pressed) c.fillRound(r, 6, ui::T.hover);
+        const ui::Color ink = on ? ui::T.accent : ui::T.secondary;
+        const float cx = r.cx(), cy = r.cy();
+        D2D1_POINT_2F upper[13], lower[13];
+        for (int i = 0; i <= 12; i++) {
+            const float t = -1.0f + i / 6.0f, x = cx + 7.5f * t, dy = 4.6f * (1.0f - t * t);
+            upper[i] = { x, cy - dy };
+            lower[i] = { x, cy + dy };
+        }
+        c.polyline(upper, 13, ink, 1.4f);
+        c.polyline(lower, 13, ink, 1.4f);
+        c.circle(cx, cy, 2.4f, ink);
+    }
+    void release(float, float, bool inside) override { if (inside) activate(); }
+    void activate() override { if (clicked) clicked(); }
+    DWORD accRole() const override { return ROLE_SYSTEM_CHECKBUTTON; }
+    DWORD accState() const override { return ui::Control::accState() | (on ? STATE_SYSTEM_CHECKED : 0); }
+    std::wstring accAction() const override { return on ? L"Fermer l'aperçu" : L"Afficher l'aperçu"; }
+};
+
 class MainView : public ui::View {
 public:
     MainView(bool startRequested, bool showInCapture)
@@ -401,6 +430,7 @@ public:
     // ---- notification area ("system tray")
 
     void hideToTray() {
+        closePreview();         // nobody looks: nothing captured for it
         ShowWindow(hwnd(), SW_HIDE);
         // the first time, say where the window went
         if (IniInt(L"app", L"trayHintShown", 0) == 0) {
@@ -461,11 +491,14 @@ public:
         SetGpuPriority(true);
         const int64_t origin = QpcNow() + QpcFreq() / 20;
         std::wstring error;
+        if (preview_) preview_->pause();        // a camera opened by the preview must be free for the stream
+        video_.WantThumbnails(preview_ != nullptr);
         if (!video_.Start(sender_, cfg, origin, error)) {
             omt_send_destroy(sender_);
             sender_ = nullptr;
             SetGpuPriority(false);
             timeEndPeriod(1);
+            refreshPreview();
             ui::Alert(this, L"Le flux n'a pas pu démarrer", error, { L"OK" });
             return;
         }
@@ -540,15 +573,18 @@ protected:
         }
         if (msg == kMsgTray) { trayEvent(LOWORD(lp), wp); return true; }
         if (msg == kMsgUpdate) { updateChecked((UpdateResult)wp, lp != 0); return true; }
+        if (msg == kMsgPreviewClosed) { closePreview(); return true; }
         if (msg == taskbarCreated_) { addTrayIcon(); return true; }     // Explorer restarted
         return false;
     }
     bool onMinimize() override {
+        closePreview();
         if (!trayMinimize_) return false;
         hideToTray();
         return true;
     }
     void onClosing() override {
+        preview_.reset();
         removeTrayIcon();       // while the window still exists: the shell identifies the icon by it
         stopStream();
         saveSettings();
@@ -603,19 +639,24 @@ private:
         name_->accName = rows[0];
         name_->committed = [this] { saveSettings(); };
 
+        eye_ = add(new EyeButton);
+        eye_->r = { kLeft + 14 + ui::TextWidth(rows[1], Font{}) + 6, kTop + kRow + 8, 26, 24 };
+        eye_->accName = L"Aperçu de l'image envoyée";
+        eye_->clicked = [this] { if (preview_) closePreview(); else showPreview(); };
         source_ = popUp(rowRight, kTop + kRow + 8, 250, rows[1]);
         source_->refresh = [this] { devices_.RefreshSoon(); fillSources(); };
         source_->activated = [this](int i) {
             sourceId_ = source_->data[i];
             updateSourceState();
             saveSettings();
+            showPreview();          // which one it was: see it
         };
         res_ = popUp(rowRight, kTop + kRow * 2 + 8, 230, rows[2]);
         for (const auto& r : kRes) res_->add(r.label);
-        res_->activated = [this](int) { saveSettings(); };
+        res_->activated = [this](int) { saveSettings(); refreshPreview(); };
         fps_ = popUp(rowRight, kTop + kRow * 3 + 8, 230, rows[3]);
         for (const auto& f : kFps) fps_->add(f.label);
-        fps_->activated = [this](int) { updateSync(); saveSettings(); };
+        fps_->activated = [this](int) { updateSync(); saveSettings(); refreshPreview(); };
 
         quality_ = popUp(rowRight, kTop + kRow * 4 + 8, 230, rows[4]);
         for (const wchar_t* q : kQualities) quality_->add(q);
@@ -624,7 +665,7 @@ private:
         cursor_ = add(new ui::Switch);
         cursor_->r = { rowRight - 34, kTop + kRow * 5 + 10, 34, 20 };
         cursor_->accName = rows[5];
-        cursor_->toggled = [this](bool) { saveSettings(); };
+        cursor_->toggled = [this](bool) { saveSettings(); refreshPreview(); };
 
         // ---- stream state
         label(L"État du flux", { kLeft + 6, kStateTop - 26, 200, 26 }, header);
@@ -1147,6 +1188,46 @@ private:
         if (dlg.runModal() == 1) updater_.check(hwnd(), kMsgUpdate, true);
     }
 
+    // ---- preview
+
+    PreviewSettings previewSettings() {
+        PreviewSettings p;
+        p.camera = sourceIsCamera();
+        p.id = sourceValue();
+        const ResOption& res = kRes[std::clamp(res_->current, 0, (int)std::size(kRes) - 1)];
+        p.outW = res.w; p.outH = res.h;
+        p.cursor = cursor_->on && !p.camera;
+        p.live = live_ && p.camera ? &video_ : nullptr;
+        std::wstring size;
+        if (res.w) size = std::to_wstring(res.w) + L" × " + std::to_wstring(res.h);
+        else if (!p.camera) {
+            for (const auto& d : displays_) if (d.deviceName == p.id) size = std::to_wstring(d.width) + L" × " + std::to_wstring(d.height);
+        } else size = L"taille de la caméra";
+        const FpsOption& fps = kFps[std::clamp(fps_->current, 0, (int)std::size(kFps) - 1)];
+        p.caption = (live_ ? L"Envoyé : " : L"Sera envoyé : ") + size + L"  ·  " + fps.label + L" images/s";
+        return p;
+    }
+    void showPreview() {
+        if (sourceId_.empty()) return;
+        if (!preview_) {
+            preview_ = std::make_unique<PreviewWindow>(this, [this] { PostMessageW(hwnd(), kMsgPreviewClosed, 0, 0); });
+            preview_->placeBeside(this);
+            preview_->show(SW_SHOWNOACTIVATE);
+        }
+        video_.WantThumbnails(true);
+        preview_->configure(previewSettings());
+        eye_->on = true;
+        eye_->repaint();
+    }
+    void refreshPreview() { if (preview_) preview_->configure(previewSettings()); }
+    void closePreview() {
+        if (!preview_) return;
+        preview_.reset();
+        video_.WantThumbnails(false);
+        eye_->on = false;
+        eye_->repaint();
+    }
+
     void applyLiveState() {
         name_->enabled = !live_;
         for (ui::PopUp* p : { source_, fps_, quality_ }) p->enabled = !live_;
@@ -1158,6 +1239,7 @@ private:
             l->secondary = !live_;
         }
         if (focused() && !focused()->enabled) setFocus(nullptr);
+        refreshPreview();       // a camera passes from the preview to the stream and back
         updateTrayTip();
         updateStatus();
         repaint();
@@ -1413,6 +1495,8 @@ private:
     bool trayMinimize_ = IniInt(L"app", L"trayMinimize", 1) != 0;
     const UINT taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     ui::Button* options_ = nullptr;
+    EyeButton* eye_ = nullptr;
+    std::unique_ptr<PreviewWindow> preview_;
     DeviceCache devices_;
 
     ui::TextField* name_ = nullptr;

@@ -272,3 +272,53 @@ bool ScaleFrame(const uint8_t* src, int sw, int sh, int sstride, PixFmt fmt, int
     }
     return false;
 }
+
+namespace {
+inline uint8_t Clip(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
+} // namespace
+
+void MakeThumbnail(const uint8_t* src, int w, int h, int pitch, PixFmt fmt, int colorSpace, int outW, int outH,
+                   int maxW, int maxH, std::vector<uint8_t>& bgra, int& tw, int& th) {
+    tw = th = 0;
+    if (!src || w < 2 || h < 2 || maxW < 2 || maxH < 2) return;
+    // the box: the output's proportions, as large as fits
+    const double box = outW > 0 && outH > 0 ? (double)outW / outH : (double)w / h;
+    tw = maxW; th = (int)(maxW / box + 0.5);
+    if (th > maxH) { th = maxH; tw = (int)(maxH * box + 0.5); }
+    tw = std::max(tw, 2); th = std::max(th, 2);
+    bgra.assign((size_t)tw * th * 4, 0);
+    // the picture inside it
+    const double k = std::min((double)tw / w, (double)th / h);
+    const int pw = std::max(1, (int)(w * k + 0.5)), ph = std::max(1, (int)(h * k + 0.5));
+    const int ox = (tw - pw) / 2, oy = (th - ph) / 2;
+    // limited-range YUV to RGB (16.16 fixed point)
+    const bool bt709 = colorSpace != 601;
+    const int cRV = bt709 ? 117504 : 104597, cGU = bt709 ? 13954 : 25675, cGV = bt709 ? 34903 : 53279, cBU = bt709 ? 138453 : 132201;
+    const uint8_t* planeU = nullptr;
+    const uint8_t* planeV = nullptr;
+    const size_t ySize = (size_t)pitch * h, cPitch = (size_t)pitch / 2, cSize = cPitch * (h / 2);
+    if (fmt == PixFmt::YV12) { planeV = src + ySize; planeU = planeV + cSize; }
+    if (fmt == PixFmt::I420) { planeU = src + ySize; planeV = planeU + cSize; }
+    for (int y = 0; y < ph; y++) {
+        const int sy = std::min(h - 1, (int)((y + 0.5) * h / ph));
+        const uint8_t* row = src + (size_t)sy * pitch;
+        uint8_t* d = bgra.data() + ((size_t)(y + oy) * tw + ox) * 4;
+        for (int x = 0; x < pw; x++, d += 4) {
+            const int sx = std::min(w - 1, (int)((x + 0.5) * w / pw));
+            int Y = 16, U = 128, V = 128;
+            switch (fmt) {
+            case PixFmt::BGRX: { const uint8_t* p = row + (size_t)sx * 4; d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; d[3] = 255; continue; }
+            case PixFmt::UYVY: { const uint8_t* p = row + (size_t)(sx & ~1) * 2; U = p[0]; V = p[2]; Y = p[(sx & 1) ? 3 : 1]; break; }
+            case PixFmt::YUY2: { const uint8_t* p = row + (size_t)(sx & ~1) * 2; U = p[1]; V = p[3]; Y = p[(sx & 1) ? 2 : 0]; break; }
+            case PixFmt::NV12: { Y = row[sx]; const uint8_t* c = src + ySize + (size_t)(sy / 2) * pitch + (size_t)(sx / 2) * 2; U = c[0]; V = c[1]; break; }
+            case PixFmt::YV12:
+            case PixFmt::I420: { Y = row[sx]; const size_t at = (size_t)(sy / 2) * cPitch + sx / 2; U = planeU[at]; V = planeV[at]; break; }
+            }
+            const int c = (Y - 16) * 76309, u = U - 128, v = V - 128;
+            d[2] = Clip((c + cRV * v + 32768) >> 16);
+            d[1] = Clip((c - cGU * u - cGV * v + 32768) >> 16);
+            d[0] = Clip((c + cBU * u + 32768) >> 16);
+            d[3] = 255;
+        }
+    }
+}

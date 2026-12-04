@@ -28,7 +28,9 @@ struct DisplayInfo {
     std::wstring deviceName;
     std::wstring label;
     int width = 0, height = 0, hz = 0;
+    int left = 0, top = 0;          // position on the desktop
 };
+// Labels are unique: identical monitors get their place ("à gauche", "à droite"...) appended.
 std::vector<DisplayInfo> EnumerateDisplays();
 std::wstring MonitorFriendlyName(const wchar_t* gdiName);   // empty if unknown
 
@@ -48,8 +50,15 @@ public:
     void SetDelay(int64_t ticks) { delay_.store(ticks); }      // in 100 ns units, so a count of frames is exact
     VideoStats stats;
 
+    // Capture devices: while on, a small preview of the picture sent (MakeThumbnail, BGRX) is
+    // kept up to date five times a second, also when nobody receives the stream. Displays are
+    // previewed by the window itself, without the engine.
+    void WantThumbnails(bool on) { thumbs_.store(on); }
+    bool Thumbnail(std::vector<uint8_t>& bgra, int& w, int& h);     // false: nothing new
+
 private:
     struct Impl;
     Impl* d_ = nullptr;
     std::atomic<int64_t> delay_{ 0 };
+    std::atomic<bool> thumbs_{ false };
 };

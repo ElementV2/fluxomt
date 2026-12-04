@@ -31,7 +31,9 @@ Au premier flux, le pare-feu Windows demande une autorisation : acceptez sur les
 
 ## Démarrage rapide
 
-1. Choisissez la **source**, la **résolution**, la **cadence** et la **qualité**.
+1. Choisissez la **source**, la **résolution**, la **cadence** et la **qualité**. Une petite fenêtre
+   **Aperçu** montre ce qui sera envoyé ; fermez-la une fois la source choisie, l'œil à côté de
+   « Source » la rouvre.
 2. Réglez les pistes audio (le son du PC est actif, les micros sont désactivés par défaut).
 3. Cliquez sur **Démarrer le flux**. Il apparaît sur le réseau sous le nom `NOM-DU-PC (Nom du flux)`.
 
@@ -67,7 +69,8 @@ Un **clic droit** sur une vignette ouvre son menu :
 
 | Réglage | Choix |
 |---|---|
-| Source | un écran ou un périphérique vidéo (webcam, carte d'acquisition, caméra virtuelle) |
+| Source | un écran ou un périphérique vidéo (webcam, carte d'acquisition, caméra virtuelle) ; deux écrans identiques sont distingués par leur place (« à gauche », « à droite ») |
+| Aperçu | petite image de ce qui est envoyé, 4 à 8 images/s ; rien n'est capturé quand elle est fermée |
 | Résolution | native, 3840 × 2160, 2560 × 1440, 1920 × 1080, 1280 × 720 ; proportions conservées, bandes noires si besoin |
 | Images par seconde | 60, 59,94, 50, 30, 29,97, 25, 24 |
 | Qualité | Automatique (suit les récepteurs), Économique, Standard, Haute |

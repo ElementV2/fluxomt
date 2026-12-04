@@ -119,6 +119,8 @@ std::vector<DisplayInfo> EnumerateDisplays() {
             if (SUCCEEDED(output->GetDesc(&desc)) && desc.AttachedToDesktop) {
                 DisplayInfo info;
                 info.deviceName = desc.DeviceName;
+                info.left = desc.DesktopCoordinates.left;
+                info.top = desc.DesktopCoordinates.top;
                 info.width = desc.DesktopCoordinates.right - desc.DesktopCoordinates.left;
                 info.height = desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top;
                 DEVMODEW dm{};
@@ -135,6 +137,27 @@ std::vector<DisplayInfo> EnumerateDisplays() {
             output.Reset();
         }
         adapter.Reset();
+    }
+    // Two identical monitors have the same label: tell them apart by where they are.
+    for (size_t i = 0; i < out.size(); i++) {
+        std::vector<size_t> same;
+        for (size_t j = 0; j < out.size(); j++) if (out[j].label == out[i].label) same.push_back(j);
+        if (same.size() < 2) continue;
+        const bool sideBySide = [&] {
+            for (size_t a : same) for (size_t b : same) if (a != b && out[a].left == out[b].left) return false;
+            return true;
+        }();
+        std::sort(same.begin(), same.end(), [&](size_t a, size_t b) {
+            return sideBySide ? out[a].left < out[b].left : out[a].top < out[b].top;
+        });
+        const std::wstring base = out[i].label;
+        for (size_t k = 0; k < same.size(); k++) {
+            std::wstring where;
+            if (same.size() == 2) where = sideBySide ? (k == 0 ? L"à gauche" : L"à droite") : (k == 0 ? L"en haut" : L"en bas");
+            else if (same.size() == 3 && sideBySide) where = k == 0 ? L"à gauche" : k == 1 ? L"au centre" : L"à droite";
+            else where = L"n° " + std::to_wstring(k + 1);
+            out[same[k]].label = base + L"  ·  " + where;
+        }
     }
     return out;
 }
@@ -161,6 +184,27 @@ struct VideoEngine::Impl {
     enum SlotState { Free, Pending, Busy } slotState[kSlots] = {};
     std::atomic<bool> receivers{ false };       // updated once per tick by the capture thread
     std::atomic<int64_t>* delay = nullptr;      // picture delay in 100 ns units, owned by the VideoEngine
+    std::atomic<bool>* thumbs = nullptr;        // a preview is wanted (capture devices)
+    std::mutex thumbMx;
+    std::vector<uint8_t> thumbPix, thumbScratch, thumbWork;
+    int thumbW = 0, thumbH = 0;
+    bool thumbFresh = false;
+    int64_t lastThumb = 0;
+
+    // A preview of a captured frame, at most five a second. Capture thread.
+    void Thumb(const uint8_t* data, const CameraFrame& f) {
+        const int64_t now = QpcNow();
+        if (now - lastThumb < freq / 5) return;
+        lastThumb = now;
+        int w = 0, h = 0;
+        const int cs = f.colorSpace ? f.colorSpace : (f.height >= 720 ? 709 : 601);
+        MakeThumbnail(data, f.width, f.height, f.stride, f.fmt, cs, cfg.outW, cfg.outH, 320, 180, thumbWork, w, h);
+        if (!w) return;
+        std::lock_guard<std::mutex> lock(thumbMx);
+        std::swap(thumbPix, thumbWork);
+        thumbW = w; thumbH = h;
+        thumbFresh = true;
+    }
     int64_t nextPoll = 0;                       // capture thread: tick of the next look at the connections
     bool    watched = false;
     std::vector<int> scratch;                   // capture thread: swapped with `returned`, keeps its capacity
@@ -812,7 +856,8 @@ struct VideoEngine::Impl {
                 for (int s : r) if (s >= 0 && s < kSlots) slotState[s] = Free;
             }
             const bool hasReceivers = PollReceivers(tick);
-            cam.SetWanted(hasReceivers);
+            const bool wantThumbs = thumbs && thumbs->load(std::memory_order_relaxed);
+            cam.SetWanted(hasReceivers || wantThumbs);
 
             // follow the device's own frame period and keep the sampling instant off its edge
             const int64_t last = cam.LastFrameTime(), now = QpcNow();
@@ -837,6 +882,7 @@ struct VideoEngine::Impl {
                 } else {
                     CameraFrame f;
                     if (cam.Latest(cpuSlot[slot], f)) {
+                        if (wantThumbs) Thumb(cpuSlot[slot].data(), f);
                         Msg m;
                         slotState[slot] = Busy;
                         m.type = MsgType::New; m.slot = slot;
@@ -853,6 +899,11 @@ struct VideoEngine::Impl {
                 }
             } else if (!hasReceivers) {
                 haveFrame = false;
+                // nobody receives, but the window shows what would be sent
+                if (wantThumbs && cam.IsOpen() && now - lastThumb >= freq / 5) {
+                    CameraFrame f;
+                    if (cam.Latest(thumbScratch, f)) Thumb(thumbScratch.data(), f);
+                }
             }
             if (!posted && hasReceivers && haveFrame) {
                 Msg m;
@@ -1084,6 +1135,16 @@ struct VideoEngine::Impl {
     }
 };
 
+bool VideoEngine::Thumbnail(std::vector<uint8_t>& bgra, int& w, int& h) {
+    if (!d_) return false;
+    std::lock_guard<std::mutex> lock(d_->thumbMx);
+    if (!d_->thumbFresh) return false;
+    std::swap(bgra, d_->thumbPix);
+    w = d_->thumbW; h = d_->thumbH;
+    d_->thumbFresh = false;
+    return true;
+}
+
 std::wstring VideoEngine::CaptureError() const {
     if (!d_) return {};
     std::lock_guard<std::mutex> lock(d_->errMx);
@@ -1101,6 +1162,7 @@ bool VideoEngine::Start(void* sender, const VideoConfig& cfg, int64_t originQpc,
     stats.encodeMicros = 0; stats.width = 0; stats.height = 0; stats.captureOk = false;
     d->sender = static_cast<omt_send_t*>(sender);
     d->delay = &delay_;
+    d->thumbs = &thumbs_;
     d->cfg = cfg;
     if (d->cfg.fpsN <= 0 || d->cfg.fpsD <= 0) { d->cfg.fpsN = 60; d->cfg.fpsD = 1; }
     d->origin = originQpc;
