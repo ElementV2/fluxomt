@@ -110,11 +110,24 @@ void IniWrite(const std::vector<std::pair<std::wstring, std::wstring>>& values) 
     HANDLE f = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
     DWORD put = 0;
-    const bool ok = WriteFile(f, text.data(), (DWORD)(text.size() * sizeof(wchar_t)), &put, nullptr) != FALSE;
+    const DWORD bytes = (DWORD)(text.size() * sizeof(wchar_t));
+    const bool ok = WriteFile(f, text.data(), bytes, &put, nullptr) != FALSE && put == bytes;
     CloseHandle(f);
-    if (ok) MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
-    else DeleteFileW(temp.c_str());
-    WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());       // drop Windows' cached copy
+    if (ok && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());   // drop Windows' cached copy
+        return;
+    }
+    DeleteFileW(temp.c_str());
+    // Renaming over the file fails while another program has it open (an editor, a backup or
+    // sync tool): then it is written in place, which those programs allow.
+    if (!ok) return;
+    HANDLE direct = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (direct == INVALID_HANDLE_VALUE) return;
+    put = 0;
+    if (WriteFile(direct, text.data(), bytes, &put, nullptr)) SetEndOfFile(direct);
+    CloseHandle(direct);
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
 }
 
 // ------------------------------------------------------------------ layouts
@@ -324,29 +337,45 @@ public:
         solo_ = solo_ == index ? -1 : index;
         applyLayout();
     }
-    void chooseSource(int index) {
-        Tile* t = tiles_[index];
-        select(index);
+    // The sources of the network as menu entries (ids kSourceId + n), the tile's own ticked.
+    static constexpr int kSourceId = 1000, kRemoveId = 999;
+    std::vector<ui::MenuEntry> sourceEntries(const Tile* t) {
         std::vector<std::string> list = discovery_->sources();
         SortNaturally(list);
         if (!t->address.empty() && std::find(list.begin(), list.end(), t->address) == list.end())
             list.insert(list.begin(), t->address);      // the current source, even if it is not announced now
         menuAddresses_ = list;
-        std::vector<std::wstring> items = { L"Aucune source" };
-        int current = 0;
+        std::vector<ui::MenuEntry> entries;
         for (size_t i = 0; i < list.size(); i++) {
             std::wstring n, h;
             SplitAddress(list[i], n, h);
-            items.push_back(h.empty() ? n : n + L"  —  " + h);
-            if (list[i] == t->address) current = (int)i + 1;
+            ui::MenuEntry e{ h.empty() ? n : n + L"  —  " + h, list[i] == t->address };
+            e.id = kSourceId + (int)i;
+            entries.push_back(std::move(e));
         }
-        if (list.empty()) items.push_back(L"(aucune source OMT trouvée sur le réseau)");
-        ui::ShowMenu(this, t->strip(), items, current, [this, index](int i) {
-            Tile* tile = tiles_[index];
-            if (i == 0) { assign(tile, ""); tile->cleared = true; }
-            else if (i - 1 < (int)menuAddresses_.size()) { assign(tile, menuAddresses_[i - 1]); tile->cleared = false; }
-            scheduleSave();
-        }, nullptr);
+        if (list.empty()) entries.push_back({ L"Aucune source OMT sur le réseau", false, false });
+        return entries;
+    }
+    // What a source entry of a menu does to the tile.
+    void sourceChosen(int index, int id) {
+        Tile* tile = tiles_[index];
+        if (id == kRemoveId) { assign(tile, ""); tile->cleared = true; }
+        else if (id >= kSourceId && id - kSourceId < (int)menuAddresses_.size()) { assign(tile, menuAddresses_[id - kSourceId]); tile->cleared = false; }
+        else return;
+        scheduleSave();
+    }
+    // The list of sources, at (x, y): for an empty tile, or a click on the name of a tile.
+    void chooseSource(int index, float x, float y) {
+        Tile* t = tiles_[index];
+        select(index);
+        std::vector<ui::MenuEntry> entries = sourceEntries(t);
+        if (!t->address.empty()) {
+            entries.push_back({ L"", false, true, true });
+            ui::MenuEntry remove{ L"Retirer la source" };
+            remove.id = kRemoveId;
+            entries.push_back(remove);
+        }
+        ui::ShowMenuAt(this, x, y, entries, [this, index](int id) { sourceChosen(index, id); });
     }
     bool inSolo() const { return solo_ >= 0; }
 
@@ -354,7 +383,7 @@ public:
     void tileMenu(int index, float x, float y) {
         Tile* t = tiles_[index];
         select(index);
-        if (t->address.empty()) { chooseSource(index); return; }
+        if (t->address.empty()) { chooseSource(index, x, y); return; }
         std::vector<ui::MenuEntry> m;
         m.push_back({ L"Écouter le son", t->listening });
         m.push_back({ t->solo ? L"Revenir à la mosaïque" : L"Afficher seule" });
@@ -364,7 +393,9 @@ public:
         m.push_back({ L"Qualité : pleine", t->quality == 2 });
         m.push_back({ L"Afficher les infos", t->pinInfo });
         m.push_back({ L"", false, true, true });
-        m.push_back({ L"Changer de source…" });
+        ui::MenuEntry change{ L"Changer de source" };
+        change.children = sourceEntries(t);
+        m.push_back(std::move(change));
         m.push_back({ L"Retirer la source" });
         ui::ShowMenuAt(this, x, y, m, [this, index](int i) {
             Tile* tile = tiles_[index];
@@ -373,8 +404,8 @@ public:
             case 1: toggleSolo(index); break;
             case 3: case 4: case 5: tile->quality = i - 3; refreshQuality(); scheduleSave(); break;
             case 6: tile->pinInfo = !tile->pinInfo; pushScene(); scheduleSave(); break;
-            case 8: chooseSource(index); break;
             case 9: assign(tile, ""); tile->cleared = true; scheduleSave(); break;
+            default: sourceChosen(index, i); break;      // an entry of the "Changer de source" submenu
             }
         });
     }
@@ -736,17 +767,17 @@ void Tile::release(float x, float y, bool inside) {
     // a click on the meter listens to the source (or stops); on the rest of the name bar, or
     // anywhere on an empty tile, it chooses the source
     if (!address.empty() && meterZone().contains(x, y)) owner->toggleListen(index);
-    else if (address.empty() || strip().contains(x, y)) owner->chooseSource(index);
+    else if (address.empty() || strip().contains(x, y)) owner->chooseSource(index, x, y);
 }
 void Tile::doubleClick(float, float) {
     skipRelease = true;
     if (!address.empty() || solo) owner->toggleSolo(index);
 }
 void Tile::contextMenu(float x, float y) { owner->tileMenu(index, x, y); }
-void Tile::activate() { if (!address.empty() || solo) owner->toggleSolo(index); else owner->chooseSource(index); }
+void Tile::activate() { if (!address.empty() || solo) owner->toggleSolo(index); else owner->chooseSource(index, r.x + 24, r.y + 24); }
 bool Tile::key(WPARAM vk, bool, bool) {
     if (vk == VK_APPS) { owner->tileMenu(index, r.x + 24, r.y + 24); return true; }
-    if (vk == VK_DOWN) { owner->chooseSource(index); return true; }
+    if (vk == VK_DOWN) { owner->chooseSource(index, r.x + 24, r.y + 24); return true; }
     if (vk == 'M') { owner->toggleListen(index); return true; }
     return false;
 }

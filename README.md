@@ -59,12 +59,13 @@ zone de notification, ou **FluxOMT Multiviewer** dans le menu Démarrer.
 
 - **Dispositions** : 1, 2, 2 × 2, 3 × 3, 4 × 4, 1 grande + 5, 1 grande + 7, 2 grandes + 4.
 - **Remplissage automatique** : les sources détectées sur le réseau occupent les vignettes libres. Glissez une vignette sur une autre pour les échanger.
+- **Choisir une source** : un clic sur une vignette vide, ou sur le nom d'une vignette, ouvre la liste des sources à l'endroit du pointeur.
 - **Aperçu allégé** : chaque vignette ne reçoit que la couche au 1/8 de l'image, soit environ dix fois moins de débit. En mode **Auto**, les grandes vignettes passent en pleine qualité.
 - **Double-clic** : une source seule, en pleine qualité, sans reconnexion. **Échap** pour revenir.
 - **Plein écran** (F11) : sans barre de titre ; le pointeur disparaît au bout de trois secondes.
 - **Écoute** : cliquez sur le vumètre d'une vignette (ou touche **M**) pour entendre sa source ; volume dans la barre du haut.
 
-Un **clic droit** sur une vignette ouvre son menu :
+Un **clic droit** sur une vignette ouvre son menu ; **Changer de source** y ouvre la liste des sources du réseau en sous-menu :
 
 ![Menu d'une vignette](docs/images/multiviewer-menu.png)
 

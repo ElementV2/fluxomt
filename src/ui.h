@@ -424,10 +424,14 @@ void ShowMenu(View* owner, const Rect& anchor, const std::vector<std::wstring>& 
 bool MenuOpen();
 
 // Context menu: opens with its top-left corner at (x, y) in view coordinates. Entries can carry a
-// tick, be greyed out, or be a separator line. `chosen` receives the index of the entry.
+// tick, be greyed out, be a separator line, or open a submenu (`children`, shown beside the entry
+// when it is pointed at or chosen). `chosen` receives the entry's `id`, or its index in its own
+// list when it has none (give ids to submenu entries).
 struct MenuEntry {
     std::wstring text;
     bool checked = false, enabled = true, separator = false;
+    int  id = -1;
+    std::vector<MenuEntry> children;
 };
 void ShowMenuAt(View* owner, float x, float y, const std::vector<MenuEntry>& entries,
                 std::function<void(int)> chosen, std::function<void()> closed = nullptr);
