@@ -92,7 +92,7 @@ Le bouton **Plein écran** envoie la source sélectionnée sur l'écran de votre
 | Aperçu | petite image de ce qui est envoyé, 4 à 8 images/s ; rien n'est capturé quand elle est fermée |
 | Résolution | native, 3840 × 2160, 2560 × 1440, 1920 × 1080, 1280 × 720 ; proportions conservées, bandes noires si besoin |
 | Images par seconde | 60, 59,94, 50, 30, 29,97, 25, 24 |
-| Qualité | Automatique (suit les récepteurs), Économique, Standard, Haute |
+| Qualité | Automatique (suit les récepteurs), Économique, Standard, Haute ; le débit estimé de chacune s'affiche à côté, pour la source, la résolution et la cadence choisies |
 | Pistes audio | 2 sons du PC (n'importe quel périphérique de lecture) et 2 entrées ; niveau de −48 à +12 dB, coupure, vumètre ; mix 48 kHz stéréo limité à −1 dBFS |
 | Synchronisation | retarder l'image ou le son, jusqu'à 500 ms, en millisecondes ou en images ; s'applique en direct |
 | Zone de notification | réduire la fenêtre l'y range ; clic droit : démarrer, arrêter, quitter |

@@ -63,6 +63,32 @@ const ResOption kRes[] = {
 // Encoding quality, done by libomt. "Automatique" follows what the receivers ask for.
 const wchar_t* const kQualities[] = { L"Automatique", L"Économique", L"Standard", L"Haute" };
 const OMTQuality kQualityValues[] = { OMTQuality_Default, OMTQuality_Low, OMTQuality_Medium, OMTQuality_High };
+
+// Estimated data rate of libomt's encoding, in Mb/s, for a picture size, a frame rate and a level
+// (0 Low, 1 Medium, 2 High). From the table the OMT project publishes (720p, 1080p and 2160p at
+// 60 frames/s, rate proportional to the frame rate), per pixel and frame, interpolated between
+// those sizes. Typical pictures; plain ones (a desktop, a slide) take much less.
+double EstimatedMbps(int w, int h, double fps, int level) {
+    static const double sizes[3] = { 1280.0 * 720, 1920.0 * 1080, 3840.0 * 2160 };
+    static const double at60[3][3] = { { 45, 68, 136 }, { 86, 200, 260 }, { 200, 300, 600 } };   // [size][level]
+    double perPixel[3];
+    for (int i = 0; i < 3; i++) perPixel[i] = at60[i][level] / (sizes[i] * 60.0);
+    const double pixels = std::max(1.0, (double)w * h);
+    double k;
+    if (pixels <= sizes[0]) k = perPixel[0];
+    else if (pixels >= sizes[2]) k = perPixel[2];
+    else {
+        const int i = pixels < sizes[1] ? 0 : 1;
+        const double t = (std::log(pixels) - std::log(sizes[i])) / (std::log(sizes[i + 1]) - std::log(sizes[i]));
+        k = perPixel[i] + t * (perPixel[i + 1] - perPixel[i]);
+    }
+    return k * pixels * fps;
+}
+// "45", "200", "580": no more precision than an estimate has
+std::wstring RoundMbps(double v) {
+    const double step = v < 20 ? 1 : v < 100 ? 5 : 10;
+    return std::to_wstring((long long)(std::round(v / step) * step));
+}
 // Synchronisation: which side is held back, and by how much.
 enum SyncDir { SyncNone = 0, SyncPicture = 1, SyncSound = 2 };
 enum SyncUnit { UnitMs = 0, UnitFrames = 1 };
@@ -699,6 +725,7 @@ private:
         quality_ = popUp(rowRight, kTop + kRow * 4 + 8, 230, rows[4]);
         for (const wchar_t* q : kQualities) quality_->add(q);
         quality_->activated = [this](int) { saveSettings(); };
+        quality_->refresh = [this] { updateQualityLabels(); };
 
         cursor_ = add(new ui::Switch);
         cursor_->r = { rowRight - 34, kTop + kRow * 5 + 10, 34, 20 };
@@ -1004,6 +1031,7 @@ private:
         const bool camera = sourceIsCamera();
         res_->enabled = !live_;
         cursor_->enabled = !live_ && !camera;
+        updateQualityLabels();          // another source: another native size
         repaint();
     }
 
@@ -1319,7 +1347,31 @@ private:
         eye_->on = true;
         eye_->repaint();
     }
-    void refreshPreview() { if (preview_) preview_->configure(previewSettings()); }
+    void refreshPreview() {
+        updateQualityLabels();          // the size or the rate changed: so did the data rates
+        if (preview_) preview_->configure(previewSettings());
+    }
+
+    // The qualities with the data rate each would take at the chosen size and frame rate.
+    void updateQualityLabels() {
+        if (!quality_ || !res_ || !fps_) return;
+        const ResOption& res = kRes[std::clamp(res_->current, 0, (int)std::size(kRes) - 1)];
+        int w = res.w, h = res.h;
+        if (!w) {
+            // "Native": the display as it is; a camera is counted as 1920 x 1080
+            w = 1920; h = 1080;
+            if (!sourceIsCamera())
+                for (const auto& d : displays_) if (d.deviceName == sourceValue()) { w = d.width; h = d.height; }
+        }
+        const FpsOption& f = kFps[std::clamp(fps_->current, 0, (int)std::size(kFps) - 1)];
+        const double fps = (double)f.n / f.d;
+        const std::wstring low = RoundMbps(EstimatedMbps(w, h, fps, 0)), high = RoundMbps(EstimatedMbps(w, h, fps, 2));
+        quality_->items[0] = std::wstring(kQualities[0]) + L"  ·  " + low + L" à " + high + L" Mb/s";
+        for (int level = 0; level < 3; level++)
+            quality_->items[level + 1] = std::wstring(kQualities[level + 1]) + L"  ·  ≈ " + RoundMbps(EstimatedMbps(w, h, fps, level)) + L" Mb/s";
+        quality_->fit();
+        repaint();
+    }
     void closePreview() {
         if (!preview_) return;
         preview_.reset();
