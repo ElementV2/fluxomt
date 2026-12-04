@@ -1085,6 +1085,7 @@ private:
                 const int ms = (int)std::lround(unit == UnitFrames ? value * 1000.0 / syncFps() : (double)value);
                 for (int i = 0; i < kAudioStrips; i++) {
                     Strip& st = strip_[i];
+                    if (st.devId == L"off") continue;       // nothing to delay on a strip that is off
                     st.delay->ms = std::clamp(st.delay->ms + ms, 0, kMaxSyncMs);
                     audio_.SetStripDelay(i, st.delay->ms);
                 }
@@ -2228,42 +2229,45 @@ struct MainView::SyncDialog : ui::View {
     // everything up: what is early waits for what is late, nothing is ever moved earlier.
     void updateSummary() {
         proposal = false;
-        const int P0 = (int)std::lround(m->syncMs()), ov0 = m->overlay_->Delay();
-        int d0[kAudioStrips];
-        for (int i = 0; i < kAudioStrips; i++) d0[i] = m->strip_[i].delay->ms;
-        const bool usePc = haveScreen && pcStrip >= 0, useMic = haveCam && micStrip >= 0;
-        if (!usePc && !useMic) {
+        SyncState st;
+        st.picture = (int)std::lround(m->syncMs());
+        st.overlay = m->overlay_->Delay();
+        for (int i = 0; i < kAudioStrips; i++) {
+            st.strip[i] = m->strip_[i].delay->ms;
+            st.enabled[i] = m->strip_[i].devId != L"off";
+            st.pcSound[i] = StripKind(i) == AudioKind::Output;
+        }
+        st.overlayCamera = overlay;
+        st.pcStrip = pcStrip; st.micStrip = micStrip;
+        st.havePc = haveScreen; st.haveMic = haveCam; st.haveOverlay = haveOv;
+        st.pc = dPc; st.mic = dMic; st.overlayVsScreen = dOv;
+        if (!st.havePc && !st.haveMic) {
             summary->markup = L"Faites une mesure : les réglages à changer s'afficheront ici.";
             apply->enabled = false;
             return;
         }
-        // lateness of each against the picture as it is captured, current delays taken out
-        const double Lp = usePc ? dPc - d0[pcStrip] + P0 : 0;
-        const double Lc = haveOv ? dOv - ov0 : 0;
-        const double Lm = useMic ? dMic - d0[micStrip] + P0 + (overlay ? ov0 : 0) : 0;
-        const int ov = overlay ? (haveOv ? (int)std::lround(std::max(0.0, -Lc)) : ov0) : 0;
-        double S = 0;
-        if (usePc) S = std::max(S, Lp);
-        if (useMic) S = std::max(S, Lm - ov);
-        pS = std::clamp((int)std::lround(S), 0, kMaxSyncMs);
-        pOv = std::clamp(ov, 0, 500);
-        for (int i = 0; i < kAudioStrips; i++) pStrip[i] = std::clamp(d0[i] + (pS - P0), 0, kMaxSyncMs);   // unmeasured: as before against the picture
-        if (usePc) pStrip[pcStrip] = std::clamp((int)std::lround(pS - Lp), 0, kMaxSyncMs);
-        if (useMic) pStrip[micStrip] = std::clamp((int)std::lround(ov + pS - Lm), 0, kMaxSyncMs);
-        const bool fine = (!usePc || std::fabs(dPc) <= 15) && (!useMic || std::fabs(dMic) <= 15) && (!haveOv || std::fabs(dOv) <= 15);
-        bool same = pS == P0 && pOv == ov0;
-        for (int i = 0; i < kAudioStrips; i++) same = same && pStrip[i] == d0[i];
-        if (fine || same) {
-            summary->markup = L"<b>Tout est synchro</b> : rien à changer.";
+        const SyncPlan plan = PlanSync(st);
+        pS = plan.picture; pOv = plan.overlay;
+        for (int i = 0; i < kAudioStrips; i++) pStrip[i] = plan.strip[i];
+        // the microphones in use that were not measured: said, never guessed
+        std::wstring pending;
+        for (int i = 0; i < kAudioStrips; i++)
+            if (plan.why[i] == StripPlan::NotMeasured && !st.pcSound[i])
+                pending += (pending.empty() ? L"" : L", ") + std::wstring(kStripNames[i]);
+        const std::wstring note = pending.empty() ? L"" : L" " + pending + L" : non mesuré, à mesurer avec « Caméra et micro ».";
+        bool same = plan.picture == st.picture && plan.overlay == st.overlay;
+        for (int i = 0; i < kAudioStrips; i++) same = same && plan.strip[i] == st.strip[i];
+        if (plan.fine || same) {
+            summary->markup = L"<b>Tout est synchro</b> : rien à changer." + note;
             apply->enabled = false;
             return;
         }
-        std::wstring t = L"<b>Réglages proposés</b> — décalage de l'image : " + std::to_wstring(pS) + L" ms";
-        if (overlay && pOv != ov0) t += L" ; caméra incrustée : " + std::to_wstring(pOv) + L" ms de plus";
+        std::wstring t = L"<b>Réglages proposés</b> — décalage de l'image : " + std::to_wstring(plan.picture) + L" ms";
+        if (overlay && plan.overlay != st.overlay) t += L" ; caméra incrustée : " + std::to_wstring(plan.overlay) + L" ms de plus";
         for (int i = 0; i < kAudioStrips; i++)
-            if (m->strip_[i].devId != L"off" && (pStrip[i] != d0[i] || i == pcStrip || i == micStrip))
-                t += L" ; " + std::wstring(kStripNames[i]) + L" : " + std::to_wstring(pStrip[i]) + L" ms";
-        summary->markup = t + L".";
+            if (plan.why[i] == StripPlan::Measured || plan.why[i] == StripPlan::SamePath)
+                t += L" ; " + std::wstring(kStripNames[i]) + L" : " + std::to_wstring(plan.strip[i]) + L" ms";
+        summary->markup = t + L"." + note;
         proposal = true;
         apply->enabled = true;
     }

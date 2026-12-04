@@ -61,3 +61,28 @@ struct SyncResult {
 // empty: they happened together, as a clap). The median of what is left is the offset.
 SyncResult PairEvents(const std::vector<int64_t>& pictures, const std::vector<int64_t>& sounds,
                       const std::vector<int64_t>& realDelta, int64_t window, int wanted);
+
+// ---------------------------------------------------------------- what to set
+
+// The settings in place when measured, and what was measured with them.
+struct SyncState {
+    int picture = 0;                    // picture delay, ms
+    int overlay = 0;                    // the overlay camera's own delay, ms
+    int strip[kProbeStrips] = {};       // each strip's delay, ms
+    bool enabled[kProbeStrips] = {};    // strips not off
+    bool pcSound[kProbeStrips] = {};    // strips capturing the PC's sound (the others: inputs)
+    bool overlayCamera = false;         // a camera laid over the screen (else the camera, if any, is the source)
+    int pcStrip = -1, micStrip = -1;    // the strips measured
+    bool havePc = false, haveMic = false, haveOverlay = false;
+    double pc = 0, mic = 0, overlayVsScreen = 0;    // ms: PC sound after the screen, microphone after the camera, camera after the screen
+};
+enum class StripPlan { Off, Measured, SamePath, NotMeasured };
+struct SyncPlan {
+    bool fine = false;                  // everything measured within 15 ms: nothing to change
+    int picture = 0, overlay = 0, strip[kProbeStrips] = {};
+    StripPlan why[kProbeStrips] = {};
+};
+// What is early waits for what is late; nothing is ever moved earlier. A strip that is off is
+// left alone; another "Son du PC" strip takes the delay measured for the first (the same capture,
+// the same lateness); a microphone not measured is left as it is (to be measured).
+SyncPlan PlanSync(const SyncState& s);
