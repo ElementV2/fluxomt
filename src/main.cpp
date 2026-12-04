@@ -804,7 +804,7 @@ private:
         // ---- bottom bar (help first: Tab follows the reading order)
         help_ = add(new ui::Button);
         help_->text = L"OBS / vMix…";
-        help_->accName = L"Recevoir dans OBS ou vMix";
+        help_->accName = L"OBS et vMix : recevoir et envoyer en OMT";
         start_ = add(new ui::Button);
         start_->kind = ui::Button::Primary;
         start_->text = L"Démarrer le flux";
@@ -1507,24 +1507,23 @@ private:
     }
 
     void showReceiveDialog() {
-        const float width = 532.0f, margin = 24.0f, textW = width - 2 * margin;
+        const float width = 580.0f, margin = 24.0f, textW = width - 2 * margin;
         std::wstring source = live_ && !address_.empty() ? address_ : ComputerName() + L" (" + Trim(name_->text()) + L")";
         const std::wstring paragraphs[] = {
-            L"Le flux apparaît sur le réseau local sous le nom <b>" + ui::Escape(source) + L"</b> dès que vous cliquez sur « Démarrer le flux ».",
-            L"<b>vMix</b> — version 29 ou plus récente, rien à installer",
-            L"1. Cliquez sur <i>Add Input</i>, puis ouvrez l'onglet <i>NDI / OMT / Desktop Capture</i>.\n"
-            L"2. Choisissez la source dans la liste OMT, puis validez.",
-            L"<b>OBS Studio</b> — version 31 ou plus récente",
-            L"1. Installez le plugin OMT avec le bouton ci-dessous, puis relancez OBS.\n"
-            L"2. Dans <i>Sources</i>, cliquez sur <b>+</b> et ajoutez une <i>OMT Source</i>.\n"
-            L"3. Choisissez la source dans la liste, puis validez.",
-            L"<b>Réseau</b> — OMT n'a ni mot de passe ni chiffrement : toute personne qui peut joindre ce PC sur le réseau "
-            L"peut recevoir l'image et le son. Diffusez sur un réseau local de confiance, et quand le pare-feu Windows le "
-            L"demande, autorisez FluxOMT sur les réseaux privés uniquement. Un réseau filaire Gigabit ou plus rapide est conseillé.",
+            L"Sur le réseau, ce flux s'appelle <b>" + ui::Escape(source) + L"</b>.",
+            L"<b>Recevoir ce flux</b>",
+            L"<b>vMix</b> (29 ou plus) : <i>Add Input</i> › <i>NDI / OMT / Desktop Capture</i> › la source.\n"
+            L"<b>OBS</b> (31 ou plus) : plugin OMT (ci-dessous), puis <i>Sources</i> › <b>+</b> › <i>OMT Source</i>.",
+            L"<b>Envoyer en OMT</b> — pour le Multiviewer, ou un autre PC",
+            L"<b>vMix</b> : <i>Settings</i> › <i>Outputs / NDI / OMT / SRT</i> › bouton <i>OMT</i> d'<i>Output 1</i>.\n"
+            L"<b>OBS</b> : plugin OMT, puis <i>Outils</i> › <i>OMT Output Settings</i> › <i>Output Enabled</i>. "
+            L"Le son envoyé est celui de la piste 1 (<i>Propriétés audio avancées</i>).",
+            L"<b>Réseau</b> : OMT n'a ni mot de passe ni chiffrement. Restez sur un réseau local de confiance, autorisez "
+            L"FluxOMT sur les réseaux privés seulement ; filaire Gigabit conseillé.",
         };
         const float gaps[] = { 0, 14, 4, 14, 4, 14 };
 
-        ui::View dlg(this, L"Recevoir le flux", width, 100, false);
+        ui::View dlg(this, L"OBS et vMix", width, 100, false);
         float y = kBar + 4;
         for (size_t i = 0; i < std::size(paragraphs); i++) {
             y += gaps[i];

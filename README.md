@@ -49,6 +49,11 @@ Au premier flux, le pare-feu Windows demande une autorisation : acceptez sur les
 
 Le PC qui reçoit n'a besoin que du plugin : lancez FluxOMT une fois sur ce PC, il propose de l'installer.
 
+### Envoyer en OMT depuis vMix ou OBS (pour le Multiviewer)
+
+- **vMix** : **Settings** → **Outputs / NDI / OMT / SRT** → bouton **OMT** d'**Output 1**. La sortie apparaît sous le nom `NOM-DU-PC (vMix - Output 1)`.
+- **OBS** : avec le plugin OMT, **Outils** → **OMT Output Settings** → **Output Enabled**. Le son envoyé est celui de la piste 1 : cochez-la pour vos sources dans **Propriétés audio avancées**.
+
 ## FluxOMT Multiviewer
 
 Plusieurs sources OMT du réseau (FluxOMT, vMix, OBS…) dans une seule fenêtre. Il est installé avec FluxOMT ;
