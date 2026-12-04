@@ -6,6 +6,7 @@
 // receiver to full quality and back happens without reconnecting.
 #pragma once
 #include "common.h"
+#include "mvaudio.h"
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -43,6 +44,8 @@ public:
     // the buffers change hands). False: nothing new, `out` is untouched.
     bool latest(ReceivedPicture& out);
     ReceiverInfo info();
+    // The sound of this source goes to `monitor` as it arrives (null: nobody listens).
+    void setMonitor(std::shared_ptr<AudioMonitor> monitor);
 
     // Closing a receiver waits for its thread and for libomt: never on the interface or render
     // thread. Retire() asks it to stop at once and lets a background thread finish the job when
@@ -62,6 +65,7 @@ private:
     ReceivedPicture ready_;         // newest complete picture, waiting to be taken
     bool fresh_ = false;
     ReceiverInfo info_;
+    std::shared_ptr<AudioMonitor> monitor_;
 };
 
 // The sources announced on the network ("HOST (Name)"), refreshed in the background.

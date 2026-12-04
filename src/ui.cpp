@@ -14,7 +14,7 @@ Theme T;
 namespace {
 
 constexpr UINT_PTR kBlinkTimer = 0xF001, kAnimTimer = 0xF002;
-constexpr float kMenuItem = 24.0f, kMenuPad = 5.0f;
+constexpr float kMenuItem = 24.0f, kMenuPad = 5.0f, kMenuRule = 9.0f;      // row, padding, separator row
 constexpr DWORD kWdaExclude = 0x11, kWdaMonitor = 0x01;
 
 ID2D1Factory*    g_d2d = nullptr;
@@ -267,6 +267,7 @@ struct MenuState {
     HWND  hwnd = nullptr;
     View* owner = nullptr;
     std::vector<std::wstring> items;
+    std::vector<unsigned char> flags;       // per item, when not empty: kMenuChecked | kMenuDisabled | kMenuSeparator
     int   current = -1, hover = -1, first = 0, visible = 0;
     float scale = 1.0f;
     bool  closing = false;
@@ -275,6 +276,11 @@ struct MenuState {
     std::function<void(int)> chosen;
     std::function<void()> closed;
 } g_menu;
+
+enum : unsigned char { kMenuChecked = 1, kMenuDisabled = 2, kMenuSeparator = 4 };
+bool MenuFlag(int i, unsigned char flag) { return i >= 0 && i < (int)g_menu.flags.size() && (g_menu.flags[i] & flag); }
+bool MenuSelectable(int i) { return i >= 0 && i < (int)g_menu.items.size() && !MenuFlag(i, kMenuDisabled | kMenuSeparator); }
+float MenuRowHeight(int i) { return MenuFlag(i, kMenuSeparator) ? kMenuRule : kMenuItem; }
 
 void CloseMenu() {
     MenuState& m = g_menu;
@@ -301,8 +307,15 @@ int MenuHit(int xPx, int yPx) {
     if (xPx < 0 || yPx < 0 || xPx >= rc.right || yPx >= rc.bottom) return -1;
     const float y = yPx / m.scale - kMenuPad;
     if (y < 0) return -1;
-    const int row = (int)(y / kMenuItem), i = m.first + row;
-    return row < m.visible && i < (int)m.items.size() ? i : -1;
+    float top = 0;
+    for (int row = 0; row < m.visible; row++) {
+        const int i = m.first + row;
+        if (i >= (int)m.items.size()) break;
+        const float h = MenuRowHeight(i);
+        if (y < top + h) return MenuSelectable(i) ? i : -1;
+        top += h;
+    }
+    return -1;
 }
 
 void MenuChoose(int index) {
@@ -315,16 +328,21 @@ void MenuKey(WPARAM vk) {
     MenuState& m = g_menu;
     const int count = (int)m.items.size();
     if (vk == VK_ESCAPE || vk == VK_TAB) { CloseMenu(); return; }
-    if (vk == VK_RETURN || vk == VK_SPACE) { MenuChoose(m.hover); return; }
+    if (vk == VK_RETURN || vk == VK_SPACE) { if (MenuSelectable(m.hover)) MenuChoose(m.hover); return; }
     int next = m.hover;
-    if (vk == VK_UP) next--;
+    int step = 1;
+    if (vk == VK_UP) { next--; step = -1; }
     else if (vk == VK_DOWN) next++;
     else if (vk == VK_HOME) next = 0;
-    else if (vk == VK_END) next = count - 1;
-    else if (vk == VK_PRIOR) next -= m.visible;
+    else if (vk == VK_END) { next = count - 1; step = -1; }
+    else if (vk == VK_PRIOR) { next -= m.visible; step = -1; }
     else if (vk == VK_NEXT) next += m.visible;
     else return;
-    m.hover = std::clamp(next, 0, count - 1);
+    next = std::clamp(next, 0, count - 1);
+    // separators and greyed entries are stepped over
+    for (int tries = 0; tries < count && !MenuSelectable(next); tries++) next = std::clamp(next + step, 0, count - 1);
+    if (!MenuSelectable(next)) return;
+    m.hover = next;
     m.first = std::clamp(m.first, std::max(0, m.hover - m.visible + 1), m.hover);
     InvalidateRect(m.hwnd, nullptr, FALSE);
 }
@@ -341,14 +359,17 @@ void PaintMenu() {
     m.rt->Clear(D(T.menu));
     c.strokeRound({ 0, 0, w, h }, 8, T.menuBorder);
     const Font font;
+    float top = kMenuPad;
     for (int row = 0; row < m.visible; row++) {
         const int i = m.first + row;
         if (i >= (int)m.items.size()) break;
-        const Rect r = { kMenuPad, kMenuPad + row * kMenuItem, w - 2 * kMenuPad, kMenuItem };
-        const bool hot = i == m.hover;
+        const Rect r = { kMenuPad, top, w - 2 * kMenuPad, MenuRowHeight(i) };
+        top += r.h;
+        if (MenuFlag(i, kMenuSeparator)) { c.fill({ r.x + 8, r.cy() - 0.5f, r.w - 16, 1 }, T.separator); continue; }
+        const bool hot = i == m.hover && MenuSelectable(i);
         if (hot) c.fillRound(r, 5, T.accent);
-        const Color ink = hot ? T.onAccent : T.text;
-        if (i == m.current) {
+        const Color ink = MenuFlag(i, kMenuDisabled) ? T.tertiary : hot ? T.onAccent : T.text;
+        if (i == m.current || MenuFlag(i, kMenuChecked)) {
             const D2D1_POINT_2F tick[3] = { { r.x + 8, r.cy() + 0.5f }, { r.x + 11, r.cy() + 3.5f }, { r.x + 16.5f, r.cy() - 3.5f } };
             c.polyline(tick, 3, ink, 1.6f);
         }
@@ -376,7 +397,7 @@ LRESULT CALLBACK MenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         if (m.hwnd != hwnd) break;
         const int i = MenuHit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        if (i >= 0 && i != m.hover) { m.hover = i; InvalidateRect(hwnd, nullptr, FALSE); }
+        if (i != m.hover && (i >= 0 || !m.flags.empty())) { m.hover = i; InvalidateRect(hwnd, nullptr, FALSE); }
         return 0;
     }
     case WM_LBUTTONDOWN:
@@ -1660,34 +1681,41 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
 
 // ------------------------------------------------------------------ menu, alert
 
-void ShowMenu(View* owner, const Rect& anchor, const std::vector<std::wstring>& items, int current,
-              std::function<void(int)> chosen, std::function<void()> closed) {
+namespace {
+
+// Creates the menu window. `atPoint`: top-left corner at the anchor's origin (context menu);
+// otherwise under the anchor, right-aligned with it (pop-up control).
+void OpenMenu(View* owner, const Rect& anchor, bool atPoint, std::vector<std::wstring> items, std::vector<unsigned char> flags,
+              int current, std::function<void(int)> chosen, std::function<void()> closed) {
     CloseMenu();
     if (items.empty() || !owner) { if (closed) closed(); return; }
     MenuState& m = g_menu;
     m.owner = owner;
-    m.items = items;
+    m.items = std::move(items);
+    m.flags = std::move(flags);
     m.current = current;
-    m.hover = std::max(0, current);
     m.scale = owner->scale();
-    m.visible = std::min((int)items.size(), 18);
-    m.first = std::clamp(current - m.visible / 2, 0, std::max(0, (int)items.size() - m.visible));
+    // a menu with separators is short: it is shown whole; a long list scrolls
+    m.visible = m.flags.empty() ? std::min((int)m.items.size(), 18) : (int)m.items.size();
+    m.first = std::clamp(current - m.visible / 2, 0, std::max(0, (int)m.items.size() - m.visible));
+    m.hover = atPoint ? -1 : std::max(0, current);
     m.chosen = std::move(chosen);
     m.closed = std::move(closed);
 
-    float widest = 0;
-    for (const auto& s : items) widest = std::max(widest, TextWidth(s, Font{}));
+    float widest = 0, h = 2 * kMenuPad;
+    for (const auto& s : m.items) widest = std::max(widest, TextWidth(s, Font{}));
+    for (int row = 0; row < m.visible; row++) h += MenuRowHeight(m.first + row);
     const float w = std::clamp(widest + 54.0f, std::max(anchor.w, 160.0f), 620.0f);
-    const float h = m.visible * kMenuItem + 2 * kMenuPad;
     const int pw = (int)std::lround(w * m.scale), ph = (int)std::lround(h * m.scale);
-    POINT p = { (int)std::lround((anchor.right() - w) * m.scale), (int)std::lround((anchor.bottom() + 4.0f) * m.scale) };
+    POINT p = atPoint ? POINT{ (int)std::lround(anchor.x * m.scale), (int)std::lround(anchor.y * m.scale) }
+                      : POINT{ (int)std::lround((anchor.right() - w) * m.scale), (int)std::lround((anchor.bottom() + 4.0f) * m.scale) };
     ClientToScreen(owner->hwnd(), &p);
     // the monitor of the control the menu belongs to
     POINT a0 = { (LONG)std::lround(anchor.x * m.scale), (LONG)std::lround(anchor.y * m.scale) };
     ClientToScreen(owner->hwnd(), &a0);
     const RECT anchorRect = { a0.x, a0.y, a0.x + (LONG)std::lround(anchor.w * m.scale), a0.y + (LONG)std::lround(anchor.h * m.scale) };
     const RECT work = WorkAreaOf(owner->hwnd(), &anchorRect);
-    if (p.y + ph > work.bottom) p.y = anchorRect.top - 4 - ph;           // not enough room below: open upwards
+    if (p.y + ph > work.bottom) p.y = anchorRect.top - (atPoint ? 0 : 4) - ph;       // not enough room below: open upwards
     p.y = std::clamp<LONG>(p.y, work.top + 4, std::max<LONG>(work.top + 4, work.bottom - ph - 4));
     p.x = std::clamp<LONG>(p.x, work.left + 4, std::max<LONG>(work.left + 4, work.right - pw - 4));
     m.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"FluxOMTMenu", L"", WS_POPUP,
@@ -1696,6 +1724,24 @@ void ShowMenu(View* owner, const Rect& anchor, const std::vector<std::wstring>& 
     ApplyChrome(m.hwnd, 2);
     ShowWindow(m.hwnd, SW_SHOWNOACTIVATE);
     SetCapture(m.hwnd);
+}
+
+} // namespace
+
+void ShowMenu(View* owner, const Rect& anchor, const std::vector<std::wstring>& items, int current,
+              std::function<void(int)> chosen, std::function<void()> closed) {
+    OpenMenu(owner, anchor, false, items, {}, current, std::move(chosen), std::move(closed));
+}
+
+void ShowMenuAt(View* owner, float x, float y, const std::vector<MenuEntry>& entries,
+                std::function<void(int)> chosen, std::function<void()> closed) {
+    std::vector<std::wstring> items;
+    std::vector<unsigned char> flags;
+    for (const MenuEntry& e : entries) {
+        items.push_back(e.text);
+        flags.push_back((unsigned char)((e.checked ? kMenuChecked : 0) | (e.enabled ? 0 : kMenuDisabled) | (e.separator ? kMenuSeparator : 0)));
+    }
+    OpenMenu(owner, { x, y, 0, 0 }, true, std::move(items), std::move(flags), -1, std::move(chosen), std::move(closed));
 }
 
 int Alert(View* owner, const std::wstring& message, const std::wstring& info, const std::vector<std::wstring>& buttons,

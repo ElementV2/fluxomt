@@ -20,6 +20,8 @@ struct TileView {
     std::shared_ptr<Receiver> rx;       // null: no source
     std::wstring name, host;
     bool selected = false, dropTarget = false, hovered = false, focusRing = false;
+    bool listening = false;             // its sound is being played: a speaker beside the meter
+    bool pinInfo = false;               // size, rate and data stay on screen, not only under the pointer
 };
 
 struct Scene {

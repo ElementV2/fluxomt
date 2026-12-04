@@ -8,6 +8,7 @@
 // drawn by the renderer (mvrender.h) on its own thread, in a child window laid over the tiles:
 // the tiles here are only what the mouse, the keyboard and screen readers talk to.
 #include "common.h"
+#include "mvaudio.h"
 #include "mvrender.h"
 #include "receiver.h"
 #include "ui.h"
@@ -153,11 +154,15 @@ struct Tile : ui::Control {
     std::shared_ptr<Receiver> rx;
     ReceiverInfo info;              // refreshed a few times a second
     bool full = false;              // receiving in full quality
+    bool listening = false;         // its sound is played
+    bool pinInfo = false;           // size, rate and data stay on screen
+    int  quality = 0;               // 0: as the window's setting, 1: always the preview, 2: always full
     bool selected = false, dropTarget = false, dragging = false, solo = false;
     bool skipRelease = false;       // the release that ends a double-click
     float pressX = 0, pressY = 0;
 
     Rect strip() const { return { r.x, r.bottom() - kStrip, r.w, kStrip }; }
+    Rect meterZone() const { return { r.right() - 76, r.bottom() - kStrip, 76, kStrip }; }     // meter and speaker
     std::wstring name() const {
         if (address.empty()) return L"";
         std::wstring n, h;
@@ -219,6 +224,16 @@ public:
         quality_->add(L"Pleine qualité");
         quality_->activated = [this](int) { refreshQuality(); scheduleSave(); };
         quality_->resized = [this] { placeBar(); };
+        mute_ = add(new ui::MuteButton);
+        mute_->accName = L"Couper l'écoute";
+        mute_->toggled = [this](bool) { applyVolume(); scheduleSave(); };
+        volume_ = add(new ui::Slider);
+        volume_->accName = L"Volume d'écoute";
+        volume_->max = 100;
+        volume_->snap = 80;
+        volume_->valueText = [](int v) { return std::to_wstring(v) + L" %"; };
+        volume_->changed = [this](int) { applyVolume(); };
+        volume_->released = [this] { scheduleSave(); };
         full_ = add(new ui::Button);
         full_->text = L"Plein écran";
         full_->accName = L"Plein écran (F11)";
@@ -293,6 +308,9 @@ public:
             std::swap(a->rx, to->rx);
             std::swap(a->info, to->info);
             std::swap(a->full, to->full);
+            std::swap(a->listening, to->listening);
+            std::swap(a->pinInfo, to->pinInfo);
+            std::swap(a->quality, to->quality);
             for (Tile* t : tiles_) t->selected = t == to;
             syncReceivers();
             scheduleSave();
@@ -329,6 +347,52 @@ public:
     }
     bool inSolo() const { return solo_ >= 0; }
 
+    // Right click on a tile: what can be done with its source.
+    void tileMenu(int index, float x, float y) {
+        Tile* t = tiles_[index];
+        select(index);
+        if (t->address.empty()) { chooseSource(index); return; }
+        std::vector<ui::MenuEntry> m;
+        m.push_back({ L"Écouter le son", t->listening });
+        m.push_back({ t->solo ? L"Revenir à la mosaïque" : L"Afficher seule" });
+        m.push_back({ L"", false, true, true });
+        m.push_back({ L"Qualité : automatique", t->quality == 0 });
+        m.push_back({ L"Qualité : aperçu", t->quality == 1 });
+        m.push_back({ L"Qualité : pleine", t->quality == 2 });
+        m.push_back({ L"Afficher les infos", t->pinInfo });
+        m.push_back({ L"", false, true, true });
+        m.push_back({ L"Changer de source…" });
+        m.push_back({ L"Retirer la source" });
+        ui::ShowMenuAt(this, x, y, m, [this, index](int i) {
+            Tile* tile = tiles_[index];
+            switch (i) {
+            case 0: toggleListen(index); break;
+            case 1: toggleSolo(index); break;
+            case 3: case 4: case 5: tile->quality = i - 3; refreshQuality(); scheduleSave(); break;
+            case 6: tile->pinInfo = !tile->pinInfo; pushScene(); scheduleSave(); break;
+            case 8: chooseSource(index); break;
+            case 9: assign(tile, ""); tile->cleared = true; scheduleSave(); break;
+            }
+        });
+    }
+
+    // One source is listened to at a time; asking for the one already playing stops it.
+    void toggleListen(int index) {
+        Tile* t = tiles_[index];
+        if (t->address.empty()) return;
+        const bool on = !t->listening;
+        for (Tile* o : tiles_) {
+            if (o->listening && o->rx) o->rx->setMonitor(nullptr);
+            o->listening = false;
+        }
+        monitor_->clear();
+        if (on) {
+            t->listening = true;
+            if (t->rx) t->rx->setMonitor(monitor_);
+        }
+        pushScene();
+    }
+
     // Tells the renderer what to draw: the tiles on screen, where, and how they look.
     void pushScene() {
         if (!renderer_) return;
@@ -348,6 +412,7 @@ public:
             v.rx = t->rx;
             if (!t->address.empty()) SplitAddress(t->address, v.name, v.host);
             v.selected = t->selected; v.dropTarget = t->dropTarget; v.hovered = t->hovered;
+            v.listening = t->listening; v.pinInfo = t->pinInfo;
             v.focusRing = t->focused && focusRingShown();
             scene.tiles.push_back(std::move(v));
         }
@@ -374,6 +439,9 @@ protected:
 
     bool onKey(WPARAM vk, bool, bool) override {
         if (vk == VK_F11) { toggleFullScreen(); return true; }
+        if (vk == 'M') {
+            for (Tile* t : tiles_) if (t->selected && t->visible) { toggleListen(t->index); return true; }
+        }
         if (vk == VK_ESCAPE) {
             if (solo_ >= 0) { solo_ = -1; applyLayout(); return true; }
             if (fullScreen()) { toggleFullScreen(); return true; }
@@ -413,7 +481,10 @@ private:
     void shutDown() {
         discovery_.reset();
         renderer_.reset();
-        for (Tile* t : tiles_) Receiver::Retire(std::move(t->rx));
+        for (Tile* t : tiles_) {
+            if (t->rx) t->rx->setMonitor(nullptr);
+            Receiver::Retire(std::move(t->rx));
+        }
     }
 
     // hover / focus state of the tiles, to tell when the renderer must be told
@@ -439,6 +510,8 @@ private:
         full_->visible = !fullScreen();
         layout_->visible = !fullScreen();
         quality_->visible = !fullScreen();
+        volume_->visible = !fullScreen();
+        mute_->visible = !fullScreen();
         if (fullScreen()) setTimer(kCursorTimer, 500);
         else { KillTimer(hwnd(), kCursorTimer); showCursor(true); }
         onResize();
@@ -453,6 +526,8 @@ private:
         quality_->right = layout_->r.x - 6;
         quality_->r.y = 8;
         quality_->fit();
+        volume_->r = { quality_->r.x - 14 - 84, 9, 84, 22 };
+        mute_->r = { volume_->r.x - 6 - 28, 8, 28, 24 };
     }
 
     const Layout& layout() const { return kLayouts[std::clamp(layout_->current, 0, (int)kLayouts.size() - 1)]; }
@@ -495,14 +570,18 @@ private:
         for (Tile* t : tiles_) {
             const bool want = t->index < inLayout && !t->address.empty();
             if (t->rx && (!want || t->rx->address() != t->address)) {
+                t->rx->setMonitor(nullptr);
                 Receiver::Retire(std::move(t->rx));
                 t->info = {};
                 t->full = false;
+                if (t->listening) monitor_->clear();
+                if (t->address.empty()) t->listening = false;      // the source was removed
             }
             if (want && !t->rx) {
-                t->full = t->solo || quality_->current == kQualityFull;
+                t->full = t->solo || t->quality == 2 || (t->quality == 0 && quality_->current == kQualityFull);
                 t->rx = std::make_shared<Receiver>(t->address, !t->full, renderer_->waker());
                 t->info = {};
+                if (t->listening) t->rx->setMonitor(monitor_);     // still the source being listened to
             }
         }
         refreshQuality();
@@ -517,9 +596,10 @@ private:
         for (Tile* t : tiles_) {
             if (!t->rx) continue;
             bool full = false;
+            const int mode = t->quality == 1 ? kQualityPreview : t->quality == 2 ? kQualityFull : quality_->current;
             if (paused_ || !t->visible) full = false;
-            else if (t->solo || quality_->current == kQualityFull) full = true;
-            else if (quality_->current == kQualityAuto && t->info.sourceWidth > 0) {
+            else if (t->solo || mode == kQualityFull) full = true;
+            else if (mode == kQualityAuto && t->info.sourceWidth > 0) {
                 // stays in full quality until the preview would be good enough again (no flip-flop)
                 const float previewW = t->info.sourceWidth / 8.0f;
                 if (t->r.w * scale() > previewW * (t->full ? 2.0f : 2.5f)) { wide.push_back(t); continue; }
@@ -563,18 +643,34 @@ private:
     void load() {
         layout_->select(std::clamp(IniInt(L"layout", 2), 0, (int)kLayouts.size() - 1));
         quality_->select(std::clamp(IniInt(L"quality", kQualityAuto), 0, kQualityFull));
+        volume_->set(std::clamp(IniInt(L"volume", 80), 0, 100));
+        mute_->on = IniInt(L"muted", 0) != 0;
+        applyVolume();
         for (int i = 0; i < kMaxTiles; i++) {
-            tiles_[i]->address = Utf8(IniGet(L"tile" + std::to_wstring(i + 1)));
-            tiles_[i]->cleared = IniInt(L"cleared" + std::to_wstring(i + 1), 0) != 0;
+            const std::wstring n = std::to_wstring(i + 1);
+            tiles_[i]->address = Utf8(IniGet(L"tile" + n));
+            tiles_[i]->cleared = IniInt(L"cleared" + n, 0) != 0;
+            tiles_[i]->quality = std::clamp(IniInt(L"quality" + n, 0), 0, 2);
+            tiles_[i]->pinInfo = IniInt(L"info" + n, 0) != 0;
         }
+    }
+    // a slider is heard as even steps when the gain follows its square
+    void applyVolume() {
+        const float v = volume_->value / 100.0f;
+        monitor_->setVolume(mute_->on ? 0.0f : v * v);
     }
     void save() {
         std::vector<std::pair<std::wstring, std::wstring>> v;
         v.emplace_back(L"layout", std::to_wstring(layout_->current));
         v.emplace_back(L"quality", std::to_wstring(quality_->current));
+        v.emplace_back(L"volume", std::to_wstring(volume_->value));
+        v.emplace_back(L"muted", mute_->on ? L"1" : L"0");
         for (int i = 0; i < kMaxTiles; i++) {
-            v.emplace_back(L"tile" + std::to_wstring(i + 1), Wide(tiles_[i]->address));
-            v.emplace_back(L"cleared" + std::to_wstring(i + 1), tiles_[i]->cleared ? L"1" : L"0");
+            const std::wstring n = std::to_wstring(i + 1);
+            v.emplace_back(L"tile" + n, Wide(tiles_[i]->address));
+            v.emplace_back(L"cleared" + n, tiles_[i]->cleared ? L"1" : L"0");
+            v.emplace_back(L"quality" + n, std::to_wstring(tiles_[i]->quality));
+            v.emplace_back(L"info" + n, tiles_[i]->pinInfo ? L"1" : L"0");
         }
         RECT n{};
         bool maximised = false;
@@ -590,6 +686,9 @@ private:
     ui::PopUp* layout_ = nullptr;
     ui::PopUp* quality_ = nullptr;
     ui::Button* full_ = nullptr;
+    ui::Slider* volume_ = nullptr;
+    ui::MuteButton* mute_ = nullptr;
+    std::shared_ptr<AudioMonitor> monitor_ = std::make_shared<AudioMonitor>();
     HWND canvas_ = nullptr;
     std::unique_ptr<Renderer> renderer_;
     std::unique_ptr<Discovery> discovery_;
@@ -619,17 +718,22 @@ void Tile::release(float x, float y, bool inside) {
     if (dragging) { dragging = false; owner->dropOn(index, x, y); return; }
     // the tile was just laid out again by the double-click: this release is not a click on it
     if (skipRelease) { skipRelease = false; return; }
-    // a click on the name bar, or anywhere on an empty tile, chooses the source
-    if (inside && (address.empty() || strip().contains(x, y))) owner->chooseSource(index);
+    if (!inside) return;
+    // a click on the meter listens to the source (or stops); on the rest of the name bar, or
+    // anywhere on an empty tile, it chooses the source
+    if (!address.empty() && meterZone().contains(x, y)) owner->toggleListen(index);
+    else if (address.empty() || strip().contains(x, y)) owner->chooseSource(index);
 }
 void Tile::doubleClick(float, float) {
     skipRelease = true;
     if (!address.empty() || solo) owner->toggleSolo(index);
 }
-void Tile::contextMenu(float, float) { owner->chooseSource(index); }
+void Tile::contextMenu(float x, float y) { owner->tileMenu(index, x, y); }
 void Tile::activate() { if (!address.empty() || solo) owner->toggleSolo(index); else owner->chooseSource(index); }
 bool Tile::key(WPARAM vk, bool, bool) {
-    if (vk == VK_APPS || vk == VK_DOWN) { owner->chooseSource(index); return true; }
+    if (vk == VK_APPS) { owner->tileMenu(index, r.x + 24, r.y + 24); return true; }
+    if (vk == VK_DOWN) { owner->chooseSource(index); return true; }
+    if (vk == 'M') { owner->toggleListen(index); return true; }
     return false;
 }
 

@@ -96,6 +96,11 @@ bool Receiver::latest(ReceivedPicture& out) {
     return true;
 }
 
+void Receiver::setMonitor(std::shared_ptr<AudioMonitor> monitor) {
+    std::lock_guard<std::mutex> lock(mx_);
+    monitor_ = std::move(monitor);
+}
+
 ReceiverInfo Receiver::info() {
     std::lock_guard<std::mutex> lock(mx_);
     return info_;
@@ -171,11 +176,14 @@ void Receiver::loop() {
             if (f->Channels == 1) p[1] = p[0];
             const double dt = lastAudio ? (double)(t - lastAudio) / freq : 0.0;
             const float fall = (float)std::pow(10.0, -dt);      // falls by 20 dB per second
+            std::shared_ptr<AudioMonitor> listener;
             {
                 std::lock_guard<std::mutex> lock(mx_);
                 for (int i = 0; i < 2; i++) info_.peak[i] = std::max(p[i], info_.peak[i] * fall);
                 info_.audio = true;
+                listener = monitor_;
             }
+            if (listener) listener->feed(s, f->Channels, f->SamplesPerChannel, f->SampleRate);
             lastAudio = t;
             changed = true;
         }

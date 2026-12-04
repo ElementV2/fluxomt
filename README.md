@@ -143,8 +143,13 @@ même fenêtre redimensionnable.
 - **Dispositions** : 1 source, 2 côte à côte, 2 × 2, 3 × 3, 4 × 4, 1 grande + 5, 1 grande + 7,
   2 grandes + 4.
 - **Sources** : les nouvelles sources du réseau remplissent toutes seules les vignettes libres.
-  Un clic sur le bandeau du nom (ou un clic droit) choisit la source d'une vignette ; « Aucune
-  source » la vide pour de bon. Glisser une vignette sur une autre les échange.
+  Un clic sur le nom d'une vignette choisit sa source ; « Aucune source » la vide pour de bon.
+  Glisser une vignette sur une autre les échange.
+- **Clic droit sur une vignette** : écouter le son, afficher seule, qualité de cette vignette
+  (automatique, aperçu ou pleine), garder les infos affichées, changer ou retirer la source.
+- **Écoute** : le son d'une source à la fois, sur le périphérique de lecture par défaut de
+  Windows. Clic sur le vumètre de la vignette, touche M sur la vignette sélectionnée, ou le
+  menu ; un haut-parleur marque la vignette écoutée. Volume et coupure dans la barre du haut.
 - **Qualité** : chaque vignette reçoit l'**aperçu** de sa source (la couche au 1/8 de chaque
   image : environ dix fois moins de débit et de décodage). En « Auto », les vignettes assez
   grandes pour que l'aperçu paraisse flou passent en pleine qualité, quatre au plus (les plus
@@ -154,7 +159,7 @@ même fenêtre redimensionnable.
   après trois secondes d'immobilité, pour un écran de régie.
 - Chaque vignette montre l'état (pastille verte, orange ou rouge), le nom et le PC de la source,
   un vumètre stéréo, et au survol : résolution, cadence, débit reçu, aperçu ou pleine qualité.
-- Disposition, sources et position de la fenêtre sont retenues dans
+- Disposition, sources, réglages par vignette, volume et position de la fenêtre sont retenus dans
   `%APPDATA%\FluxOMT\multiviewer.ini`.
 
 La mosaïque est dessinée par un moteur à part (`src/mvrender.cpp`), sur son propre fil : une

@@ -91,6 +91,8 @@ add_executable(FluxOMTMultiviewer WIN32
   src/receiver.h
   src/mvrender.cpp
   src/mvrender.h
+  src/mvaudio.cpp
+  src/mvaudio.h
   src/ui.cpp
   src/ui.h
   src/access.cpp

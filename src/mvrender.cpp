@@ -69,12 +69,14 @@ struct Renderer::Impl {
     int width = 0, height = 0;
     float formatScale = 0;
     ComPtr<IDWriteTextFormat> fmtName, fmtHost, fmtStatus, fmtHint, fmtDetail;
+    ComPtr<ID2D1PathGeometry> speakerBody, speakerWaves;       // drawn in a 14 x 12 box
     std::unordered_map<Receiver*, TileGpu> gpu;
 
     ~Impl() { CloseHandle(quit); }
 
     void ReleaseDevice() {
         gpu.clear();        // bitmaps belong to the device; the pictures come again with the next frames
+        speakerBody.Reset(); speakerWaves.Reset();
         brush.Reset(); target.Reset(); dc.Reset(); factory.Reset();
         if (frameReady) { CloseHandle(frameReady); frameReady = nullptr; }
         swap.Reset(); device.Reset();
@@ -211,6 +213,36 @@ struct Renderer::Impl {
         dc->DrawText(t.c_str(), (UINT32)t.size(), f, r, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
+    // A loudspeaker with two sound waves, 14 x 12 units, centred on (cx, cy).
+    void DrawSpeaker(float cx, float cy, float unit, const D2D1_COLOR_F& c) {
+        if (!speakerBody) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(factory->CreatePathGeometry(&speakerBody)) && SUCCEEDED(speakerBody->Open(&sink))) {
+                const D2D1_POINT_2F body[5] = { { 3, 4 }, { 7, 1 }, { 7, 11 }, { 3, 8 }, { 0, 8 } };
+                sink->BeginFigure({ 0, 4 }, D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLines(body, 5);
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+            }
+            sink.Reset();
+            if (SUCCEEDED(factory->CreatePathGeometry(&speakerWaves)) && SUCCEEDED(speakerWaves->Open(&sink))) {
+                sink->BeginFigure({ 9.2f, 3.6f }, D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddArc(D2D1::ArcSegment({ 9.2f, 8.4f }, { 3.2f, 3.2f }, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->BeginFigure({ 11.0f, 1.8f }, D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddArc(D2D1::ArcSegment({ 11.0f, 10.2f }, { 5.6f, 5.6f }, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->Close();
+            }
+        }
+        if (!speakerBody || !speakerWaves) return;
+        dc->SetTransform(D2D1::Matrix3x2F::Scale(unit, unit) * D2D1::Matrix3x2F::Translation(cx - 7 * unit, cy - 6 * unit));
+        brush->SetColor(c);
+        dc->FillGeometry(speakerBody.Get(), brush.Get());
+        dc->DrawGeometry(speakerWaves.Get(), brush.Get(), 1.3f);
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    }
+
     static int MeterPixels(float peak, float widthPx) {
         const float db = peak > 0 ? 20.0f * std::log10(peak) : -100.0f;
         return (int)std::lround(std::clamp((db + 60.0f) / 60.0f, 0.0f, 1.0f) * widthPx);
@@ -267,7 +299,8 @@ struct Renderer::Impl {
             brush->SetColor(info.state == ReceiverInfo::Live ? scene.green : info.state == ReceiverInfo::Connecting ? scene.yellow : scene.red);
             dc->FillEllipse(D2D1::Ellipse({ strip.left + 14 * s, sy }, 3.5f * s, 3.5f * s), brush.Get());
 
-            const float meterW = info.audio ? 46.0f * s : 0.0f;
+            const float meterW = (info.audio ? 46.0f * s : 0.0f) + (tv.listening ? 22.0f * s : 0.0f);
+            if (tv.listening) DrawSpeaker(strip.right - (info.audio ? 64.0f : 22.0f) * s, sy, s, White());
             const float nameMax = std::max(0.0f, w - 40 * s - meterW);
             if (!g->nameLayout || g->nameText != tv.name || g->nameMax != nameMax) {
                 g->nameLayout.Reset();
@@ -309,7 +342,7 @@ struct Renderer::Impl {
         }
 
         // details while the pointer is over the tile
-        if (tv.hovered && g && info.state == ReceiverInfo::Live && !g->details.empty() && w > 120 * s) {
+        if ((tv.hovered || tv.pinInfo) && g && info.state == ReceiverInfo::Live && !g->details.empty() && w > 120 * s) {
             const D2D1_RECT_F box = { r.left + 8 * s, r.top + 8 * s, r.right - 8 * s, r.top + 30 * s };
             ComPtr<IDWriteTextLayout> layout;
             float tw = box.right - box.left - 16 * s;
@@ -394,7 +427,7 @@ struct Renderer::Impl {
                 g.meterPx[0] = px[0]; g.meterPx[1] = px[1];
                 g.info = info;
                 fastest = std::max(fastest, info.frameRate);
-                std::wstring details = tv.hovered && info.state == ReceiverInfo::Live ? Details(info) : std::wstring();
+                std::wstring details = (tv.hovered || tv.pinInfo) && info.state == ReceiverInfo::Live ? Details(info) : std::wstring();
                 if (details != g.details) { g.details = std::move(details); changed = true; }
             }
             if (sceneChanged) {

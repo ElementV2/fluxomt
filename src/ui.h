@@ -423,6 +423,15 @@ void ShowMenu(View* owner, const Rect& anchor, const std::vector<std::wstring>& 
               std::function<void(int)> chosen, std::function<void()> closed);
 bool MenuOpen();
 
+// Context menu: opens with its top-left corner at (x, y) in view coordinates. Entries can carry a
+// tick, be greyed out, or be a separator line. `chosen` receives the index of the entry.
+struct MenuEntry {
+    std::wstring text;
+    bool checked = false, enabled = true, separator = false;
+};
+void ShowMenuAt(View* owner, float x, float y, const std::vector<MenuEntry>& entries,
+                std::function<void(int)> chosen, std::function<void()> closed = nullptr);
+
 // macOS-style alert: icon, bold message, explanation, buttons. Returns the index of the button,
 // or -1 when dismissed with Escape or by closing it.
 int Alert(View* owner, const std::wstring& message, const std::wstring& info, const std::vector<std::wstring>& buttons,
