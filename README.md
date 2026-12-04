@@ -1,265 +1,186 @@
 # FluxOMT
 
-Émetteur **Open Media Transport** pour Windows : publie un écran ou une caméra, avec un mix audio,
-comme source OMT sur le réseau local, à recevoir dans vMix ou dans OBS.
+**Envoyez un écran ou une caméra sur le réseau local, avec le son, en Open Media Transport (OMT).**
+Le flux se reçoit dans vMix, dans OBS Studio, ou dans le **FluxOMT Multiviewer** fourni avec.
 
-Livré avec **FluxOMT Multiviewer** : plusieurs sources OMT du réseau dans une même fenêtre, en
-mosaïque (voir plus bas).
+[![Dernière version](https://img.shields.io/github/v/release/ElementV2/fluxomt?label=version)](https://github.com/ElementV2/fluxomt/releases/latest)
+![Windows 10 et 11, 64 bits](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64%20bits)-0078D4)
+
+**[Télécharger FluxOMT](https://github.com/ElementV2/fluxomt/releases/latest)**
+
+![FluxOMT en direct](docs/images/fluxomt.png)
+
+## Points forts
+
+- **Écran ou caméra** : n'importe quel écran, webcam, carte d'acquisition, caméra virtuelle d'OBS ou de vMix.
+- **Image maîtrisée** : 720p à 2160p ou native, de 24 à 60 images/s, cadence exacte (59,94 compris).
+- **Mixeur audio** : son du PC et micros, quatre pistes avec vumètres, limiteur, synchronisation son/image réglable.
+- **Léger** : capture et conversion sur le GPU, moins de 1 % d'un cœur quand l'application attend en arrière-plan.
+- **Multiviewer** : jusqu'à 16 sources OMT en mosaïque, en aperçu allégé, avec écoute du son.
+- **Discret** : zone de notification, lancement avec Windows, mises à jour proposées automatiquement.
 
 ## Installation
 
-Téléchargez `FluxOMT-Setup-x.y.z.exe` sur la page des
-[versions](https://github.com/ElementV2/fluxomt/releases/latest) et lancez-le. L'installation se
-fait pour l'utilisateur courant, sans droits administrateur (« pour tous les utilisateurs » reste
-possible), avec FluxOMT et FluxOMT Multiviewer dans le menu Démarrer. Windows 10 ou 11, 64 bits.
+1. Téléchargez `FluxOMT-Setup-x.y.z.exe` depuis la [dernière version](https://github.com/ElementV2/fluxomt/releases/latest).
+2. Lancez-le. Aucun droit administrateur n'est demandé ; FluxOMT et FluxOMT Multiviewer s'ajoutent au menu Démarrer.
 
-Les exécutables ne sont pas signés : au premier lancement de l'installateur, Windows peut afficher
-« Windows a protégé votre ordinateur » ; choisir « Informations complémentaires » puis « Exécuter
-quand même ».
+> Les exécutables ne sont pas signés. Si Windows affiche « Windows a protégé votre ordinateur », choisissez
+> **Informations complémentaires**, puis **Exécuter quand même**.
 
-**Mises à jour** : une fois par jour au plus, l'application demande à GitHub quelle est la
-dernière version publiée. S'il y en a une plus récente, elle la propose (jamais pendant un
-direct ni par-dessus un plein écran) : « Installer » télécharge l'installateur, vérifie sa taille
-et son empreinte SHA-256, l'exécute et relance l'application ; « Ignorer cette version » n'en
-reparle plus. La recherche automatique se coupe dans Options…, où « Rechercher maintenant » la
-lance à la demande. Rien d'autre que la demande elle-même n'est envoyé.
+Au premier flux, le pare-feu Windows demande une autorisation : acceptez sur les **réseaux privés**.
 
-## Fonctions
+## Démarrage rapide
 
-- **Source vidéo** : un écran, ou n'importe quel périphérique vidéo — webcam, carte d'acquisition,
-  caméra virtuelle d'OBS (*OBS Virtual Camera*) ou de vMix (*vMix Video*).
-- **Image** : résolution native ou 2160p / 1440p / 1080p / 720p, pour un écran comme pour une
-  caméra (un écran 2K ou une caméra 4K peut partir en 1920×1080 ; proportions gardées, bandes
-  noires si besoin), 60 · 59,94 · 50 · 30 · 29,97 · 25 · 24 images/s, pointeur de souris affiché
-  ou non.
-- **Qualité** : les niveaux d'OMT (Économique, Standard, Haute), ou Automatique : le niveau le
-  plus haut demandé par les récepteurs connectés.
-- **Aperçu allégé** : un récepteur en mode aperçu (*Preview*, par exemple un multiviewer) ne
-  reçoit que la couche au 1/8 de chaque image, soit environ dix fois moins de débit.
-- **Audio** : mixeur à quatre pistes — deux sorties du PC (capture en boucle de n'importe quel
-  périphérique de lecture) et deux entrées (micros, cartes son). Chaque piste a son périphérique,
-  son niveau d'envoi (−48 à +12 dB), sa coupure et son vumètre. Le mix part en 48 kHz stéréo,
-  protégé par un limiteur à −1 dBFS.
-- **Synchronisation** : retarder l'image ou retarder le son, jusqu'à 500 ms, saisi en
-  millisecondes ou en images. La valeur est convertie dans l'autre unité selon la cadence
-  choisie (3 images à 60 images/s = 50 ms) et le changement d'unité convertit le nombre saisi.
-  Un changement en direct s'applique tout de suite, avec un fondu de 5 ms.
-- Le **son du PC** est placé dans le flux au moment où la carte son le joue réellement (et non
-  au moment, plus tôt, où Windows le mixe) : l'écart entre le son et l'image est celui que l'on
-  a devant l'écran, quelle que soit la latence de la carte son.
-- Les micros sont **désactivés par défaut** : rien n'est capté tant qu'on n'en a pas choisi un.
-- Les périphériques « Par défaut » suivent le choix de Windows ; un périphérique débranché est
-  repris automatiquement à son retour.
-- **Zone de notification** : FluxOMT y a toujours son icône (à côté de l'horloge), avec l'état du
-  flux. Réduire la fenêtre l'y range (réglable) ; un clic sur l'icône ouvre la fenêtre, le clic
-  droit démarre ou arrête le flux, ou quitte.
-- **Options…** : lancer FluxOMT au démarrage de Windows, et dans ce cas démarrer réduit dans la
-  zone de notification et/ou démarrer le flux automatiquement.
-- L'application détecte OBS (installation classique ou Steam) et propose d'y installer le plugin
-  OMT en un clic.
-- **Accessibilité** : tout se règle au clavier (Tab, Maj+Tab, Espace, Entrée, flèches) ; les
-  lecteurs d'écran (Narrateur, NVDA, JAWS) lisent chaque réglage ; les thèmes à contraste élevé
-  et la taille de texte de Windows sont respectés ; la fenêtre se réduit si l'écran est trop petit.
+1. Choisissez la **source**, la **résolution**, la **cadence** et la **qualité**.
+2. Réglez les pistes audio (le son du PC est actif, les micros sont désactivés par défaut).
+3. Cliquez sur **Démarrer le flux**. Il apparaît sur le réseau sous le nom `NOM-DU-PC (Nom du flux)`.
 
-Options de lancement :
+### Recevoir dans vMix (29 ou plus récent)
 
-- `--start` : démarre le flux tout de suite. Si FluxOMT est déjà ouvert, il démarre le flux de
-  l'instance ouverte.
-- `--minimized` : démarre caché dans la zone de notification.
-- `--autorun` : utilisé par le lancement avec Windows ; suit les deux réglages des Options.
-- `--show-in-capture` : laisse les fenêtres de FluxOMT visibles dans l'image (elles en sont
-  exclues par défaut pendant la diffusion ; avant Windows 10 2004, elles apparaissent en noir).
-- `--list-sources` : écrit dans la console les identifiants des écrans et des caméras, à utiliser
-  dans `%APPDATA%\FluxOMT\settings.ini`.
+**Add Input** → onglet **NDI / OMT / Desktop Capture** → choisir la source.
 
-Pendant la diffusion, le PC ne se met pas en veille et l'écran ne se verrouille pas tout seul
-(l'écran de verrouillage ne peut pas être capturé).
+### Recevoir dans OBS Studio (31 ou plus récent)
 
-## Recevoir le flux
+1. Dans FluxOMT : **Recevoir dans OBS ou vMix…** → **Installer le plugin OMT pour OBS**.
+2. Relancez OBS, puis **Sources** → **+** → **OMT Source**.
 
-Le flux apparaît sur le réseau sous le nom `NOM-DU-PC (Nom du flux)`. L'émetteur et le récepteur
-doivent être sur le même réseau local ; un réseau filaire Gigabit ou plus rapide est conseillé
-(en qualité Haute, un 1080p60 représente environ 200 Mb/s).
-
-### vMix (version 29 ou plus récente)
-
-Rien à installer.
-
-1. **Add Input**, puis l'onglet **NDI / OMT / Desktop Capture**.
-2. Choisir la source dans la liste OMT, puis valider.
-
-### OBS Studio (version 31 ou plus récente)
-
-1. Installer le plugin OMT : dans FluxOMT, bouton **Recevoir dans OBS ou vMix…**, puis
-   **Installer le plugin OMT pour OBS** (une demande d'autorisation Windows s'affiche).
-2. Relancer OBS.
-3. Dans **Sources**, cliquer sur **+**, ajouter une **OMT Source** et choisir la source.
-
-Le PC qui reçoit n'a pas besoin de FluxOMT, seulement du plugin. Pour l'installer sur un autre PC,
-y lancer FluxOMT une fois : il propose l'installation.
-
-L'installation se fait toujours avec les droits administrateur, parce qu'OBS charge du code depuis
-ce dossier (y compris quand OBS tourne en administrateur). Les fichiers copiés sont vérifiés par
-leur empreinte SHA-256, et le dossier `C:\ProgramData\obs-studio\plugins\omtplugin` est réservé
-aux administrateurs (lecture seule pour les autres comptes). Un plugin installé par une version
-précédente de FluxOMT reste modifiable par l'utilisateur tant qu'il n'a pas été réinstallé depuis
-cette version. Les installations portables d'OBS ne sont pas détectées.
-
-### Réseau et sécurité
-
-OMT n'a **ni mot de passe ni chiffrement** : pendant la diffusion, toute personne qui peut joindre
-le PC sur le réseau (ports TCP 6400 à 6600) peut recevoir l'image et le son, et chaque récepteur
-reçoit le débit complet. La bibliothèque OMT ne permet pas de restreindre l'accès. Diffusez donc
-sur un réseau local de confiance, et quand le pare-feu Windows le demande, autorisez FluxOMT sur
-les **réseaux privés uniquement**. Le nombre de récepteurs connectés est affiché dans « État du
-flux ».
-
-## Comment c'est fait
-
-| Étape | Choix | Pourquoi |
-|---|---|---|
-| Capture d'écran | DXGI Desktop Duplication | l'image reste sur le GPU, aucun coût quand l'écran ne change pas |
-| Conversion | un seul shader : BGRA → UYVY 4:2:2 BT.709, mise à l'échelle, rotation, pointeur, bureau HDR | aucune conversion de couleur sur le processeur, lecture de 2 octets par pixel au lieu de 4 |
-| Caméras | DirectShow, avec notre propre filtre de réception, ouverture sur un thread à part | seul DirectShow voit les caméras virtuelles ; NV12, YUY2, UYVY, YV12 vont à l'encodeur sans conversion ; un changement de format en cours de route est suivi |
-| Encodage | VMX par libomt, sur un thread d'envoi à part, directement depuis la mémoire de capture | aucune copie ; libomt envoie aux récepteurs en aperçu la seule couche au 1/8 et suit la qualité qu'ils suggèrent ; la cadence de capture ne dépend jamais de l'encodeur ni du GPU |
-| Image fixe | aucun rendu GPU : la dernière image est renvoyée | charge minimale sur un écran immobile |
-| Cadence | horloge rationnelle exacte (60000/1001…), timers haute résolution, MMCSS, échantillonnage décalé quand la source et le flux ont la même cadence | pas de dérive, pas de saccades, pas de rafales après un blocage |
-| Audio | WASAPI, rééchantillonneur sinc 32 points asservi à l'horloge du flux, marge adaptative par piste | chaque carte son a son quartz : la dérive est corrigée sans couper ni répéter d'échantillons ; un périphérique irrégulier (Bluetooth, carte virtuelle) obtient plus de marge |
-| Périphériques audio | ouverts et surveillés sur un thread à part, réveillé par Windows à chaque changement | un périphérique lent à s'ouvrir ne provoque aucun trou dans le mix |
-
-Sans récepteur vidéo connecté, rien n'est rendu ni encodé (un récepteur audio seul compte comme
-un récepteur : OMT ne permet pas de les distinguer).
-
-Mesures sur un écran 5120×1440 à 60 images/s, qualité Haute (environ 470 Mb/s ; Standard 320,
-Économique 140), processeur 32 threads : environ 2 ms d'encodage par image et 45 % d'un cœur
-avec un récepteur ; un récepteur en aperçu reçoit 640×180 à 47 Mb/s.
-Sans récepteur : 5 % en direct, 2 % application simplement ouverte, moins de 1 % cachée dans la
-zone de notification. Écran perdu (veille, débranchement) : la dernière image reste à l'antenne.
-Synchronisation mesurée avec `avsync` : le son suit l'image de 31 ms dans le flux, pour 27 à
-31 ms devant l'écran (carte son à 35 ms de latence). Les compteurs habituels de
-Windows (Gestionnaire des tâches) sous-estiment ces chiffres ; `tools\cpu.ps1` mesure avec les
-compteurs de cycles. Sur 6 minutes continues : 21 602 images à 60,002 images/s, aucune perdue,
-horodatages vidéo et audio parfaitement réguliers.
-
-### Limites connues
-
-- Une caméra est mise à l'échelle par le processeur (réductions exactes 2:1 puis bilinéaire) ;
-  quand une résolution est choisie, FluxOMT demande d'abord à la caméra le mode le plus proche
-  qui la couvre, puis répartit le calcul sur plusieurs cœurs (une webcam 1080p agrandie en 2160p
-  tient 60 images/s). En « Native », une webcam MJPEG est limitée au 1080p (au-delà, le décodage
-  coûte plus qu'il ne rapporte).
-- Une caméra déjà ouverte par une autre application ne peut pas être ouverte une seconde fois ;
-  l'application l'indique en bas de la fenêtre.
-- Sur un bureau HDR, l'image est convertie en SDR : les hautes lumières au-delà du blanc SDR
-  sont écrêtées.
+Le PC qui reçoit n'a besoin que du plugin : lancez FluxOMT une fois sur ce PC, il propose de l'installer.
 
 ## FluxOMT Multiviewer
 
-`FluxOMTMultiviewer.exe` affiche plusieurs sources OMT du réseau (FluxOMT, vMix, OBS…) dans une
-même fenêtre redimensionnable.
+Plusieurs sources OMT du réseau (FluxOMT, vMix, OBS…) dans une seule fenêtre.
 
-- **Dispositions** : 1 source, 2 côte à côte, 2 × 2, 3 × 3, 4 × 4, 1 grande + 5, 1 grande + 7,
-  2 grandes + 4.
-- **Sources** : les nouvelles sources du réseau remplissent toutes seules les vignettes libres.
-  Un clic sur le nom d'une vignette choisit sa source ; « Aucune source » la vide pour de bon.
-  Glisser une vignette sur une autre les échange.
-- **Clic droit sur une vignette** : écouter le son, afficher seule, qualité de cette vignette
-  (automatique, aperçu ou pleine), garder les infos affichées, changer ou retirer la source.
-- **Écoute** : le son d'une source à la fois, sur le périphérique de lecture par défaut de
-  Windows. Clic sur le vumètre de la vignette, touche M sur la vignette sélectionnée, ou le
-  menu ; un haut-parleur marque la vignette écoutée. Volume et coupure dans la barre du haut.
-- **Qualité** : chaque vignette reçoit l'**aperçu** de sa source (la couche au 1/8 de chaque
-  image : environ dix fois moins de débit et de décodage). En « Auto », les vignettes assez
-  grandes pour que l'aperçu paraisse flou passent en pleine qualité, quatre au plus (les plus
-  grandes) ; « Pleine qualité » l'impose partout.
-- **Double-clic** : la source seule, en pleine qualité, sans reconnexion ; Échap pour revenir.
-- **Plein écran** (bouton ou F11, Échap pour sortir) : sans barre de titre, le pointeur disparaît
-  après trois secondes d'immobilité, pour un écran de régie.
-- Chaque vignette montre l'état (pastille verte, orange ou rouge), le nom et le PC de la source,
-  un vumètre stéréo, et au survol : résolution, cadence, débit reçu, aperçu ou pleine qualité.
-- Disposition, sources, réglages par vignette, volume et position de la fenêtre sont retenus dans
-  `%APPDATA%\FluxOMT\multiviewer.ini`.
+![FluxOMT Multiviewer](docs/images/multiviewer.png)
 
-La mosaïque est dessinée par un moteur à part (`src/mvrender.cpp`), sur son propre fil : une
-chaîne d'échange Direct3D à bascule avec Direct2D par-dessus, une image par rafraîchissement de
-l'écran et seulement quand quelque chose a changé. Les images passent du récepteur à l'écran par
-échange de tampons, sans copie et sans passer par le fil de l'interface : un menu ouvert, un
-redimensionnement ou un changement de disposition n'arrêtent pas la vidéo. Les récepteurs sont
-fermés en arrière-plan (changer de disposition ne fige pas la fenêtre).
+- **Dispositions** : 1, 2, 2 × 2, 3 × 3, 4 × 4, 1 grande + 5, 1 grande + 7, 2 grandes + 4.
+- **Remplissage automatique** : les sources détectées sur le réseau occupent les vignettes libres. Glissez une vignette sur une autre pour les échanger.
+- **Aperçu allégé** : chaque vignette ne reçoit que la couche au 1/8 de l'image, soit environ dix fois moins de débit. En mode **Auto**, les grandes vignettes passent en pleine qualité.
+- **Double-clic** : une source seule, en pleine qualité, sans reconnexion. **Échap** pour revenir.
+- **Plein écran** (F11) : sans barre de titre ; le pointeur disparaît au bout de trois secondes.
+- **Écoute** : cliquez sur le vumètre d'une vignette (ou touche **M**) pour entendre sa source ; volume dans la barre du haut.
 
-Mesures, 16 sources 720p à 60 images/s en 4 × 4 : les 960 images reçues par seconde sont toutes
-affichées, 9 ms au plus entre deux affichages, 25 % d'un cœur, 670 Mo. libomt réserve environ
-40 Mo par source 720p reçue en aperçu, 100 Mo par source 1080p (davantage pour une source plus
-grande). Les vignettes hors de la disposition choisie ne reçoivent rien ; fenêtre réduite, rien
-n'est dessiné et tout repasse en aperçu.
+Un **clic droit** sur une vignette ouvre son menu :
 
-## Interface
+![Menu d'une vignette](docs/images/multiviewer-menu.png)
 
-Aucune bibliothèque d'interface : la fenêtre est en Win32 pur, le dessin en Direct2D, le texte en
-DirectWrite. Tous les contrôles sont dessinés par `src/ui.cpp` en suivant les règles d'interface
-d'Apple pour macOS (groupes de lignes arrondis, menus déroulants, interrupteurs, curseurs, barre
-de titre à trois pastilles), en clair comme en sombre selon le réglage de Windows. Une seule
-police : SF Pro si elle est installée sur le PC, sinon Inter, embarquée dans l'exécutable.
-`src/access.cpp` expose chaque contrôle aux lecteurs d'écran (Microsoft Active Accessibility).
+## Réglages
 
-Seules les zones qui changent sont redessinées (un vumètre qui bouge ne redessine que lui).
+| Réglage | Choix |
+|---|---|
+| Source | un écran ou un périphérique vidéo (webcam, carte d'acquisition, caméra virtuelle) |
+| Résolution | native, 3840 × 2160, 2560 × 1440, 1920 × 1080, 1280 × 720 ; proportions conservées, bandes noires si besoin |
+| Images par seconde | 60, 59,94, 50, 30, 29,97, 25, 24 |
+| Qualité | Automatique (suit les récepteurs), Économique, Standard, Haute |
+| Pistes audio | 2 sons du PC (n'importe quel périphérique de lecture) et 2 entrées ; niveau de −48 à +12 dB, coupure, vumètre ; mix 48 kHz stéréo limité à −1 dBFS |
+| Synchronisation | retarder l'image ou le son, jusqu'à 500 ms, en millisecondes ou en images ; s'applique en direct |
+| Zone de notification | réduire la fenêtre l'y range ; clic droit : démarrer, arrêter, quitter |
+
+**Options…** regroupe le lancement avec Windows, le démarrage réduit, le démarrage automatique du flux et les mises à jour.
+
+![Options](docs/images/options.png)
+
+## Mises à jour
+
+Une fois par jour au plus, FluxOMT et le Multiviewer demandent à GitHub quelle est la dernière version publiée.
+Si elle est plus récente, ils la proposent, jamais pendant un direct ni par-dessus un plein écran.
+
+**Installer** télécharge l'installateur, vérifie sa taille et son empreinte SHA-256, l'exécute, puis relance l'application.
+La recherche automatique se désactive dans **Options…**, où **Rechercher maintenant** la lance à la demande.
+Aucune autre donnée n'est envoyée.
+
+## Performances
+
+Mesures sur un PC à 32 threads, Windows 11.
+
+| Mesure | Résultat |
+|---|---|
+| Cadence, 5 minutes en 1080p60 | 18 001 images en 300,00 s, aucune perdue, horodatages réguliers |
+| Débit, écran 5120 × 1440 à 60 images/s | 470 Mb/s en Haute, 320 en Standard, 140 en Économique |
+| Débit reçu par un récepteur en aperçu | 47 Mb/s au lieu de 470 |
+| Charge de l'émetteur, 5120 × 1440 à 60 images/s | 45 % d'un cœur, environ 2 ms d'encodage par image |
+| Application cachée, flux arrêté | moins de 1 % d'un cœur, 23 Mo |
+| Synchronisation son/image | le son suit l'image de 31 ms dans le flux, comme devant l'écran |
+| Multiviewer, 16 sources 720p à 60 images/s | les 960 images/s affichées, 9 ms au plus entre deux affichages, 25 % d'un cœur |
+
+## Réseau et sécurité
+
+OMT n'a **ni mot de passe ni chiffrement** : pendant la diffusion, toute personne qui peut joindre le PC
+(ports TCP 6400 à 6600) peut recevoir l'image et le son. Diffusez sur un réseau local de confiance et
+n'autorisez FluxOMT que sur les réseaux privés. Le nombre de récepteurs connectés est affiché dans **État du flux**.
+
+Un réseau filaire Gigabit est conseillé : un 1080p60 en qualité Haute représente environ 200 Mb/s.
+
+## Ligne de commande
+
+| Option | Effet |
+|---|---|
+| `--start` | démarre le flux (ou le démarre dans l'instance déjà ouverte) |
+| `--minimized` | démarre caché dans la zone de notification |
+| `--show-in-capture` | laisse les fenêtres de FluxOMT visibles dans l'image (exclues par défaut pendant la diffusion) |
+| `--list-sources` | affiche les identifiants des écrans et des caméras |
+
+Les réglages sont dans `%APPDATA%\FluxOMT\` : `settings.ini`, `multiviewer.ini`, `update.ini`.
+
+## Limites connues
+
+- Une caméra déjà utilisée par une autre application ne peut pas être ouverte ; FluxOMT l'indique.
+- En résolution native, une webcam MJPEG est limitée au 1080p.
+- Un bureau HDR est converti en SDR : les hautes lumières sont écrêtées.
+- Les noms de flux avec accents apparaissent en minuscules chez les récepteurs (comportement de la découverte OMT).
 
 ## Compiler
 
-Prérequis : Visual Studio 2022 ou plus récent, avec la charge « Développement Desktop en C++ »
-(qui comprend le Windows SDK), et CMake.
+Prérequis : Visual Studio 2022 ou plus récent (charge **Développement Desktop en C++**), CMake,
+et [Inno Setup 6](https://jrsoftware.org/isinfo.php) pour l'installateur.
 
 ```powershell
-.\build.ps1
+.\build.ps1              # dist\ : les applications prêtes à copier
+.\build.ps1 -Installer   # en plus : build\installer\FluxOMT-Setup-x.y.z.exe
 ```
 
-`.\build.ps1 -Installer` produit en plus l'installateur `build\installer\FluxOMT-Setup-x.y.z.exe`
-(Inno Setup 6 requis ; script `installer\FluxOMT.iss`).
+### Publier une version
 
-Publier une version : changer le numéro dans `project(FluxOMT VERSION x.y.z ...)` de
-`CMakeLists.txt` (c'est le seul endroit), commiter, puis
+Le numéro de version n'existe qu'à un endroit : `project(FluxOMT VERSION x.y.z ...)` dans `CMakeLists.txt`.
 
 ```powershell
 .\build.ps1 -Installer
-git tag vx.y.z ; git push origin main vx.y.z
-gh release create vx.y.z build\installer\FluxOMT-Setup-x.y.z.exe --title "FluxOMT x.y.z" --notes "..."
+git tag vx.y.z
+git push origin main vx.y.z
+gh release create vx.y.z build\installer\FluxOMT-Setup-x.y.z.exe --title "FluxOMT x.y.z" --notes "…"
 ```
 
-Les applications installées comparent leur numéro à l'étiquette de la dernière version publiée
-(`vx.y.z`) et prennent dans ses fichiers celui nommé `FluxOMT-Setup-….exe`.
+Les applications installées comparent leur version à l'étiquette `vx.y.z` de la dernière version publiée
+et téléchargent le fichier `FluxOMT-Setup-….exe` qui y est joint.
 
-Le dossier `dist\` obtenu contient tout ce qu'il faut copier : `FluxOMT.exe` et
-`FluxOMTMultiviewer.exe` (autonomes, sans runtime à installer), `libomt.dll`, `libvmx.dll`, `obs-plugin\omtplugin.dll` et
-les textes de licence.
+### Outils de développement
 
-L'exécutable est compilé avec Control Flow Guard, la protection de pile et la compatibilité CET ;
-il ne charge de DLL que depuis `System32` ou, pour les bibliothèques OMT, par leur chemin complet.
+Non livrés, compilés à la demande : `cmake --build build --config Release --target omtprobe omtgen avsync camtest motion`.
 
-Outils de test, non livrés et non compilés par défaut :
+| Outil | Rôle |
+|---|---|
+| `omtprobe auto 20` | récepteur en ligne de commande : cadence, horodatages, niveaux audio, écart son/image |
+| `omtgen 16 1280 720 60` | publie des sources OMT de test (mire animée et son) |
+| `avsync 30` | mire de synchronisation (flash et bip) ; `avsync calibrate` mesure la latence de la carte son |
+| `camtest "nom"` | ouvre un périphérique vidéo et liste ses modes |
+| `motion 15` | fenêtre animée pour charger la capture |
+| `tools\cpu.ps1` | charge réelle d'après les compteurs de cycles |
 
-```powershell
-cmake --build build --config Release --target omtprobe omtgen motion camtest avsync
-```
+## Architecture
 
-- `omtprobe.exe auto 20` : récepteur en ligne de commande ; mesure cadence, régularité des
-  horodatages, nombre d'images réellement différentes, niveaux audio ; avec `avsync`, mesure
-  l'écart réel entre l'image et le son (« lip-sync »).
-- `avsync.exe 30` : mire de synchronisation, un flash blanc et un bip à 3150 Hz toutes les 2 s.
-  `avsync.exe calibrate` mesure le retard propre de la carte son (écrit dans
-  `avsync-calibration.txt`), à comparer à l'écart mesuré par `omtprobe`.
-- `omtgen.exe 16 1280 720 60` : publie 16 sources OMT de test (mire animée et son), pour charger
-  le multiviewer ou tester coupures et reprises.
-- Variable d'environnement `FLUXOMT_MV_LOG=fichier` : le multiviewer y écrit chaque seconde le
-  nombre d'affichages, d'images chargées et le plus long intervalle entre deux affichages.
-- `camtest.exe "nom"` : ouvre un périphérique vidéo et indique format et cadence, ou l'étape en
-  échec ; `camtest.exe "nom" 5 --formats` liste les modes de la caméra.
-- `motion.exe 15` : fenêtre animée pour charger capture et encodage.
-- `tools\cpu.ps1` : charge réelle (compteurs de cycles) ; `tools\a11y.ps1` : ce que voit un
-  lecteur d'écran ; `tools\shot.ps1` et `tools\edge.ps1` : captures de la fenêtre.
+| Partie | Choix |
+|---|---|
+| Capture d'écran | DXGI Desktop Duplication ; conversion BGRA → UYVY, mise à l'échelle, pointeur et HDR dans un seul shader |
+| Caméras | DirectShow avec un filtre de réception dédié ; mise à l'échelle multicœur |
+| Encodage | VMX par libomt, sur un fil dédié, directement depuis la mémoire de capture |
+| Cadence | horloge rationnelle exacte, minuteries haute résolution, MMCSS |
+| Audio | WASAPI, rééchantillonneur sinc asservi à l'horloge du flux, limiteur à anticipation |
+| Interface | Win32, Direct2D et DirectWrite, sans bibliothèque d'interface ; accessible au clavier et aux lecteurs d'écran |
+| Multiviewer | rendu Direct3D/Direct2D sur un fil dédié, une image par rafraîchissement d'écran, sans copie |
+
+Les exécutables sont compilés avec Control Flow Guard et la compatibilité CET, et ne chargent de DLL
+que depuis `System32` ou, pour les bibliothèques OMT, par leur chemin complet.
 
 ## Licences
 
-- `third_party/omt` : bibliothèques officielles Open Media Transport (libomt, libvmx) et plugin
-  OBS, licence MIT ; elles embarquent le runtime .NET (licence MIT). Provenance et empreintes dans
-  `third_party/omt/README.md`.
+- `third_party/omt` : bibliothèques Open Media Transport (libomt, libvmx) et plugin OBS, licence MIT ; elles embarquent le runtime .NET (licence MIT).
 - `third_party/inter` : police Inter, SIL Open Font License 1.1.

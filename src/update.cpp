@@ -161,18 +161,19 @@ uint64_t JsonNumberBefore(const std::string& json, const char* key, size_t from,
     return _strtoui64(json.c_str() + q, nullptr, 10);
 }
 
-// Release notes are Markdown: keep the first lines as plain text.
+// Release notes are Markdown, written with what is new first: keep the first lines as plain text.
 std::wstring PlainNotes(const std::string& body) {
     std::wstring text = Wide(body), out;
     int lines = 0;
     size_t start = 0;
-    while (start < text.size() && lines < 8 && out.size() < 500) {
+    while (start < text.size() && lines < 6 && out.size() < 360) {
         size_t end = text.find(L'\n', start);
         if (end == std::wstring::npos) end = text.size();
         std::wstring line = text.substr(start, end - start);
         start = end + 1;
-        size_t first = line.find_first_not_of(L" \t#>");
+        size_t first = line.find_first_not_of(L" \t>");
         if (first == std::wstring::npos) continue;
+        if (line[first] == L'#') continue;          // headings ("Installation", "Nouveautés") say nothing on their own
         line = line.substr(first);
         if (line.rfind(L"- ", 0) == 0 || line.rfind(L"* ", 0) == 0) line = L"• " + line.substr(2);
         std::wstring clean;
@@ -383,6 +384,19 @@ Updater::Updater() : state_(std::make_shared<State>()) {}
 
 void Updater::check(HWND window, UINT message, bool manual, int delayMs) {
     if (state_->busy.exchange(true)) return;
+    // installers downloaded by earlier updates are not kept (one still running stays: it is locked)
+    {
+        wchar_t temp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, temp);
+        const std::wstring folder = std::wstring(temp) + L"FluxOMT-Update";
+        WIN32_FIND_DATAW fd;
+        HANDLE find = FindFirstFileW((folder + L"\\FluxOMT-Setup-*.exe").c_str(), &fd);
+        if (find != INVALID_HANDLE_VALUE) {
+            do DeleteFileW((folder + L"\\" + fd.cFileName).c_str()); while (FindNextFileW(find, &fd));
+            FindClose(find);
+        }
+        RemoveDirectoryW(folder.c_str());
+    }
     // detached: a slow network must never hold the application back when it closes
     std::thread([state = state_, window, message, manual, delayMs] {
         SetThreadDescription(GetCurrentThread(), L"FluxOMT update check");
@@ -417,10 +431,14 @@ bool OfferUpdate(ui::View* owner, const UpdateInfo& info, const wchar_t* relaunc
     std::wstring text = L"Vous utilisez la version " FLUXOMT_VERSION_W L".";
     if (!info.notes.empty()) text += L"\n\n" + info.notes;
     if (!installable) text += L"\n\nCette copie n'a pas été installée par l'installateur : la mise à jour se télécharge depuis la page de la version.";
+    bool skip = false;
     const int choice = ui::Alert(owner, L"FluxOMT " + info.version + L" est disponible", text,
-                                 { L"Plus tard", L"Ignorer cette version", installable ? L"Installer" : L"Ouvrir la page" }, 2);
-    if (choice == 1) { Updater::Skip(info.version); return false; }
-    if (choice != 2) return false;
+                                 { L"Plus tard", installable ? L"Installer" : L"Ouvrir la page" }, 1,
+                                 &skip, L"Ne plus me proposer cette version");
+    if (choice != 1) {
+        if (skip) Updater::Skip(info.version);
+        return false;
+    }
     if (!installable) {
         ShellExecuteW(nullptr, L"open", info.page.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return false;

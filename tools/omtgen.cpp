@@ -1,7 +1,8 @@
 // omtgen - test sources: publishes N OMT senders ("Test 1" ... "Test N"), each with colour bars,
 // a bar that moves on every frame (so any repeated or dropped frame shows as a jerk), a per-source
 // tint, and a tone whose level swings (so the meters move).
-// Usage: omtgen [count=4] [width=1280] [height=720] [fps=60] [seconds=0 (until killed)]
+// Usage: omtgen [count=4] [width=1280] [height=720] [fps=60] [seconds=0 (until killed)] [names]
+//        names: comma-separated source names (default "Test 1", "Test 2"...)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -22,8 +23,10 @@ static BOOL WINAPI OnCtrl(DWORD) { g_quit = true; return TRUE; }
 static int64_t Now() { LARGE_INTEGER l; QueryPerformanceCounter(&l); return l.QuadPart; }
 static int64_t Freq() { LARGE_INTEGER l; QueryPerformanceFrequency(&l); return l.QuadPart; }
 
+static std::vector<std::string> g_names;
+
 static void Source(int index, int w, int h, int fps, int64_t origin) {
-    const std::string name = "Test " + std::to_string(index + 1);
+    const std::string name = index < (int)g_names.size() ? g_names[index] : "Test " + std::to_string(index + 1);
     omt_send_t* tx = omt_send_create(name.c_str(), OMTQuality_Default);
     if (!tx) { printf("%s: omt_send_create failed\n", name.c_str()); return; }
 
@@ -103,11 +106,33 @@ static void Source(int index, int w, int h, int fps, int64_t origin) {
     omt_send_destroy(tx);
 }
 
-int main(int argc, char** argv) {
+// Arguments are read as UTF-16 and the names passed on in UTF-8, so that accented names survive.
+static std::string Utf8(const wchar_t* w) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    std::string s(n > 0 ? n - 1 : 0, 0);
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+int wmain(int argc, wchar_t** wargv) {
+    std::vector<std::string> args;
+    for (int i = 0; i < argc; i++) args.push_back(Utf8(wargv[i]));
+    std::vector<char*> argvList;
+    for (auto& a : args) argvList.push_back(a.data());
+    char** argv = argvList.data();
     const int count = std::clamp(argc > 1 ? atoi(argv[1]) : 4, 1, 32);
     const int w = (argc > 2 ? atoi(argv[2]) : 1280) & ~1, h = (argc > 3 ? atoi(argv[3]) : 720) & ~1;
     const int fps = std::clamp(argc > 4 ? atoi(argv[4]) : 60, 1, 240);
     const int seconds = argc > 5 ? atoi(argv[5]) : 0;
+    if (argc > 6) {
+        std::string list = argv[6];
+        for (size_t start = 0; start <= list.size();) {
+            const size_t comma = list.find(',', start);
+            g_names.push_back(list.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+    }
     SetConsoleCtrlHandler(OnCtrl, TRUE);
     printf("%d sources, %dx%d at %d fps%s\n", count, w, h, fps, seconds ? "" : " (Ctrl+C to stop)");
     const int64_t origin = Now() + Freq() / 2;
