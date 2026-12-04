@@ -1653,7 +1653,12 @@ LRESULT View::handle(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_ENDSESSION:
         // logging off or shutting down: there will be no WM_CLOSE, finish cleanly now
-        if (wp && main_) onClosing();
+        if (wp && main_) {
+            onClosing();
+            // asked to close by an installer that wants to replace our files (Restart Manager),
+            // not by the end of the session: nobody will end the process for us
+            if (lp & ENDSESSION_CLOSEAPP) DestroyWindow(hwnd);
+        }
         return 0;
 
     case WM_CLOSE:

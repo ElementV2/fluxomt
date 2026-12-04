@@ -12,6 +12,7 @@
 #include "mvrender.h"
 #include "receiver.h"
 #include "ui.h"
+#include "update.h"
 #include "version.h"
 #include "libomt.h"
 
@@ -30,6 +31,7 @@ using ui::Rect;
 using ui::Weight;
 
 constexpr UINT kMsgSources = WM_APP + 11;    // the list of sources changed
+constexpr UINT kMsgUpdate = WM_APP + 12;     // the check for a newer version finished
 constexpr UINT_PTR kSaveTimer = 1, kCursorTimer = 2, kInfoTimer = 3;
 constexpr int kMaxTiles = 16;
 constexpr int kMaxAutoFull = 4;              // "Auto" never puts more tiles than this in full quality
@@ -252,6 +254,7 @@ public:
         setResizable(480, 320);
         discovery_ = std::make_unique<Discovery>([this] { PostMessageW(hwnd(), kMsgSources, 0, 0); });
         setTimer(kInfoTimer, 250);
+        if (Updater::DueForAutomaticCheck()) updater_.check(hwnd(), kMsgUpdate, false, 4000);
     }
     ~MultiView() override { shutDown(); }
 
@@ -432,8 +435,12 @@ protected:
     // hover and keyboard focus are tracked by the kit: pass them on when they change
     void onVisualChange() override { if (renderer_ && signature() != shown_) pushScene(); }
 
-    bool onCommand(UINT msg, WPARAM, LPARAM) override {
+    bool onCommand(UINT msg, WPARAM wp, LPARAM) override {
         if (msg == kMsgSources) { autoFill(); return true; }
+        if (msg == kMsgUpdate) {
+            if ((UpdateResult)wp == UpdateResult::Available && updater_.info().version != Updater::Skipped()) updatePending_ = true;
+            return true;
+        }
         return false;
     }
 
@@ -461,6 +468,11 @@ protected:
                 t->info = i;
             }
             if (sized) refreshQuality();
+            // a newer version: said when it disturbs nothing (not over a wall in full screen)
+            if (updatePending_ && !fullScreen() && !paused_ && ui::ModalDepth() == 0 && !ui::MenuOpen()) {
+                updatePending_ = false;
+                if (OfferUpdate(this, updater_.info(), L"FluxOMTMultiviewer.exe")) close();
+            }
         } else if (id == kCursorTimer) {
             // full screen: the pointer disappears after a few still seconds
             POINT p;
@@ -697,6 +709,8 @@ private:
     uint64_t shown_ = 0;
     int solo_ = -1;
     bool paused_ = false;
+    Updater updater_;
+    bool updatePending_ = false;
     POINT lastCursor_{};
     int stillTicks_ = 0;
     bool cursorHidden_ = false;

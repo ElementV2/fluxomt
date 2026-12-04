@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FluxOMT VERSION 1.3.0 LANGUAGES CXX RC)
+project(FluxOMT VERSION 1.4.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,6 +55,7 @@ add_executable(FluxOMT WIN32
   src/scale.cpp
   src/audio.cpp
   src/obs.cpp
+  src/update.cpp
   ${GEN_DIR}/app.rc
   ${GEN_DIR}/convert_vs.h
   ${GEN_DIR}/convert_ps.h)
@@ -70,7 +71,7 @@ target_link_options(FluxOMT PRIVATE /MANIFEST:NO /guard:cf /CETCOMPAT /DEPENDENT
   $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO>)
 target_link_directories(FluxOMT PRIVATE third_party/omt)
 target_link_libraries(FluxOMT PRIVATE libomt delayimp d2d1 dwrite dwmapi d3d11 dxgi avrt winmm ole32 oleaut32 oleacc
-  imm32 strmiids version advapi32 bcrypt)
+  imm32 strmiids version advapi32 bcrypt winhttp shell32)
 
 # What the exe needs next to it: the OMT libraries, and the OBS plugin the application can install.
 add_custom_command(TARGET FluxOMT POST_BUILD
@@ -93,6 +94,7 @@ add_executable(FluxOMTMultiviewer WIN32
   src/mvrender.h
   src/mvaudio.cpp
   src/mvaudio.h
+  src/update.cpp
   src/ui.cpp
   src/ui.h
   src/access.cpp
@@ -105,7 +107,7 @@ target_link_options(FluxOMTMultiviewer PRIVATE /MANIFEST:NO /guard:cf /CETCOMPAT
   $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO>)
 target_link_directories(FluxOMTMultiviewer PRIVATE third_party/omt)
 target_link_libraries(FluxOMTMultiviewer PRIVATE libomt delayimp d2d1 dwrite dwmapi d3d11 dxgi ole32 oleaut32 oleacc imm32
-  advapi32 shlwapi)
+  advapi32 shlwapi bcrypt winhttp shell32)
 add_custom_command(TARGET FluxOMTMultiviewer POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     ${CMAKE_SOURCE_DIR}/third_party/omt/libomt.dll

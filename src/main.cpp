@@ -5,6 +5,7 @@
 #include "camera.h"
 #include "obs.h"
 #include "ui.h"
+#include "update.h"
 #include "version.h"
 #include "video.h"
 #include "libomt.h"
@@ -34,6 +35,7 @@ constexpr UINT_PTR kMeterTimer = 1, kStatsTimer = 2, kStartupTimer = 3, kSaveTim
 constexpr UINT kMsgStart = WM_APP + 2;             // a second launch with --start asks this instance to go live
 constexpr UINT kMsgDevicesChanged = WM_APP + 3;    // the device lists were refreshed in the background
 constexpr UINT kMsgTray = WM_APP + 4;              // notification-area icon events
+constexpr UINT kMsgUpdate = WM_APP + 5;            // the check for a newer version finished
 enum : UINT { kTrayOpen = 1, kTrayStream, kTrayQuit };
 const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -384,6 +386,8 @@ public:
         audio_.Start();
         RefreshAutostart();
         addTrayIcon();
+        // once a day at most, a few seconds after start-up
+        if (Updater::DueForAutomaticCheck()) updater_.check(hwnd(), kMsgUpdate, false, 4000);
         setTimer(kMeterTimer, 33);
         setTimer(kStatsTimer, 500);
         setTimer(kStartupTimer, 700);
@@ -506,6 +510,7 @@ protected:
         if (id == kMeterTimer) updateMeters();
         else if (id == kStatsTimer) {
             if (startPending_ && ui::ModalDepth() == 0) { startPending_ = false; startStream(); }
+            if (updatePending_) offerUpdate();
             updateStats();
         }
         else if (id == kSaveTimer) { KillTimer(hwnd(), kSaveTimer); saveSettings(); }
@@ -534,6 +539,7 @@ protected:
             return true;
         }
         if (msg == kMsgTray) { trayEvent(LOWORD(lp), wp); return true; }
+        if (msg == kMsgUpdate) { updateChecked((UpdateResult)wp, lp != 0); return true; }
         if (msg == taskbarCreated_) { addTrayIcon(); return true; }     // Explorer restarted
         return false;
     }
@@ -1047,6 +1053,29 @@ private:
         RegCloseKey(key);
     }
 
+    // ---- updates
+
+    void updateChecked(UpdateResult result, bool manual) {
+        if (result == UpdateResult::Available) {
+            const UpdateInfo info = updater_.info();
+            // a version the user chose to ignore is only mentioned when they ask
+            if (!manual && info.version == Updater::Skipped()) return;
+            updatePending_ = true;
+            offerUpdate();
+        } else if (manual) {
+            if (result == UpdateResult::UpToDate)
+                ui::Alert(this, L"FluxOMT est à jour", L"Vous utilisez la version " FLUXOMT_VERSION_W L", la plus récente.", { L"OK" });
+            else
+                ui::Alert(this, L"La recherche de mise à jour a échoué", L"Vérifiez la connexion à Internet, puis réessayez.", { L"OK" });
+        }
+    }
+    // Shown when it disturbs nothing: not on air, not over another dialog, not behind a hidden window.
+    void offerUpdate() {
+        if (!updatePending_ || live_ || ui::ModalDepth() > 0 || !IsWindowVisible(hwnd()) || minimized()) return;
+        updatePending_ = false;
+        if (OfferUpdate(this, updater_.info(), L"FluxOMT.exe")) close();     // the installer is running: make way
+    }
+
     void showOptions() {
         const float width = 480.0f, margin = 20.0f, rowH = 40.0f, panelW = width - 2 * margin;
         ui::View dlg(this, L"Options", width, 100, false);
@@ -1085,6 +1114,27 @@ private:
                                     { margin + 6, y, panelW - 12, 48 }, Font{ 11.0f }, true);
         note->wrap = true;
         y += 48 + 10;
+
+        // updates
+        ui::Panel* updates = dlg.panel({ margin, y, panelW, rowH * 2 });
+        updates->separators.push_back(y + rowH);
+        const wchar_t* autoText = L"Rechercher les mises à jour automatiquement";
+        dlg.label(autoText, { margin + 14, y, panelW - 80, rowH });
+        auto* autoCheck = dlg.add(new ui::Switch);
+        autoCheck->r = { margin + panelW - 10 - 34, y + 10, 34, 20 };
+        autoCheck->accName = autoText;
+        autoCheck->set(Updater::AutomaticCheck());
+        autoCheck->toggled = [](bool on) { Updater::SetAutomaticCheck(on); };
+        dlg.label(L"Version " FLUXOMT_VERSION_W, { margin + 14, y + rowH, 200, rowH }, Font{ 13.0f, Weight::Regular, true }, true);
+        auto* checkNow = dlg.add(new ui::Button);
+        checkNow->text = L"Rechercher maintenant";
+        checkNow->accName = checkNow->text;
+        const float checkW = checkNow->naturalWidth();
+        checkNow->r = { margin + panelW - 10 - checkW, y + rowH + 8, checkW, 24 };
+        checkNow->enabled = !updater_.busy();
+        checkNow->clicked = [&dlg] { dlg.endModal(1); };       // the answer comes on the main window
+        y += rowH * 2 + 14;
+
         auto* done = dlg.add(new ui::Button);
         done->text = L"OK";
         done->accName = L"OK";
@@ -1094,7 +1144,7 @@ private:
         dlg.defaultAction = done->clicked;
         dlg.resize(width, y + 28 + 18);
         dlg.setFocus(done, false);
-        dlg.runModal();
+        if (dlg.runModal() == 1) updater_.check(hwnd(), kMsgUpdate, true);
     }
 
     void applyLiveState() {
@@ -1358,6 +1408,8 @@ private:
     bool startRequested_ = false, showInCapture_ = false;
     bool offerPending_ = false, startPending_ = false;
     bool metersShown_ = true;
+    Updater updater_;
+    bool updatePending_ = false;
     bool trayMinimize_ = IniInt(L"app", L"trayMinimize", 1) != 0;
     const UINT taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     ui::Button* options_ = nullptr;

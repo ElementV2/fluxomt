@@ -1,6 +1,9 @@
 ﻿# Compile FluxOMT (Release) et prépare le dossier dist\ : tout ce qu'il faut copier sur un autre PC.
 # Prérequis : Visual Studio 2022 ou plus récent (charge « Développement Desktop en C++ », Windows SDK
 # compris) et CMake. CMake choisit lui-même la version de Visual Studio installée la plus récente.
+#   .\build.ps1             -> dist\
+#   .\build.ps1 -Installer  -> dist\ puis build\installer\FluxOMT-Setup-x.y.z.exe (Inno Setup 6 requis)
+param([switch]$Installer)
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $build = Join-Path $root "build"
@@ -26,3 +29,18 @@ Copy-Item (Join-Path $root "third_party\inter\LICENSE.txt") (Join-Path $dist "LI
 
 $size = (Get-ChildItem $dist -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
 Write-Host ("OK -> {0}  ({1:N0} Mo)" -f (Join-Path $dist "FluxOMT.exe"), $size)
+
+if ($Installer) {
+    # la version : celle de project() dans CMakeLists.txt, la seule à changer pour une nouvelle version
+    $version = [regex]::Match((Get-Content (Join-Path $root "CMakeLists.txt") -Raw), 'project\(FluxOMT VERSION ([0-9.]+)').Groups[1].Value
+    if (-not $version) { throw "Version introuvable dans CMakeLists.txt." }
+    $iscc = @((Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source,
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if (-not $iscc) { throw "Inno Setup 6 est introuvable (https://jrsoftware.org/isinfo.php)." }
+    & $iscc /Qp "/DAppVersion=$version" (Join-Path $root "installer\FluxOMT.iss")
+    if ($LASTEXITCODE -ne 0) { throw "La création de l'installateur a échoué." }
+    $setup = Join-Path $build "installer\FluxOMT-Setup-$version.exe"
+    Write-Host ("OK -> {0}  ({1:N1} Mo)" -f $setup, ((Get-Item $setup).Length / 1MB))
+}

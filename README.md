@@ -6,6 +6,24 @@ comme source OMT sur le réseau local, à recevoir dans vMix ou dans OBS.
 Livré avec **FluxOMT Multiviewer** : plusieurs sources OMT du réseau dans une même fenêtre, en
 mosaïque (voir plus bas).
 
+## Installation
+
+Téléchargez `FluxOMT-Setup-x.y.z.exe` sur la page des
+[versions](https://github.com/ElementV2/fluxomt/releases/latest) et lancez-le. L'installation se
+fait pour l'utilisateur courant, sans droits administrateur (« pour tous les utilisateurs » reste
+possible), avec FluxOMT et FluxOMT Multiviewer dans le menu Démarrer. Windows 10 ou 11, 64 bits.
+
+Les exécutables ne sont pas signés : au premier lancement de l'installateur, Windows peut afficher
+« Windows a protégé votre ordinateur » ; choisir « Informations complémentaires » puis « Exécuter
+quand même ».
+
+**Mises à jour** : une fois par jour au plus, l'application demande à GitHub quelle est la
+dernière version publiée. S'il y en a une plus récente, elle la propose (jamais pendant un
+direct ni par-dessus un plein écran) : « Installer » télécharge l'installateur, vérifie sa taille
+et son empreinte SHA-256, l'exécute et relance l'application ; « Ignorer cette version » n'en
+reparle plus. La recherche automatique se coupe dans Options…, où « Rechercher maintenant » la
+lance à la demande. Rien d'autre que la demande elle-même n'est envoyé.
+
 ## Fonctions
 
 - **Source vidéo** : un écran, ou n'importe quel périphérique vidéo — webcam, carte d'acquisition,
@@ -194,6 +212,21 @@ Prérequis : Visual Studio 2022 ou plus récent, avec la charge « Développemen
 ```powershell
 .\build.ps1
 ```
+
+`.\build.ps1 -Installer` produit en plus l'installateur `build\installer\FluxOMT-Setup-x.y.z.exe`
+(Inno Setup 6 requis ; script `installer\FluxOMT.iss`).
+
+Publier une version : changer le numéro dans `project(FluxOMT VERSION x.y.z ...)` de
+`CMakeLists.txt` (c'est le seul endroit), commiter, puis
+
+```powershell
+.\build.ps1 -Installer
+git tag vx.y.z ; git push origin main vx.y.z
+gh release create vx.y.z build\installer\FluxOMT-Setup-x.y.z.exe --title "FluxOMT x.y.z" --notes "..."
+```
+
+Les applications installées comparent leur numéro à l'étiquette de la dernière version publiée
+(`vx.y.z`) et prennent dans ses fichiers celui nommé `FluxOMT-Setup-….exe`.
 
 Le dossier `dist\` obtenu contient tout ce qu'il faut copier : `FluxOMT.exe` et
 `FluxOMTMultiviewer.exe` (autonomes, sans runtime à installer), `libomt.dll`, `libvmx.dll`, `obs-plugin\omtplugin.dll` et
