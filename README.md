@@ -75,7 +75,7 @@ double-clic la ferment ; laissée ouverte, elle revient au lancement suivant.
 | Résolution | native, 3840 × 2160, 2560 × 1440, 1920 × 1080, 1280 × 720 ; proportions conservées |
 | Images par seconde | 60, 59,94, 50, 30, 29,97, 25, 24 |
 | Qualité | Automatique (suit les récepteurs), Économique, Standard, Haute, avec le débit estimé de chacune |
-| Pistes audio | 2 sons du PC (une sortie audio, **Une application** ou **Tout le son sauf** une application) et 2 entrées ; niveau de −48 à +12 dB, coupure, **Mono**, **retard** propre à la piste (jusqu'à 500 ms) ; mix 48 kHz stéréo limité à −1 dBFS |
+| Pistes audio | 2 sons du PC (une sortie audio, **Une application** ou **Tout le son sauf** une application) et 2 entrées ; niveau de −48 à +12 dB, coupure, **Mono**, **retard** propre à la piste (jusqu'à 500 ms ; double-clic sur la pastille pour le saisir) ; mix 48 kHz stéréo limité à −1 dBFS |
 | Décalage de l'image | retarder l'image jusqu'à 500 ms, en millisecondes ou en images, en direct ; le son se décale piste par piste (le **retard** de chaque piste). Pour un micro qui arrive 80 ms en retard (Bluetooth, traité) : image et piste du son du PC retardées de 80 ms, et tout repart ensemble |
 | État du flux | images par seconde, débit total envoyé, temps d'encodage, récepteurs connectés |
 
@@ -90,10 +90,11 @@ mises à jour et carte réseau.
 qui est réellement envoyé, puis propose les réglages qui les remettent ensemble (**Appliquer**) :
 
 - **Écran et son du PC** : une mire clignote et bipe 10 fois sur l'écran diffusé ;
-- **Caméra et micros** : vous tapez 8 fois dans vos mains face à la caméra, en les gardant jointes un instant après chaque clap. Tous les micros actifs sont mesurés en même temps, et chacun reçoit son propre retard.
+- **Caméra et micro** : vous choisissez le micro, puis vous tapez 8 fois dans vos mains face à la caméra, en les gardant jointes un instant après chaque clap.
 
-Ce qui arrive en avance attend ce qui arrive en retard (l'image, chaque piste, la caméra incrustée) ; sous 15 ms
-d'écart, rien n'est changé. Une nouvelle mesure après **Appliquer** doit trouver « synchro ».
+Ce qui arrive en avance attend ce qui arrive en retard (l'image, chaque piste) ; sous 15 ms d'écart, rien n'est
+changé. Les pistes non mesurées gardent leur synchro avec l'image : mesurer un micro ne défait pas le réglage d'un
+autre. Une nouvelle mesure après **Appliquer** doit trouver « synchro ».
 
 ### Le son d'une application
 

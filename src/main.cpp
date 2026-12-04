@@ -507,16 +507,31 @@ struct MonoToggle : ui::Control {
 };
 
 // The delay of one audio strip: a small clock and "0 ms", filled when the strip is held back.
-// A click lists the values.
+// A double click opens the value for typing.
 struct DelayPill : ui::Control {
     int ms = 0;
     std::function<void(int)> changed;
     static constexpr float kWidth = 64.0f, kHeight = 18.0f;
     bool interactive() const override { return true; }
     bool focusable() const override { return true; }
+    bool wantsTextInput() const override { return editing_; }
     float focusRadius() const override { return kHeight / 2; }
     void paint(ui::Canvas& c) override {
         const float radius = r.h / 2;
+        const ui::Font font{ 11.0f, ui::Weight::Medium };
+        if (editing_) {
+            // being typed: a field, the digits selected until the first key
+            c.fillRound(r, radius, ui::T.field);
+            c.strokeRound(r, radius, ui::T.accent, 1.2f);
+            const std::wstring unit = L" ms";
+            const float wd = ui::TextWidth(typed_, font), wu = ui::TextWidth(unit, font);
+            const float x = r.x + (r.w - wd - wu) / 2;
+            if (all_ && !typed_.empty()) c.fill({ x - 1, r.y + 3, wd + 2, r.h - 6 }, ui::Fade(ui::T.accent, 0.45f));
+            c.text(typed_, { x, r.y, wd + 4, r.h }, font, ui::T.text);
+            c.text(unit, { x + wd, r.y, wu + 4, r.h }, font, ui::T.secondary);
+            if (!all_) c.fill({ std::round(x + wd), r.y + 4, 1, r.h - 8 }, ui::T.text);
+            return;
+        }
         const bool on = ms > 0;
         if (on) c.fillRound(r, radius, enabled ? ui::T.accent : ui::T.hover);
         else {
@@ -529,28 +544,62 @@ struct DelayPill : ui::Control {
         c.strokeRound({ cx - 4.2f, cy - 4.2f, 8.4f, 8.4f }, 4.2f, ink, 1.1f);
         const D2D1_POINT_2F hands[3] = { { cx, cy - 2.6f }, { cx, cy }, { cx + 2.0f, cy + 1.0f } };
         c.polyline(hands, 3, ink, 1.1f);
-        c.text(std::to_wstring(ms) + L" ms", { r.x + 18.0f, r.y, r.w - 22.0f, r.h }, ui::Font{ 11.0f, ui::Weight::Medium }, ink, ui::Align::Center);
+        c.text(std::to_wstring(ms) + L" ms", { r.x + 18.0f, r.y, r.w - 22.0f, r.h }, font, ink, ui::Align::Center);
     }
-    void release(float, float, bool inside) override { if (inside) activate(); }
-    void activate() override {
-        if (!enabled || !view) return;
-        static const int kValues[] = { 0, 10, 20, 30, 40, 50, 60, 80, 100, 120, 150, 200, 250, 300, 400, 500 };
-        std::vector<ui::MenuEntry> entries;
-        for (int v : kValues) {
-            ui::MenuEntry e{ v ? std::to_wstring(v) + L" ms" : L"Aucun retard", v == ms };
-            e.id = v;
-            entries.push_back(std::move(e));
+    // A double click (or Enter, Space) opens the value for typing, all of it selected: the
+    // number typed replaces it, Enter sets it, Escape leaves it as it was.
+    void doubleClick(float, float) override { beginEdit(); }
+    void activate() override { beginEdit(); }
+    bool key(WPARAM vk, bool, bool) override {
+        if (!editing_) {
+            if (vk != VK_RETURN) return false;
+            beginEdit();
+            return true;
         }
-        ui::ShowMenuAt(view, r.x, r.bottom() + 2, entries, [this](int v) {
-            if (v == ms) return;
-            ms = v;
+        switch (vk) {
+        case VK_RETURN: commit(); return true;
+        case VK_ESCAPE: editing_ = false; repaint(); return true;
+        case VK_BACK:
+            if (all_) typed_.clear();
+            else if (!typed_.empty()) typed_.pop_back();
+            all_ = false;
             repaint();
-            if (changed) changed(v);
-        });
+            return true;
+        case VK_DELETE: typed_.clear(); all_ = false; repaint(); return true;
+        case VK_LEFT: case VK_RIGHT: case VK_HOME: case VK_END: all_ = false; repaint(); return true;
+        case VK_SPACE: return true;
+        }
+        return false;
     }
-    DWORD accRole() const override { return ROLE_SYSTEM_BUTTONMENU; }
-    std::wstring accValue() const override { return ms ? std::to_wstring(ms) + L" ms" : L"aucun retard"; }
-    std::wstring accAction() const override { return L"Ouvrir"; }
+    void character(wchar_t ch) override {
+        if (!editing_ || ch < L'0' || ch > L'9') return;
+        if (all_) { typed_.clear(); all_ = false; }
+        if (typed_.size() < 3) typed_ += ch;
+        repaint();
+    }
+    void focusChanged() override { if (!focused && editing_) commit(); }     // a click elsewhere sets it too
+    DWORD accRole() const override { return ROLE_SYSTEM_TEXT; }
+    std::wstring accValue() const override { return editing_ ? typed_ : ms ? std::to_wstring(ms) + L" ms" : L"aucun retard"; }
+    std::wstring accAction() const override { return L"Modifier"; }
+
+private:
+    bool editing_ = false, all_ = false;
+    std::wstring typed_;
+    void beginEdit() {
+        if (!enabled || editing_) return;
+        editing_ = true;
+        all_ = true;
+        typed_ = std::to_wstring(ms);
+        repaint();
+    }
+    void commit() {
+        editing_ = false;
+        const int v = std::clamp(typed_.empty() ? 0 : _wtoi(typed_.c_str()), 0, kMaxSyncMs);
+        repaint();
+        if (v == ms) return;
+        ms = v;
+        if (changed) changed(v);
+    }
 };
 
 class MainView : public ui::View {
@@ -1896,8 +1945,8 @@ private:
 // ------------------------------------------------------------------ synchronisation check
 
 // "Vérifier la synchro": measures how far apart picture and sound leave in the stream, with a
-// test pattern (the screen and the PC's sound) or hand claps (a camera and every microphone in
-// use), then proposes the delays that bring them together. (A camera filming the pattern was
+// test pattern (the screen and the PC's sound) or hand claps (a camera and the microphone
+// chosen), then proposes the delays that bring them together. (A camera filming the pattern was
 // tried for the microphones: they hear the beeps through the loudspeakers, whose own lateness
 // was then counted as theirs.)
 struct MainView::SyncDialog : ui::View {
@@ -1910,12 +1959,12 @@ struct MainView::SyncDialog : ui::View {
     std::unique_ptr<Mire> mire;
     int pcStrip = -1;
     std::wstring pcRestore;                 // the strip's own setting, while it captures the pattern's beeps
-    std::vector<int> mics;                  // the input strips in use: one measurement hears them all
+    std::vector<int> mics;                  // the input strips in use, as listed in the menu
     // results
     bool haveScreen = false, haveCam = false;
     double dPc = 0;                         // ms: positive, the sound comes later
-    bool haveMic[kAudioStrips] = {};        // the microphones the last camera measurement could time
-    double dMic[kAudioStrips] = {};         // ms: each of them after the camera
+    double dMic = 0;                        // ms: the microphone after the camera
+    int micStrip = -1;                      // the microphone measured
     bool cameraIsSource = false, overlay = false;
     // proposal
     bool proposal = false;
@@ -1923,6 +1972,7 @@ struct MainView::SyncDialog : ui::View {
 
     ui::Button* screenGo = nullptr;
     ui::Button* camGo = nullptr;
+    ui::PopUp* micPick = nullptr;
     Paragraph* screenText = nullptr;
     Paragraph* camText = nullptr;
     Paragraph* summary = nullptr;
@@ -1956,18 +2006,23 @@ struct MainView::SyncDialog : ui::View {
         y += row + 52 + 14;
 
         // ---- a camera and its microphone
-        panel({ kMargin, y, pw, row + 76 })->separators.push_back(y + row);
-        label(L"Caméra et micros", { kMargin + 14, y, 300, row }, Font{ 13.0f, Weight::Semibold });
+        panel({ kMargin, y, pw, row * 2 + 60 });
+        label(L"Caméra et micro", { kMargin + 14, y, 300, row }, Font{ 13.0f, Weight::Semibold });
         camGo = add(new ui::Button);
         camGo->text = L"Mesurer";
-        camGo->accName = L"Mesurer la caméra et les micros";
+        camGo->accName = L"Mesurer la caméra et le micro";
         camGo->r = { kMargin + pw - 10 - 96, y + 8, 96, 24 };
         camGo->clicked = [this] { begin(Job::CameraClaps); };
+        label(L"Micro", { kMargin + 14, y + row, 200, row });
+        micPick = add(new ui::PopUp);
+        micPick->right = kMargin + pw - 10; micPick->maxText = 300;
+        micPick->r = { micPick->right - 60, y + row + 8, 60, 24 };
+        micPick->accName = L"Micro de la caméra";
         camText = add(new Paragraph);
         camText->secondary = true;
         camText->font = Font{ 12.0f };
-        camText->r = { kMargin + 14, y + row + 6, pw - 28, 64 };
-        y += row + 76 + 14;
+        camText->r = { kMargin + 14, y + row * 2 + 6, pw - 28, 48 };
+        y += row * 2 + 60 + 14;
 
         // ---- what to change
         summary = add(new Paragraph);
@@ -1998,12 +2053,24 @@ struct MainView::SyncDialog : ui::View {
         pcStrip = -1;
         for (int i = 0; i < kAudioStrips; i++)
             if (StripKind(i) == AudioKind::Output && m->strip_[i].devId != L"off" && pcStrip < 0) pcStrip = i;
+        const int previous = micPick->current >= 0 && micPick->current < (int)mics.size() ? mics[micPick->current] : -1;
         mics.clear();
-        for (int i = 0; i < kAudioStrips; i++)          // cut or not: a measurement hears them before the cut
-            if (StripKind(i) == AudioKind::Input && m->strip_[i].devId != L"off") mics.push_back(i);
+        micPick->clear();
+        for (int pass = 0; pass < 2; pass++)            // the microphones not cut first (a cut one can still be measured)
+            for (int i = 0; i < kAudioStrips; i++) {
+                if (StripKind(i) != AudioKind::Input || m->strip_[i].devId == L"off" || m->strip_[i].mute->on != (pass == 1)) continue;
+                mics.push_back(i);
+                micPick->add(std::wstring(kStripNames[i]) + L" — " + m->strip_[i].device->label() + (pass ? L" (coupé)" : L""));
+            }
+        if (!micPick->items.empty()) {
+            int sel = 0;
+            for (size_t k = 0; k < mics.size(); k++) if (mics[k] == previous) sel = (int)k;
+            micPick->select(sel);
+        }
         const bool busy = step != Step::Idle;
         screenGo->enabled = !busy && !cameraIsSource && pcStrip >= 0;
         camGo->enabled = !busy && (cameraIsSource || overlay) && !mics.empty();
+        micPick->enabled = camGo->enabled;
         if (!busy && !haveScreen && screenText->markup.empty())
             screenText->markup = cameraIsSource ? L"La source est une caméra : mesurez plutôt la caméra et son micro."
                 : pcStrip < 0 ? L"Aucune piste « Son du PC » n'est active."
@@ -2011,8 +2078,7 @@ struct MainView::SyncDialog : ui::View {
         if (!busy && !haveCam && camText->markup.empty())
             camText->markup = !(cameraIsSource || overlay) ? L"Aucune caméra : choisissez une source caméra ou une caméra incrustée."
                 : mics.empty() ? L"Aucune piste de micro n'est active."
-                : std::wstring(L"Claps : 8 claps, un par seconde, mains bien visibles et jointes un instant après chaque clap.") +
-                  (mics.size() > 1 ? L" Tous les micros actifs sont mesurés en même temps." : L"");
+                : L"Claps : 8 claps, un par seconde, mains bien visibles et jointes un instant après chaque clap.";
         updateSummary();
         repaint();
     }
@@ -2020,7 +2086,8 @@ struct MainView::SyncDialog : ui::View {
     void begin(Job j) {
         if (step != Step::Idle) return;
         job = j;
-        if (j != Job::Screen && mics.empty()) return;
+        micStrip = (j != Job::Screen && micPick->current >= 0 && micPick->current < (int)mics.size()) ? mics[micPick->current] : -1;
+        if (j != Job::Screen && micStrip < 0) return;
         Paragraph* text = j == Job::Screen ? screenText : camText;
         startedStream = false;
         if (!m->live_) {
@@ -2106,8 +2173,7 @@ struct MainView::SyncDialog : ui::View {
         }
         if (step == Step::Running) {
             if (job == Job::CameraClaps) {
-                size_t claps = 0;            // as heard by the microphone that hears them best
-                for (int i : mics) claps = std::max(claps, ClapOnsets(probe->Sounds(i), 4'000'000).size());
+                const size_t claps = ClapOnsets(probe->Sounds(micStrip), 4'000'000).size();
                 text->markup = L"<b>Tapez dans vos mains face à la caméra</b> : " + std::to_wstring(std::min<size_t>(claps, 8)) + L" sur 8";
                 repaint();
                 if (claps < 8 && since < 20.0) return;
@@ -2224,19 +2290,13 @@ struct MainView::SyncDialog : ui::View {
                 text->markup = L"Mesure impossible : " + r.why + (mire && !mire->Error().empty() ? L" (" + mire->Error() + L")" : L"") + L". Recommencez.";
             }
         } else {
-            // every microphone in use heard the same claps: each is timed against the hands
-            std::vector<SyncResult> results;
-            size_t most = 0;
-            for (int i : mics) {
-                const auto claps = ClapOnsets(probe->Sounds(i), 4'000'000);
-                most = std::max(most, claps.size());
-                std::vector<int64_t> seen, heard;
-                for (int64_t t : claps) {
-                    const int64_t c = ClapContact(pictures, t);
-                    if (c) { seen.push_back(c); heard.push_back(t); }
-                }
-                results.push_back(PairEvents(seen, heard, {}, 3'000'000, (int)std::max<size_t>(claps.size(), 4)));
+            const auto claps = ClapOnsets(probe->Sounds(micStrip), 4'000'000);
+            std::vector<int64_t> seen, heard;
+            for (int64_t t : claps) {
+                const int64_t c = ClapContact(pictures, t);
+                if (c) { seen.push_back(c); heard.push_back(t); }
             }
+            const SyncResult r = PairEvents(seen, heard, {}, 3'000'000, (int)std::max<size_t>(claps.size(), 4));
             // FLUXOMT_SYNC_LOG=<file>: what the measurement saw and heard, to <file>.claps-<n>.txt
             // (K: a clap heard; C: a clap heard and the hands meeting; P: a picture, its camera
             // part's brightness and motion; S<strip>: 2.5 ms of a strip, its level and 3150 Hz)
@@ -2247,45 +2307,26 @@ struct MainView::SyncDialog : ui::View {
                 if (FILE* f = _wfopen(file.c_str(), L"w")) {
                     fprintf(f, "# picture delay %d ms, overlay %d ms; clock origin %.1f ms\n", (int)std::lround(m->syncMs()), m->overlay_->Delay(),
                             m->streamOrigin_ * 1000.0 / QpcFreq());
-                    for (size_t k = 0; k < mics.size(); k++)
-                        fprintf(f, "# strip %d (delay %d ms): %.1f ms, spread %.1f, %d pairs, ok %d\n", mics[k], m->strip_[mics[k]].delay->ms,
-                                results[k].offsetMs, results[k].spreadMs, results[k].pairs, results[k].ok ? 1 : 0);
+                    for (int i : mics)       // the delays in place, to replay any of them
+                        fprintf(f, "# strip %d (delay %d ms)%s\n", i, m->strip_[i].delay->ms, i == micStrip ? ": measured" : "");
+                    fprintf(f, "# result: %.1f ms, spread %.1f, %d pairs, ok %d\n", r.offsetMs, r.spreadMs, r.pairs, r.ok ? 1 : 0);
                     for (const auto& pic : pictures) fprintf(f, "P %lld %.5f %.5f\n", (long long)pic.ts, pic.camera, pic.motion);
                     for (int i = 0; i < kAudioStrips; i++)
                         for (const auto& e : probe->Sounds(i)) fprintf(f, "S%d %lld %.5f %.5f\n", i, (long long)e.ts, e.level, e.tone);
                     fclose(f);
                 }
             }
-            if (!takeMicResults(results, text)) {
-                text->markup = L"Mesure impossible : " + results.front().why +
-                    (most < 4 ? L". Les claps doivent être nets et un micro assez proche." : L". Mains bien visibles, assez de lumière ?");
+            haveCam = r.ok;
+            if (r.ok) {
+                dMic = r.offsetMs;
+                text->markup = Describe(L"Le micro", r.offsetMs, L"la caméra") + Detail(r);
+            } else {
+                text->markup = L"Mesure impossible : " + r.why +
+                    (claps.size() < 4 ? L". Les claps doivent être nets et le micro assez proche." : L". Mains bien visibles, assez de lumière ?");
             }
         }
         stop();
         refresh();
-    }
-
-    // What a camera measurement found for each microphone in use (`results`, in the order of
-    // `mics`), kept and written out. False when not one of them could be timed.
-    bool takeMicResults(const std::vector<SyncResult>& results, Paragraph* text) {
-        haveCam = false;
-        std::wstring said, missed;
-        for (size_t k = 0; k < mics.size() && k < results.size(); k++) {
-            const int i = mics[k];
-            haveMic[i] = results[k].ok;
-            const std::wstring name = mics.size() > 1 ? L"« " + std::wstring(kStripNames[i]) + L" »" : L"Le micro";
-            if (results[k].ok) {
-                haveCam = true;
-                dMic[i] = results[k].offsetMs;
-                said += (said.empty() ? L"" : L" ") + Describe(name, results[k].offsetMs, L"la caméra") + Detail(results[k]);
-            } else {
-                missed += (missed.empty() ? L"" : L", ") + name;
-            }
-        }
-        if (!haveCam) return false;
-        text->markup = said;
-        if (!missed.empty()) text->markup += L" " + missed + L" : non mesuré, il n'a pas assez bien entendu les claps.";
-        return true;
     }
 
     static std::wstring Describe(const std::wstring& who, double ms, const std::wstring& what) {
@@ -2324,10 +2365,9 @@ struct MainView::SyncDialog : ui::View {
             st.pcSound[i] = StripKind(i) == AudioKind::Output;
         }
         st.overlayCamera = overlay;
-        st.pcStrip = pcStrip;
-        st.havePc = haveScreen;
-        st.pc = dPc;
-        for (int i = 0; i < kAudioStrips; i++) { st.haveMic[i] = haveCam && haveMic[i]; st.mic[i] = dMic[i]; }
+        st.pcStrip = pcStrip; st.micStrip = micStrip;
+        st.havePc = haveScreen; st.haveMic = haveCam;
+        st.pc = dPc; st.mic = dMic;
         if (!st.havePc && !haveCam) {
             summary->markup = L"Faites une mesure : les réglages à changer s'afficheront ici.";
             apply->enabled = false;
@@ -2341,8 +2381,7 @@ struct MainView::SyncDialog : ui::View {
         for (int i = 0; i < kAudioStrips; i++)
             if (plan.why[i] == StripPlan::NotMeasured && !st.pcSound[i])
                 pending += (pending.empty() ? L"" : L", ") + std::wstring(kStripNames[i]);
-        const std::wstring note = pending.empty() ? L"" : L" " + pending + (haveCam ? L" : non mesuré, laissé tel quel par rapport à l'image."
-                                                                                   : L" : non mesuré, à mesurer avec « Caméra et micros ».");
+        const std::wstring note = pending.empty() ? L"" : L" " + pending + L" : non mesuré, garde sa place par rapport à l'image.";
         bool same = plan.picture == st.picture;
         for (int i = 0; i < kAudioStrips; i++) same = same && plan.strip[i] == st.strip[i];
         if (plan.fine || same) {
@@ -2376,7 +2415,6 @@ struct MainView::SyncDialog : ui::View {
         if (haveScreen) before(screenText);
         if (haveCam) before(camText);
         haveScreen = haveCam = false;
-        for (bool& h : haveMic) h = false;
         refresh();
         summary->markup = L"<b>Appliqué.</b> Une nouvelle mesure doit maintenant trouver « synchro ».";
         apply->enabled = false;

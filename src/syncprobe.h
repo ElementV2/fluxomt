@@ -74,11 +74,9 @@ struct SyncState {
     bool enabled[kProbeStrips] = {};    // strips not off
     bool pcSound[kProbeStrips] = {};    // strips capturing the PC's sound (the others: inputs)
     bool overlayCamera = false;         // a camera laid over the screen (else the camera, if any, is the source)
-    int pcStrip = -1;                   // the "Son du PC" strip measured
-    bool havePc = false;
-    double pc = 0;                      // ms: the PC's sound after the screen
-    bool haveMic[kProbeStrips] = {};    // the microphones measured against the camera (one measurement hears them all)
-    double mic[kProbeStrips] = {};      // ms: each of them after the camera
+    int pcStrip = -1, micStrip = -1;    // the strips measured
+    bool havePc = false, haveMic = false;
+    double pc = 0, mic = 0;             // ms: the PC's sound after the screen, the microphone after the camera
 };
 enum class StripPlan { Off, Measured, SamePath, NotMeasured };
 struct SyncPlan {
@@ -86,10 +84,10 @@ struct SyncPlan {
     int picture = 0, strip[kProbeStrips] = {};
     StripPlan why[kProbeStrips] = {};
 };
-// What is early waits for what is late; nothing is ever moved earlier: the picture waits for
-// the latest of what was measured, and each microphone measured gets its own delay, so that
-// they all arrive together. A strip that is off is left alone; another "Son du PC" strip takes
-// the delay measured for the first (the same capture, the same lateness); any other strip in use
-// that was not measured moves with the picture, so that it keeps its sync (a microphone not
-// measured is reported, to be measured).
+// What is early waits for what is late; nothing is ever moved earlier. A strip that is off is
+// left alone; another "Son du PC" strip takes the delay measured for the first (the same capture,
+// the same lateness); any other strip in use that was not measured moves with the picture, so
+// that it keeps the sync it had (a microphone not measured is reported, to be measured). The
+// picture comes down only as far as none of those strips would have to go before zero: a strip
+// set earlier, by another measurement, is never undone by this one.
 SyncPlan PlanSync(const SyncState& s);

@@ -256,33 +256,32 @@ SyncPlan PlanSync(const SyncState& s) {
     SyncPlan p;
     p.picture = s.picture;
     for (int i = 0; i < kProbeStrips; i++) { p.strip[i] = s.strip[i]; p.why[i] = s.enabled[i] ? StripPlan::NotMeasured : StripPlan::Off; }
-    const bool usePc = s.havePc && s.pcStrip >= 0;
-    bool useMic[kProbeStrips] = {}, anyMic = false;
-    for (int i = 0; i < kProbeStrips; i++) { useMic[i] = s.haveMic[i] && s.enabled[i] && !s.pcSound[i]; anyMic = anyMic || useMic[i]; }
-    if (!usePc && !anyMic) return p;
-    p.fine = !usePc || std::fabs(s.pc) <= 15;
-    for (int i = 0; i < kProbeStrips; i++) p.fine = p.fine && (!useMic[i] || std::fabs(s.mic[i]) <= 15);
+    const bool usePc = s.havePc && s.pcStrip >= 0, useMic = s.haveMic && s.micStrip >= 0;
+    if (!usePc && !useMic) return p;
+    p.fine = (!usePc || std::fabs(s.pc) <= 15) && (!useMic || std::fabs(s.mic) <= 15);
     if (p.fine) return p;
     // lateness of each against the picture as captured, the current delays taken out
-    const double Lp = usePc ? s.pc - s.strip[s.pcStrip] + s.picture : 0;
-    double Lm[kProbeStrips] = {};
-    for (int i = 0; i < kProbeStrips; i++)
-        if (useMic[i]) Lm[i] = s.mic[i] - s.strip[i] + s.picture + (s.overlayCamera ? s.overlay : 0);
     const int ov = s.overlayCamera ? s.overlay : 0;      // the camera's own delay stays as it is
-    // the picture waits for the latest of them
+    const double Lp = usePc ? s.pc - s.strip[s.pcStrip] + s.picture : 0;
+    const double Lm = useMic ? s.mic - s.strip[s.micStrip] + s.picture + ov : 0;
+    if (usePc) p.why[s.pcStrip] = StripPlan::Measured;
+    if (useMic) p.why[s.micStrip] = StripPlan::Measured;
+    for (int i = 0; i < kProbeStrips; i++)
+        if (s.enabled[i] && p.why[i] != StripPlan::Measured && s.pcSound[i] && usePc) p.why[i] = StripPlan::SamePath;
+    // the picture waits for the latest of what was measured...
     double S = 0;
     if (usePc) S = std::max(S, Lp);
+    if (useMic) S = std::max(S, Lm - ov);
+    // ...and comes down no further than the strips not measured can follow
     for (int i = 0; i < kProbeStrips; i++)
-        if (useMic[i]) S = std::max(S, Lm[i] - ov);
+        if (p.why[i] == StripPlan::NotMeasured) S = std::max(S, (double)(s.picture - s.strip[i]));
     p.picture = std::clamp((int)std::lround(S), 0, 500);
-    if (usePc) { p.strip[s.pcStrip] = std::clamp((int)std::lround(p.picture - Lp), 0, 500); p.why[s.pcStrip] = StripPlan::Measured; }
-    for (int i = 0; i < kProbeStrips; i++)
-        if (useMic[i]) { p.strip[i] = std::clamp((int)std::lround(ov + p.picture - Lm[i]), 0, 500); p.why[i] = StripPlan::Measured; }
+    if (usePc) p.strip[s.pcStrip] = std::clamp((int)std::lround(p.picture - Lp), 0, 500);
+    if (useMic) p.strip[s.micStrip] = std::clamp((int)std::lround(ov + p.picture - Lm), 0, 500);
     for (int i = 0; i < kProbeStrips; i++) {
-        if (!s.enabled[i] || p.why[i] == StripPlan::Measured) continue;
-        if (s.pcSound[i] && usePc) { p.strip[i] = p.strip[s.pcStrip]; p.why[i] = StripPlan::SamePath; continue; }
+        if (p.why[i] == StripPlan::SamePath) p.strip[i] = p.strip[s.pcStrip];
         // not measured: it keeps its place against the picture (what was in sync stays so)
-        p.strip[i] = std::clamp(s.strip[i] + (p.picture - s.picture), 0, 500);
+        else if (p.why[i] == StripPlan::NotMeasured) p.strip[i] = std::clamp(s.strip[i] + (p.picture - s.picture), 0, 500);
     }
     return p;
 }
