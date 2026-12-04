@@ -265,6 +265,7 @@ struct Renderer::Impl {
 
         const ReceiverInfo info = g ? g->info : ReceiverInfo{};
         const bool live = g && g->bitmap && info.state == ReceiverInfo::Live;
+        D2D1_RECT_F framed = r;         // what the frames go around: the picture when there is one
         if (live) {
             // fitted with the proportions of the stream (the preview has the same)
             const float aspect = info.sourceWidth > 0 && info.sourceHeight > 0 ? (float)info.sourceWidth / info.sourceHeight
@@ -273,6 +274,7 @@ struct Renderer::Impl {
             if (ph > h) { ph = h; pw = ph * aspect; }
             const float cx = (r.left + r.right) * 0.5f, cy = (r.top + r.bottom) * 0.5f;
             const D2D1_RECT_F dst = { std::round(cx - pw / 2), std::round(cy - ph / 2), std::round(cx + pw / 2), std::round(cy + ph / 2) };
+            framed = dst;
             // shrinking a full-quality picture a lot needs more than two samples per pixel
             const bool shrink = pw < g->bitmapW * 0.6f;
             dc->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -361,9 +363,11 @@ struct Renderer::Impl {
             }
         }
 
-        // the frames go around the tile, in the gap between tiles: nothing covers the picture
-        if (tv.dropTarget || tv.focusRing) StrokeRound(r, -2.5f * s, 0.0f, scene.accent, 3.0f * s);
-        else if (tv.selected && !scene.square) StrokeRound(r, -2.0f * s, 0.0f, scene.accent, 2.0f * s);
+        // The frames go around the picture, against its outermost pixels: nothing covers it and
+        // nothing is left between. A whole number of pixels wide, on pixel edges: no blur.
+        const float thick = std::max(1.0f, std::round(3.0f * s)), thin = std::max(1.0f, std::round(2.0f * s));
+        if (tv.dropTarget || tv.focusRing) StrokeRound(framed, -thick / 2, 0.0f, scene.accent, thick);
+        else if (tv.selected && !scene.square) StrokeRound(framed, -thin / 2, 0.0f, scene.accent, thin);
     }
 
     void Run() {
