@@ -1650,22 +1650,25 @@ private:
             swprintf_s(buf, L"En direct · %02lld:%02lld:%02lld · ", sec / 3600, (sec / 60) % 60, sec % 60);
             status_->head = buf;
             // when the source is not delivering, say why instead of repeating the source name
-            const std::wstring error = video_.CaptureError();
-            if (error.empty()) {
-                status_->tail = address_;
-            } else {
-                status_->warning = true;
-                status_->tail = error == L"display" ? L"écran introuvable"
-                    : error == L"gpu" ? L"carte graphique indisponible"
-                    : error == L"format" ? L"taille d'image non prise en charge par le codec"
-                    : error == L"silent" ? L"la source n'envoie plus d'images"
-                    : (error.find(L"800705AA") != std::wstring::npos || error.find(L"80070005") != std::wstring::npos)
-                        ? L"source déjà utilisée par une autre application"
-                    : error.find(L"périphérique absent") != std::wstring::npos ? L"périphérique vidéo débranché"
-                    : L"source indisponible";
-            }
+            const std::wstring why = captureProblem();
+            status_->warning = !why.empty();
+            status_->tail = why.empty() ? address_ : why;
         }
         if (status_->head + status_->tail != before) status_->repaint();
+    }
+
+    // Why the source delivers no picture, in words; empty when it does.
+    std::wstring captureProblem() const {
+        const std::wstring error = video_.CaptureError();
+        if (error.empty()) return {};
+        return error == L"display" ? L"écran introuvable"
+            : error == L"gpu" ? L"carte graphique indisponible"
+            : error == L"format" ? L"taille d'image non prise en charge par le codec"
+            : error == L"silent" ? L"la source n'envoie plus d'images"
+            : (error.find(L"800705AA") != std::wstring::npos || error.find(L"80070005") != std::wstring::npos)
+                ? L"source déjà utilisée par une autre application"
+            : error.find(L"périphérique absent") != std::wstring::npos ? L"périphérique vidéo débranché"
+            : L"source indisponible";
     }
 
     void updateMeters() {
@@ -2168,7 +2171,15 @@ struct MainView::SyncDialog : ui::View {
         Paragraph* text = job == Job::Screen ? screenText : camText;
         if (step == Step::Warming) {
             // the engines running, the strip on its new capture, the pictures sized
-            if (since >= (startedStream || !pcRestore.empty() ? 2.0 : 0.3) && m->video_.stats.width.load() > 0) startRunning();
+            if (since >= (startedStream || !pcRestore.empty() ? 2.0 : 0.3) && m->video_.stats.width.load() > 0) { startRunning(); return; }
+            // no picture comes out of the source: say so instead of waiting for ever
+            const std::wstring why = m->captureProblem();
+            if (since >= 10.0 || (since >= 4.0 && !why.empty())) {
+                text->markup = L"Mesure impossible : la source n'envoie aucune image" + (why.empty() ? std::wstring() : L" (" + why + L")") +
+                               L". Vérifiez la source choisie dans la fenêtre principale.";
+                stop();
+                refresh();
+            }
             return;
         }
         if (step == Step::Running) {
