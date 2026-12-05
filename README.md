@@ -181,6 +181,7 @@ Les applications installées comparent leur version à l'étiquette de la derni�
 | `avsync 30` | mire de synchronisation son/image ; `avsync calibrate` mesure la latence de la carte son |
 | `camtest "nom"` | ouvre un périphérique vidéo et liste ses modes |
 | `screentest 3` | essaie la capture d'écran comme FluxOMT et affiche la réponse de Windows pour chaque carte graphique (`--pref-test` : avec le réglage « économie d'énergie ») |
+| `tools\diagnostic` | kit à copier sur un autre PC : rapport complet (cartes graphiques, capture, caméras, sortie audio, réseau, flux) et journal de la mesure de synchro |
 | `clapreplay serie.txt` | rejoue une mesure par claps enregistrée (`FLUXOMT_SYNC_LOG=fichier` dans FluxOMT) dans les détecteurs |
 | `motion 15` | fenêtre animée pour charger la capture |
 

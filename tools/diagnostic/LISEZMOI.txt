@@ -1,0 +1,9 @@
+Diagnostic FluxOMT, a copier sur le PC a examiner avec, a cote, camtest.exe, screentest.exe,
+omtprobe.exe, libomt.dll et libvmx.dll (build\Release apres
+"cmake --build build --config Release --target camtest screentest omtprobe").
+
+diagnostic.cmd      ecrit rapport-<NOM DU PC>.txt dans ce dossier et l'ouvre : version installee,
+                    cartes graphiques, reglages, essai de capture d'ecran, cameras, sortie audio et
+                    ses traitements, reseau, flux OMT visibles et ce que ce PC envoie. Ne modifie rien.
+mesure-synchro.cmd  ouvre le FluxOMT installe avec le journal detaille de la mesure de synchro
+                    (FLUXOMT_SYNC_LOG) : synchro-<NOM DU PC>.txt dans ce dossier.

@@ -2292,6 +2292,15 @@ struct MainView::SyncDialog : ui::View {
             wchar_t logPath[MAX_PATH] = {};
             if (GetEnvironmentVariableW(L"FLUXOMT_SYNC_LOG", logPath, MAX_PATH)) {
                 if (FILE* log = _wfopen(logPath, L"a")) {
+                    // what a receiver sees from the stamps alone, and the pattern's own gap (taken out above):
+                    // a receiver measuring the stream should find the first, the second explaining the rest
+                    {
+                        const SyncResult raw = PairEvents(flashes, beeps, {}, window, 10);
+                        std::vector<int64_t> gaps = RealDeltas(flashes.size());
+                        std::sort(gaps.begin(), gaps.end());
+                        fprintf(log, "stream: sound after picture by the stamps alone %.1f ms (spread %.1f, %d pairs); pattern's beep after its flash %.1f ms (median)\n",
+                                raw.offsetMs, raw.spreadMs, raw.pairs, gaps.empty() ? 0.0 : gaps[gaps.size() / 2] / 10'000.0);
+                    }
                     // the same flashes, timed by when Windows presented the picture they are in
                     std::vector<int64_t> shownAt;
                     std::vector<double> stampLag;
