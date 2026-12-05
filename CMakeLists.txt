@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FluxOMT VERSION 1.6.23 LANGUAGES CXX RC)
+project(FluxOMT VERSION 1.6.24 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -140,6 +140,8 @@ target_include_directories(camtest PRIVATE src)
 target_compile_definitions(camtest PRIVATE UNICODE _UNICODE)
 target_compile_options(camtest PRIVATE /utf-8)
 target_link_libraries(camtest PRIVATE ole32 oleaut32 strmiids)
+
+add_executable(screentest EXCLUDE_FROM_ALL tools/screentest.cpp)
 
 add_executable(clapreplay EXCLUDE_FROM_ALL tools/clapreplay.cpp src/syncprobe.cpp)
 target_include_directories(clapreplay PRIVATE src)

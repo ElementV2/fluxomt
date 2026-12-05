@@ -172,7 +172,7 @@ gh release create vx.y.z build\installer\FluxOMT-Setup-x.y.z.exe --title "FluxOM
 Les applications installées comparent leur version à l'étiquette de la dernière version publiée et téléchargent le
 `FluxOMT-Setup-….exe` joint. La fenêtre de mise à jour affiche le début des notes, jusqu'au premier titre.
 
-**Outils** (non livrés) : `cmake --build build --config Release --target omtprobe omtgen avsync camtest motion clapreplay`.
+**Outils** (non livrés) : `cmake --build build --config Release --target omtprobe omtgen avsync camtest motion clapreplay screentest`.
 
 | Outil | Rôle |
 |---|---|
@@ -180,6 +180,7 @@ Les applications installées comparent leur version à l'étiquette de la derni�
 | `omtgen 16 1280 720 60` | publie des sources de test, mire animée et son (`OMTGEN_STATS=1` : débit envoyé ; `OMTGEN_SYNC=1` : mire de synchro, flash et bip aux mêmes dates ; `OMTGEN_SYNC=53` : un flash toutes les 53 images) |
 | `avsync 30` | mire de synchronisation son/image ; `avsync calibrate` mesure la latence de la carte son |
 | `camtest "nom"` | ouvre un périphérique vidéo et liste ses modes |
+| `screentest 3` | essaie la capture d'écran comme FluxOMT et affiche la réponse de Windows pour chaque carte graphique (`--pref-test` : avec le réglage « économie d'énergie ») |
 | `clapreplay serie.txt` | rejoue une mesure par claps enregistrée (`FLUXOMT_SYNC_LOG=fichier` dans FluxOMT) dans les détecteurs |
 | `motion 15` | fenêtre animée pour charger la capture |
 

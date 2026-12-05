@@ -43,6 +43,11 @@ constexpr UINT kMsgStart = WM_APP + 2;             // a second launch with --sta
 constexpr UINT kMsgDevicesChanged = WM_APP + 3;    // the device lists were refreshed in the background
 constexpr UINT kMsgTray = WM_APP + 4;              // notification-area icon events
 constexpr UINT kMsgUpdate = WM_APP + 5;            // the check for a newer version finished
+
+// Set before the window closes when FluxOMT must start again (the graphics card it runs on changed):
+// the arguments of the new instance, launched once this one has let go of everything.
+static std::wstring g_restartArgs;
+static bool g_restart = false;
 constexpr UINT kMsgPreviewClosed = WM_APP + 6;     // the preview window was closed
 enum : UINT { kTrayOpen = 1, kTrayStream, kTrayQuit, kTrayMultiviewer };
 const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -447,6 +452,30 @@ std::vector<NetAdapter> EnumerateAdapters() {
 // The interface chosen in Options ("" = all), handed to libomt: senders made afterwards accept
 // connections and announce themselves only through it.
 std::wstring ChosenAdapter() { return IniGet(L"network", L"interface", L""); }
+// A laptop with two graphics cards may run FluxOMT on the one that does not drive the screen,
+// and Windows then refuses to capture it. Checked in a separate process before this one uses
+// graphics (Windows reads its per-program setting only then), once per screen and per place
+// FluxOMT runs from: the setting it may put right counts for this very launch.
+void CheckGraphicsCardOnce() {
+    const std::wstring source = IniGet(L"video", L"source", L"");
+    if (source.rfind(L"screen|", 0) != 0) return;
+    const std::wstring display = source.substr(7);
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
+    const std::wstring done = std::wstring(exe) + L"|" + display + L"|" + DisplayCardName(display);
+    if (IniGet(L"app", L"graphicsChecked", L"") == done) return;
+    std::wstring command = L"\"" + std::wstring(exe) + L"\" --gpu-check " + display;
+    STARTUPINFOW si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return;
+    DWORD code = 1;
+    if (WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    else TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (code == 0 || code == 2) IniSet(L"app", L"graphicsChecked", done);
+}
+
 void ApplyAdapter() { omt_settings_set_string("NetworkInterface", Utf8(ChosenAdapter()).c_str()); }
 
 // Small eye beside "Source": opens or closes the preview. Lit while the preview is open.
@@ -743,6 +772,8 @@ protected:
         else if (id == kStatsTimer) {
             if (startPending_ && ui::ModalDepth() == 0) { startPending_ = false; startStream(); }
             if (updatePending_) offerUpdate();
+            if (video_.CaptureError() == L"cross-gpu") crossGpuSeen_ = true;
+            fixGraphicsCard();
             updateStats();
         }
         else if (id == kSaveTimer) { KillTimer(hwnd(), kSaveTimer); saveSettings(); }
@@ -1010,7 +1041,7 @@ private:
 
         defaultAction = [this] { if (!live_) startStream(); };
         canClose = [this] {
-            if (!live_) return true;
+            if (!live_ || g_restart) return true;
             return ui::Alert(this, L"Le flux est en direct", L"Quitter arrête la diffusion pour tous les récepteurs.",
                              { L"Annuler", L"Arrêter et quitter" }, 1) == 1;
         };
@@ -1657,12 +1688,33 @@ private:
         if (status_->head + status_->tail != before) status_->repaint();
     }
 
+    // A laptop with two graphics cards refuses to capture its screen through the one that does
+    // not drive it. Windows' setting for FluxOMT is put on the right one, and FluxOMT starts again
+    // (the setting only counts from the start), live again if it was. Once only: if the setting
+    // was already right, the problem is told instead.
+    void fixGraphicsCard() {
+        // seen during a measurement: done once its window is closed, the stream it started stopped
+        if (!crossGpuSeen_ || g_restart || ui::ModalDepth() > 0) return;
+        crossGpuSeen_ = false;
+        if (sourceIsCamera() || !FixGpuPreference(sourceValue())) return;
+        const std::wstring card = DisplayCardName(sourceValue());
+        ui::Alert(this, L"FluxOMT va redémarrer",
+                  L"Cet écran est affiché par la carte graphique « " + (card.empty() ? std::wstring(L"de l'écran") : card) +
+                  L" », et Windows refuse qu'une autre carte le capture. FluxOMT redémarre pour l'utiliser" +
+                  (live_ ? L", puis reprend la diffusion." : L"."), { L"Redémarrer" });
+        g_restart = true;
+        g_restartArgs = std::wstring(live_ ? L" --start" : L"") + (showInCapture_ ? L" --show-in-capture" : L"");
+        if (live_) stopStream();
+        close();
+    }
+
     // Why the source delivers no picture, in words; empty when it does.
     std::wstring captureProblem() const {
         const std::wstring error = video_.CaptureError();
         if (error.empty()) return {};
         return error == L"display" ? L"écran introuvable"
             : error == L"gpu" ? L"carte graphique indisponible"
+            : error == L"cross-gpu" ? L"capture refusée : FluxOMT tourne sur une carte graphique qui n'affiche pas cet écran"
             : error == L"format" ? L"taille d'image non prise en charge par le codec"
             : error == L"silent" ? L"la source n'envoie plus d'images"
             : (error.find(L"800705AA") != std::wstring::npos || error.find(L"80070005") != std::wstring::npos)
@@ -1892,6 +1944,7 @@ private:
     // ---------------------------------------------------------------- data
 
     bool startRequested_ = false, showInCapture_ = false;
+    bool crossGpuSeen_ = false;             // the capture was refused for the graphics card (fixGraphicsCard)
     bool offerPending_ = false, startPending_ = false;
     bool metersShown_ = true;
     Updater updater_;
@@ -2175,8 +2228,12 @@ struct MainView::SyncDialog : ui::View {
             // no picture comes out of the source: say so instead of waiting for ever
             const std::wstring why = m->captureProblem();
             if (since >= 10.0 || (since >= 4.0 && !why.empty())) {
-                text->markup = L"Mesure impossible : la source n'envoie aucune image" + (why.empty() ? std::wstring() : L" (" + why + L")") +
-                               L". Vérifiez la source choisie dans la fenêtre principale.";
+                if (m->video_.CaptureError() == L"cross-gpu")
+                    text->markup = L"Mesure impossible pour l'instant : Windows refuse que cette carte graphique capture l'écran. "
+                                   L"Fermez cette fenêtre : FluxOMT redémarre sur la bonne carte, puis recommencez la mesure.";
+                else
+                    text->markup = L"Mesure impossible : la source n'envoie aucune image" + (why.empty() ? std::wstring() : L" (" + why + L")") +
+                                   L". Vérifiez la source choisie dans la fenêtre principale.";
                 stop();
                 refresh();
             }
@@ -2485,6 +2542,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     const std::wstring cmd = GetCommandLineW();
     if (cmd.find(L"--install-obs-plugin") != std::wstring::npos) return InstallObsPluginElevatedMain();
+    // CheckGraphicsCardOnce's helper process: before the single-instance check, which it is not
+    if (cmd.find(L"--gpu-check") != std::wstring::npos) {
+        const size_t at = cmd.find(L"--gpu-check") + 12;
+        return CheckScreenCapture(at < cmd.size() ? cmd.substr(at) : std::wstring());
+    }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (cmd.find(L"--list-sources") != std::wstring::npos) {
         // the ids usable as video/source in settings.ini
@@ -2510,6 +2572,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
         const DWORD waited = WaitForSingleObject(single, 6000);
         if (waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED) return 0;
     }
+    CheckGraphicsCardOnce();
     if (!LoadOmtLibraries()) {
         MessageBoxW(nullptr, L"libomt.dll et libvmx.dll doivent se trouver à côté de FluxOMT.exe.", L"FluxOMT", MB_ICONERROR);
         return 1;
@@ -2531,6 +2594,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
     }
     omt_shutdown();
     if (single) CloseHandle(single);
+    if (g_restart) {
+        // the new instance reads Windows' graphics setting afresh (see MainView::fixGraphicsCard)
+        wchar_t exe[MAX_PATH];
+        if (GetModuleFileNameW(nullptr, exe, MAX_PATH)) {
+            std::wstring command = L"\"" + std::wstring(exe) + L"\"" + g_restartArgs;
+            STARTUPINFOW si{ sizeof(si) };
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+    }
     CoUninitialize();
     return code;
 }

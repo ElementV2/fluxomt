@@ -17,7 +17,7 @@
 
 #include <objbase.h>
 #include <d3d11.h>
-#include <dxgi1_5.h>
+#include <dxgi1_6.h>
 #include <avrt.h>
 #include <algorithm>
 #include <cmath>
@@ -470,18 +470,26 @@ struct VideoEngine::Impl {
 
     bool CreateDup() {
         dup.Reset();
-        HRESULT hr = E_FAIL;
+        HRESULT hr = E_FAIL, h1 = E_FAIL;
         ComPtr<IDXGIOutput5> o5;
         if (SUCCEEDED(output.As(&o5))) {
             // Asking for BGRA8 only makes Windows hand us an SDR image even on an HDR desktop.
             const DXGI_FORMAT formats[] = { DXGI_FORMAT_B8G8R8A8_UNORM };
-            hr = o5->DuplicateOutput1(dev.Get(), 0, ARRAYSIZE(formats), formats, &dup);
+            hr = h1 = o5->DuplicateOutput1(dev.Get(), 0, ARRAYSIZE(formats), formats, &dup);
         }
         if (FAILED(hr)) {
             ComPtr<IDXGIOutput1> o1;
             if (SUCCEEDED(output.As(&o1))) hr = o1->DuplicateOutput(dev.Get(), &dup);
         }
-        if (FAILED(hr)) { dup.Reset(); dupFailures++; return false; }
+        if (FAILED(hr)) {
+            dup.Reset();
+            dupFailures++;
+            // refused on this card for good (not the lock screen): a laptop running us on the card
+            // that does not drive the screen
+            if (hr == DXGI_ERROR_UNSUPPORTED && (h1 == DXGI_ERROR_UNSUPPORTED || h1 == E_FAIL) && dupFailures >= 2) SetError(L"cross-gpu");
+            return false;
+        }
+        if (CaptureErrorIs(L"cross-gpu")) SetError(L"");
         DXGI_OUTDUPL_DESC dd{};
         dup->GetDesc(&dd);
         rotation = dd.Rotation;
@@ -1283,6 +1291,83 @@ bool VideoEngine::Thumbnail(std::vector<uint8_t>& bgra, int& w, int& h) {
     w = d_->thumbW; h = d_->thumbH;
     d_->thumbFresh = false;
     return true;
+}
+
+std::wstring DisplayCardName(const std::wstring& displayName) {
+    DISPLAY_DEVICEW dd{ sizeof(dd) };
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); i++, dd = DISPLAY_DEVICEW{ sizeof(dd) })
+        if (displayName == dd.DeviceName) return dd.DeviceString;
+    return {};
+}
+
+int CheckScreenCapture(const std::wstring& displayName) {
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return 1;
+    ComPtr<IDXGIAdapter1> a;
+    for (UINT ai = 0; factory->EnumAdapters1(ai, &a) != DXGI_ERROR_NOT_FOUND; ai++, a.Reset()) {
+        ComPtr<IDXGIOutput> o;
+        for (UINT oi = 0; a->EnumOutputs(oi, &o) != DXGI_ERROR_NOT_FOUND; oi++, o.Reset()) {
+            DXGI_OUTPUT_DESC desc{};
+            if (FAILED(o->GetDesc(&desc)) || !desc.AttachedToDesktop || displayName != desc.DeviceName) continue;
+            ComPtr<ID3D11Device> dev;
+            if (FAILED(D3D11CreateDevice(a.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, nullptr))) return 1;
+            ComPtr<IDXGIOutputDuplication> dup;
+            HRESULT hr = E_FAIL;
+            ComPtr<IDXGIOutput5> o5;
+            if (SUCCEEDED(o.As(&o5))) {
+                const DXGI_FORMAT formats[] = { DXGI_FORMAT_B8G8R8A8_UNORM };
+                hr = o5->DuplicateOutput1(dev.Get(), 0, ARRAYSIZE(formats), formats, &dup);
+            }
+            if (FAILED(hr)) {
+                ComPtr<IDXGIOutput1> o1;
+                if (SUCCEEDED(o.As(&o1))) hr = o1->DuplicateOutput(dev.Get(), &dup);
+            }
+            if (SUCCEEDED(hr)) return 0;
+            if (hr == DXGI_ERROR_UNSUPPORTED) return FixGpuPreference(displayName) ? 2 : 1;
+            return 1;           // the lock screen, a UAC prompt: nothing to conclude
+        }
+    }
+    return 1;
+}
+
+bool FixGpuPreference(const std::wstring& displayName) {
+    // the card that drives the screen, as Windows names it
+    const std::wstring card = DisplayCardName(displayName);
+    if (card.empty()) return false;
+    // which of Windows' two choices is that card (these answers do not depend on the setting)
+    ComPtr<IDXGIFactory1> f1;
+    ComPtr<IDXGIFactory6> f6;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f1))) || FAILED(f1.As(&f6))) return false;
+    int pref = 0;
+    for (int p : { 1, 2 }) {        // DXGI_GPU_PREFERENCE_MINIMUM_POWER, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE
+        ComPtr<IDXGIAdapter1> a;
+        DXGI_ADAPTER_DESC1 ad{};
+        if (SUCCEEDED(f6->EnumAdapterByGpuPreference(0, (DXGI_GPU_PREFERENCE)p, IID_PPV_ARGS(&a))) && SUCCEEDED(a->GetDesc1(&ad)) &&
+            card == ad.Description) { pref = p; break; }
+    }
+    if (!pref) return false;
+    // Windows' setting for this program: "GpuPreference=n;" among other "name=value;" pairs
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return false;
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences", 0, nullptr, 0,
+                        KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    wchar_t old[512] = {};
+    DWORD size = sizeof(old) - sizeof(wchar_t), type = 0;
+    std::wstring before;
+    if (RegQueryValueExW(key, exe, nullptr, &type, (BYTE*)old, &size) == ERROR_SUCCESS && type == REG_SZ) before = old;
+    std::wstring after = L"GpuPreference=" + std::to_wstring(pref) + L";";
+    for (size_t at = 0; at < before.size();) {
+        size_t end = before.find(L';', at);
+        if (end == std::wstring::npos) end = before.size();
+        const std::wstring pair = before.substr(at, end - at);
+        if (!pair.empty() && pair.rfind(L"GpuPreference=", 0) != 0) after += pair + L";";
+        at = end + 1;
+    }
+    const bool changed = after != before;
+    if (changed) RegSetValueExW(key, exe, 0, REG_SZ, (const BYTE*)after.c_str(), (DWORD)((after.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    return changed;
 }
 
 std::wstring VideoEngine::CaptureError() const {

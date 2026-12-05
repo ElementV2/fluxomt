@@ -42,6 +42,19 @@ struct DisplayInfo {
 std::vector<DisplayInfo> EnumerateDisplays();
 std::wstring MonitorFriendlyName(const wchar_t* gdiName);   // empty if unknown
 
+// On a laptop with two graphics cards, Windows can run a program on the one that does not drive
+// the screen (the NVIDIA one, the screen being wired to the Intel one): it then refuses to capture
+// that screen. Windows' own per-program setting (Settings > Display > Graphics) decides, read once
+// when the program first uses graphics. This sets it for FluxOMT to the card that drives
+// `displayName`, keeping anything else in the setting. True when it changed: FluxOMT must restart.
+bool FixGpuPreference(const std::wstring& displayName);
+// The same check before anything else: run in a separate process (FluxOMT --gpu-check) at
+// start-up, so that the setting it may write counts for the main one, which has not used graphics
+// yet. 0: the screen can be captured; 2: it could not, and the setting was put right; 1: anything else.
+int CheckScreenCapture(const std::wstring& displayName);
+// The name Windows gives the graphics card that drives `displayName` (empty when unknown).
+std::wstring DisplayCardName(const std::wstring& displayName);
+
 class VideoEngine {
 public:
     VideoEngine();
@@ -50,8 +63,10 @@ public:
     bool Start(void* sender, const VideoConfig& cfg, int64_t originQpc, std::wstring& error);
     void Stop();
     // Empty while the source delivers. Otherwise: "display" (screen not found), "gpu" (graphics
-    // device unavailable), "format" (size not supported by the codec), "silent" (the device
-    // stopped sending) or the failing step of the device open, with its error code.
+    // device unavailable), "cross-gpu" (Windows refuses to capture a screen through a graphics
+    // card that does not drive it: a laptop with two cards, see FixGpuPreference), "format" (size
+    // not supported by the codec), "silent" (the device stopped sending) or the failing step of
+    // the device open, with its error code.
     std::wstring CaptureError() const;
     // Delays the picture (and its timestamps) by `ms`, to line it up with a sound that reaches the
     // stream later (Bluetooth or processed microphone). Can change while live.
