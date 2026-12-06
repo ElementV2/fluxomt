@@ -79,7 +79,8 @@ struct ShaderParams {
     float cursorRect[4];
     int   taps;
     int   linearInput;      // the desktop arrived as linear scRGB (HDR desktop, old duplication API)
-    float pad[2];
+    float pipLod;           // the level of the camera's mip chain to read (0: its picture is at its size)
+    float pad;
     float pipRect[4];       // the camera laid over the picture: x0, y0, x1, y1 in output pixels (empty: none)
 };
 static_assert(sizeof(ShaderParams) == 96, "constant buffer layout");
@@ -250,6 +251,8 @@ struct VideoEngine::Impl {
     ComPtr<ID3D11Texture2D>          pipTex;
     ComPtr<ID3D11ShaderResourceView> pipSrv;
     int      pipW = 0, pipH = 0;
+    bool     pipMips = false;            // pipTex is the camera's own picture with its mip chain
+    float    pipLod = 0;                 // the level of it matching the camera's size in the output
     uint64_t pipSeq = 0;
     RECT     pipRect{};                 // where it is drawn in the output (empty: not drawn)
     std::vector<uint8_t> pipFrame, pipScaled, pipBgra;
@@ -370,7 +373,7 @@ struct VideoEngine::Impl {
         rt.Reset(); rtv.Reset();
         desk.Reset(); deskSrv.Reset();
         curColor.Reset(); curXor.Reset();
-        pipTex.Reset(); pipSrv.Reset(); pipW = pipH = 0; pipSeq = 0; pipRect = {};
+        pipTex.Reset(); pipSrv.Reset(); pipW = pipH = 0; pipMips = false; pipLod = 0; pipSeq = 0; pipRect = {};
         blankSrv.Reset(); raster.Reset(); sampler.Reset(); cb.Reset(); ps.Reset(); vs.Reset();
         dup.Reset(); output.Reset();
         if (ctx) { ctx->ClearState(); ctx->Flush(); }
@@ -668,9 +671,11 @@ struct VideoEngine::Impl {
         return true;
     }
 
-    // The camera laid over the screen: its newest picture, resized on the CPU to its size in the
-    // output and converted to BGRX, goes into a small texture the conversion pass reads. True
-    // when what is drawn changed (a new camera picture, or the camera moved).
+    // The camera laid over the screen: its newest picture goes into a texture the conversion pass
+    // reads. A BGRX picture (most webcams, their MJPEG decoded) goes as it is, with its mip chain
+    // made on the GPU: the pass reads the level matching the camera's size in the output, a 2:1
+    // box average per level as the CPU scaler does, at no CPU cost. Other formats are resized and
+    // converted on the CPU first. True when what is drawn changed (a new picture, or it moved).
     bool UpdatePip() {
         OverlayCamera* o = cfg.overlay.get();
         if (!o || outW <= 0 || outH <= 0 || o->Device().empty()) {
@@ -689,7 +694,17 @@ struct VideoEngine::Impl {
             pipRect = r;
             return true;
         }
-        {
+        if (f.fmt == PixFmt::BGRX && f.width >= w && f.height >= h) {
+            // as it is: the GPU makes the smaller levels
+            if (!pipTex || !pipMips || pipW != f.width || pipH != f.height) {
+                if (!MakePipTexture(f.width, f.height, true)) return false;
+            }
+            ctx->UpdateSubresource(pipTex.Get(), 0, nullptr, pipFrame.data(), (UINT)f.stride, 0);
+            ctx->GenerateMips(pipSrv.Get());
+            // the level just larger than the size in the output (the sampler takes the nearest level):
+            // the remaining reduction, under 2:1, is a bilinear read
+            pipLod = std::floor(std::max(0.0f, std::log2(std::max((float)f.width / w, (float)f.height / h))));
+        } else {
             int stride = 0;
             PixFmt fmt;
             if (!ScaleFrame(pipFrame.data(), f.width, f.height, f.stride, f.fmt, w, h, pipScaled, stride, fmt)) return false;
@@ -697,23 +712,31 @@ struct VideoEngine::Impl {
             int tw = 0, th = 0;
             MakeThumbnail(pipScaled.data(), w, h, stride, fmt, cs, w, h, w, h, pipBgra, tw, th);
             if (tw != w || th != h) return false;
-            if (!pipTex || pipW != w || pipH != h) {
-                pipTex.Reset(); pipSrv.Reset();
-                D3D11_TEXTURE2D_DESC td{};
-                td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
-                td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                td.SampleDesc.Count = 1;
-                td.Usage = D3D11_USAGE_DEFAULT;
-                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                if (FAILED(dev->CreateTexture2D(&td, nullptr, &pipTex)) || FAILED(dev->CreateShaderResourceView(pipTex.Get(), nullptr, &pipSrv))) {
-                    pipTex.Reset(); pipSrv.Reset();
-                    return false;
-                }
-                pipW = w; pipH = h;
+            if (!pipTex || pipMips || pipW != w || pipH != h) {
+                if (!MakePipTexture(w, h, false)) return false;
             }
             ctx->UpdateSubresource(pipTex.Get(), 0, nullptr, pipBgra.data(), (UINT)w * 4, 0);
+            pipLod = 0;
         }
         pipRect = r;
+        return true;
+    }
+
+    // The overlay camera's texture: w x h, with a full mip chain the GPU fills (`mips`) or a single level.
+    bool MakePipTexture(int w, int h, bool mips) {
+        pipTex.Reset(); pipSrv.Reset();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w; td.Height = h; td.MipLevels = mips ? 0 : 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | (mips ? D3D11_BIND_RENDER_TARGET : 0);
+        td.MiscFlags = mips ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &pipTex)) || FAILED(dev->CreateShaderResourceView(pipTex.Get(), nullptr, &pipSrv))) {
+            pipTex.Reset(); pipSrv.Reset();
+            return false;
+        }
+        pipW = w; pipH = h; pipMips = mips;
         return true;
     }
 
@@ -758,6 +781,7 @@ struct VideoEngine::Impl {
         p.linearInput = texFmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1 : 0;
         const bool showPip = pipSrv && pipRect.right > pipRect.left;
         if (showPip) {
+            p.pipLod = pipLod;
             p.pipRect[0] = (float)pipRect.left;  p.pipRect[1] = (float)pipRect.top;
             p.pipRect[2] = (float)pipRect.right; p.pipRect[3] = (float)pipRect.bottom;
         }

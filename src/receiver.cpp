@@ -187,6 +187,7 @@ void Receiver::loop() {
             back->width = w; back->height = h; back->stride = row;
             back->seq = ++seq;
             back->ts = f->Timestamp;
+            size_t kept = 0;            // pictures the history holds after this one
             {
                 std::lock_guard<std::mutex> lock(mx_);
                 // listened to: the pictures of the last 200 ms are kept, to follow the sound (the
@@ -198,7 +199,8 @@ void Receiver::loop() {
                 } else if (!history_.empty()) {
                     history_.clear();
                 }
-                ready_ = std::move(back);
+                kept = history_.size();
+                ready_ = back;
                 info_.state = ReceiverInfo::Live;
                 info_.preview = isPreview;
                 info_.frameRate = f->FrameRateD > 0 ? (float)f->FrameRateN / f->FrameRateD : 0.0f;
@@ -206,6 +208,13 @@ void Receiver::loop() {
                 if (!isPreview) { info_.sourceWidth = w; info_.sourceHeight = h; fullKnown = true; }
                 else if (!fullKnown || info_.sourceWidth / 8 != w) { info_.sourceWidth = w * 8; info_.sourceHeight = h * 8; fullKnown = false; }
             }
+            // Buffers nobody needs any more (the history of a source no longer listened to: 12
+            // full-quality pictures, 100 MB in 1080p) go back, one per picture: beyond what the
+            // history holds, the newest picture and a few the renderer may still be reading.
+            if (pool.size() > kept + 4)
+                for (auto it = pool.begin(); it != pool.end(); ++it)
+                    if (it->use_count() == 1 && *it != back) { pool.erase(it); break; }
+            back.reset();
             lastVideo = t;
             framesInWindow++;
             changed = true;

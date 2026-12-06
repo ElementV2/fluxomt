@@ -58,7 +58,8 @@ int main(int argc, char** argv) {
     const bool preview = GetEnvironmentVariableA("OMTPROBE_PREVIEW", pv, sizeof(pv)) > 0 && pv[0] == '1';
     if (preview) printf("preview mode requested\n");
     omt_receive_t* rx = omt_receive_create(address.c_str(), (OMTFrameType)(OMTFrameType_Video | OMTFrameType_Audio),
-                                           OMTPreferredVideoFormat_BGRA, preview ? OMTReceiveFlags_Preview : OMTReceiveFlags_None);
+                                           getenv("OMTPROBE_UYVY") ? OMTPreferredVideoFormat_UYVY : OMTPreferredVideoFormat_BGRA,
+                                           preview ? OMTReceiveFlags_Preview : OMTReceiveFlags_None);
     if (!rx) { printf("omt_receive_create failed\n"); return 3; }
 
     const int64_t freq = Freq();

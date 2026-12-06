@@ -12,14 +12,15 @@ cbuffer Params : register(b0)
     float4 cursorRect;  // x, y, w, h in desktop pixels; w == 0 hides the pointer
     int    taps;        // supersampling taps per axis when downscaling (1..4)
     int    linearInput; // 1: the desktop is linear scRGB (HDR) and must be encoded to sRGB first
-    float2 pad;
+    float  pipLod;      // the level of the camera's mip chain matching its size in the output (0: same size)
+    float  pad;
     float4 pipRect;     // a camera laid over the picture: x0, y0, x1, y1 in output pixels (empty: none)
 };
 
 Texture2D<float4> desk     : register(t0);
 Texture2D<float4> curColor : register(t1);   // rgb + straight alpha
 Texture2D<float4> curXor   : register(t2);   // rgb to XOR with the screen (I-beam, inverted pointers)
-Texture2D<float4> pip      : register(t3);   // the camera, at its size in the output
+Texture2D<float4> pip      : register(t3);   // the camera: its own picture with its mip chain, or already at its size
 SamplerState      smp      : register(s0);
 
 float4 VS(uint id : SV_VertexID) : SV_Position
@@ -73,7 +74,7 @@ float3 Fetch(float2 p)
 float3 Pixel(float2 p)
 {
     if (p.x >= pipRect.x && p.x < pipRect.z && p.y >= pipRect.y && p.y < pipRect.w)
-        return pip.SampleLevel(smp, (p - pipRect.xy) / (pipRect.zw - pipRect.xy), 0).rgb;
+        return pip.SampleLevel(smp, (p - pipRect.xy) / (pipRect.zw - pipRect.xy), pipLod).rgb;
     return Fetch(p);
 }
 
