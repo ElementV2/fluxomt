@@ -50,8 +50,9 @@ private:
 
 // Tells the user about `info` and, on request, downloads and starts the installer. Returns true
 // when the installer was started: the application must then close at once. `relaunch` is the
-// executable (name only) the installer starts again afterwards.
-bool OfferUpdate(ui::View* owner, const UpdateInfo& info, const wchar_t* relaunch);
+// executable (name only) the installer starts again afterwards. `note`, when given, is added to
+// the text (what installing now would interrupt).
+bool OfferUpdate(ui::View* owner, const UpdateInfo& info, const wchar_t* relaunch, const std::wstring& note = L"");
 
 // -1, 0, 1: a < b, a == b, a > b ("1.10.0" is newer than "1.9.3"; a leading "v" is ignored).
 int CompareVersions(const std::wstring& a, const std::wstring& b);

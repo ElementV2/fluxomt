@@ -120,6 +120,10 @@ Une fois par jour au plus, FluxOMT et le Multiviewer demandent à GitHub la dern
 est proposée, jamais pendant un direct ni en plein écran ; **Installer** la télécharge, vérifie son empreinte SHA-256,
 l'installe et relance l'application. Rien d'autre n'est envoyé. Désactivable dans **Options…**.
 
+Trouvée pendant un direct, elle n'apparaît pas à l'arrêt du flux : la ligne d'état l'indique (« FluxOMT x.y.z
+disponible dans Options ») et **Options…** propose **Installer…**. **Rechercher maintenant** répond dans la fenêtre
+Options elle-même, direct ou non.
+
 ## Performances
 
 Mesures sur un PC à 32 threads, Windows 11.

@@ -1058,7 +1058,7 @@ private:
 
         defaultAction = [this] { if (!live_) startStream(); };
         canClose = [this] {
-            if (!live_ || g_restart) return true;
+            if (!live_ || g_restart || installing_) return true;      // installing: the offer already said it stops the stream
             return ui::Alert(this, L"Le flux est en direct", L"Quitter arrête la diffusion pour tous les récepteurs.",
                              { L"Annuler", L"Arrêter et quitter" }, 1) == 1;
         };
@@ -1455,13 +1455,19 @@ private:
 
     // ---- updates
 
+    // A check the user asked for is answered at once, live or not: in the Options window when it
+    // is still open, by an alert otherwise. An automatic one never interrupts: found while live,
+    // the newer version is only said in the status line and in Options, never popped up later
+    // (at the end of the stream, nobody would know where it came from).
     void updateChecked(UpdateResult result, bool manual) {
-        if (result == UpdateResult::Available) {
-            const UpdateInfo info = updater_.info();
-            // a version the user chose to ignore is only mentioned when they ask
-            if (!manual && info.version == Updater::Skipped()) return;
-            updatePending_ = true;
-            offerUpdate();
+        const bool available = result == UpdateResult::Available;
+        // a version the user chose to ignore is only mentioned when they ask
+        if (available && !manual && updater_.info().version == Updater::Skipped()) return;
+        if (available) { updateKnown_ = true; updateStatus(); }
+        if (optionsCheck_) { optionsCheck_(result, manual); return; }
+        if (available) {
+            if (manual) offerUpdateNow(this);
+            else { updatePending_ = true; offerUpdate(); }
         } else if (manual) {
             if (result == UpdateResult::UpToDate)
                 ui::Alert(this, L"FluxOMT est à jour", L"Vous utilisez la version " FLUXOMT_VERSION_W L", la plus récente.", { L"OK" });
@@ -1469,11 +1475,23 @@ private:
                 ui::Alert(this, L"La recherche de mise à jour a échoué", L"Vérifiez la connexion à Internet, puis réessayez.", { L"OK" });
         }
     }
-    // Shown when it disturbs nothing: not on air, not over another dialog, not behind a hidden window.
+    // An automatic find, shown when it disturbs nothing: not over another dialog, not behind a
+    // hidden window. Live, it is not shown at all (see updateChecked).
     void offerUpdate() {
-        if (!updatePending_ || live_ || ui::ModalDepth() > 0 || !IsWindowVisible(hwnd()) || minimized()) return;
+        if (!updatePending_) return;
+        if (live_) { updatePending_ = false; return; }
+        if (ui::ModalDepth() > 0 || !IsWindowVisible(hwnd()) || minimized()) return;
         updatePending_ = false;
-        if (OfferUpdate(this, updater_.info(), L"FluxOMT.exe")) close();     // the installer is running: make way
+        offerUpdateNow(this);
+    }
+    // The offer itself. True when the installer was started: FluxOMT is then closing.
+    bool offerUpdateNow(ui::View* owner) {
+        const UpdateInfo info = updater_.info();
+        const bool started = OfferUpdate(owner, info, L"FluxOMT.exe",
+                                         live_ ? L"Installer maintenant arrête le flux en cours, le temps de la mise à jour." : L"");
+        if (!started && Updater::Skipped() == info.version) { updateKnown_ = false; updateStatus(); }
+        if (started) { installing_ = true; close(); }      // the installer is running: make way
+        return started;
     }
 
     void showOptions() {
@@ -1525,14 +1543,53 @@ private:
         autoCheck->accName = autoText;
         autoCheck->set(Updater::AutomaticCheck());
         autoCheck->toggled = [](bool on) { Updater::SetAutomaticCheck(on); };
-        dlg.label(L"Version " FLUXOMT_VERSION_W, { margin + 14, y + rowH, 200, rowH }, Font{ 13.0f, Weight::Regular, true }, true);
+        // The check is answered in this row, without closing the window: "searching", then "up to
+        // date", "failed" or the newer version (offered at once, and installable from here).
+        ui::Label* version = dlg.label(L"", { margin + 14, y + rowH, 200, rowH }, Font{ 13.0f, Weight::Regular, true }, true);
+        version->accName = L"Mise à jour";
         auto* checkNow = dlg.add(new ui::Button);
-        checkNow->text = L"Rechercher maintenant";
-        checkNow->accName = checkNow->text;
-        const float checkW = checkNow->naturalWidth();
-        checkNow->r = { margin + panelW - 10 - checkW, y + rowH + 8, checkW, 24 };
-        checkNow->enabled = !updater_.busy();
-        checkNow->clicked = [&dlg] { dlg.endModal(1); };       // the answer comes on the main window
+        const float rowY = y + rowH;
+        auto showRow = [&, version, checkNow, rowY](const std::wstring& state, const wchar_t* button, bool enabled) {
+            version->text = state;
+            checkNow->text = button;
+            checkNow->accName = button;
+            checkNow->enabled = enabled;
+            const float w = checkNow->naturalWidth();
+            checkNow->r = { margin + panelW - 10 - w, rowY + 8, w, 24 };
+            version->r.w = checkNow->r.x - 10 - version->r.x;
+            dlg.repaint();
+        };
+        auto showKnown = [&, showRow] {
+            showRow(L"FluxOMT " + updater_.info().version + L" est disponible", L"Installer…", true);
+        };
+        auto showIdle = [&, showRow] {
+            if (updateKnown_) showKnown();
+            else if (updater_.busy()) showRow(L"Version " FLUXOMT_VERSION_W L" · recherche…", L"Rechercher maintenant", false);
+            else showRow(L"Version " FLUXOMT_VERSION_W, L"Rechercher maintenant", true);
+        };
+        checkNow->clicked = [&, showRow] {
+            if (updateKnown_) {
+                if (offerUpdateNow(&dlg)) dlg.endModal(0);      // the installer runs: FluxOMT closes
+                else showIdle();                                // later, or this version skipped
+                return;
+            }
+            showRow(L"Version " FLUXOMT_VERSION_W L" · recherche…", L"Rechercher maintenant", false);
+            updater_.check(hwnd(), kMsgUpdate, true);
+        };
+        optionsCheck_ = [&, showRow](UpdateResult result, bool manual) {
+            if (result == UpdateResult::Available) {
+                showKnown();
+                if (manual && offerUpdateNow(&dlg)) { dlg.endModal(0); return; }
+                showIdle();
+            } else if (!manual) {
+                showIdle();
+            } else if (result == UpdateResult::UpToDate) {
+                showRow(L"Version " FLUXOMT_VERSION_W L" · à jour", L"Rechercher maintenant", true);
+            } else {
+                showRow(L"Recherche impossible : vérifiez la connexion", L"Réessayer", true);
+            }
+        };
+        showIdle();
         y += rowH * 2 + 14;
 
         // network card
@@ -1575,7 +1632,8 @@ private:
         dlg.defaultAction = done->clicked;
         dlg.resize(width, y + 28 + 18);
         dlg.setFocus(done, false);
-        if (dlg.runModal() == 1) updater_.check(hwnd(), kMsgUpdate, true);
+        dlg.runModal();
+        optionsCheck_ = nullptr;        // a check still running answers by an alert from now on
     }
 
     // ---- multiviewer
@@ -1690,8 +1748,9 @@ private:
         status_->live = live_;
         status_->warning = false;
         if (!live_) {
-            status_->head = L"Hors ligne";
-            status_->tail.clear();
+            // a newer version found without interrupting anyone: said here, installed from Options
+            status_->head = updateKnown_ ? L"Hors ligne · " : L"Hors ligne";
+            status_->tail = updateKnown_ ? L"FluxOMT " + updater_.info().version + L" disponible dans Options" : L"";
         } else {
             const int64_t sec = (QpcNow() - liveSince_) / QpcFreq();
             wchar_t buf[64];
@@ -1965,7 +2024,10 @@ private:
     bool offerPending_ = false, startPending_ = false;
     bool metersShown_ = true;
     Updater updater_;
-    bool updatePending_ = false;
+    bool updatePending_ = false;    // an automatic find, to offer at the next quiet moment
+    bool updateKnown_ = false;      // a newer version is known (and not skipped): said in the status line and Options
+    bool installing_ = false;       // the installer was started: closing, without asking
+    std::function<void(UpdateResult, bool)> optionsCheck_;     // set while Options is open: the answer goes there
     bool trayMinimize_ = IniInt(L"app", L"trayMinimize", 1) != 0;
     const UINT taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     ui::Button* options_ = nullptr;

@@ -427,11 +427,12 @@ bool Updater::DueForAutomaticCheck() {
 std::wstring Updater::Skipped() { return PrefGet(L"skip", L""); }
 void Updater::Skip(const std::wstring& version) { PrefSet(L"skip", version); }
 
-bool OfferUpdate(ui::View* owner, const UpdateInfo& info, const wchar_t* relaunch) {
+bool OfferUpdate(ui::View* owner, const UpdateInfo& info, const wchar_t* relaunch, const std::wstring& note) {
     const bool installable = InstalledBySetup() && !info.url.empty();
     std::wstring text = L"Vous utilisez la version " FLUXOMT_VERSION_W L".";
     if (!info.notes.empty()) text += L"\n\n" + info.notes;
     if (!installable) text += L"\n\nCette copie n'a pas été installée par l'installateur : la mise à jour se télécharge depuis la page de la version.";
+    else if (!note.empty()) text += L"\n\n" + note;
     bool skip = false;
     const int choice = ui::Alert(owner, L"FluxOMT " + info.version + L" est disponible", text,
                                  { L"Plus tard", installable ? L"Installer" : L"Ouvrir la page" }, 1,
