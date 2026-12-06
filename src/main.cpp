@@ -53,17 +53,19 @@ enum : UINT { kTrayOpen = 1, kTrayStream, kTrayQuit, kTrayMultiviewer };
 const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 // window geometry, in device-independent pixels
-// The height follows the audio strips in use (layoutAudio): kH is that of the usual case, two of
-// them switched off.
 // Long names (a screen, a camera, an audio device) are shortened with an ellipsis: the columns are
 // as narrow as their rows allow, the "Résolution | Images/s" row deciding the left one.
-constexpr float kW = 794.0f, kH = 510.0f;     // the Multiviewer's minimum size too (viewer.cpp)
 constexpr float kLeft = 16.0f, kLeftW = 356.0f, kRight = 388.0f, kRightW = 390.0f;
 constexpr float kHeaderY = 46.0f, kTop = 78.0f, kRow = 36.0f;
 constexpr float kStateTop = 334.0f, kCellH = 40.0f;           // "État du flux": three rows of two
-constexpr float kLeftBottom = kStateTop + 3 * kCellH;          // where the left column ends
+constexpr float kLeftBottom = kStateTop + 3 * kCellH;          // where both columns end
 constexpr float kStripOn = 73.0f, kStripOff = 36.0f;          // a strip in use, one switched off
-constexpr float kMixMinH = 44.0f, kSyncRowH = 46.0f;
+constexpr float kMixMinH = 38.0f, kSyncRowH = 46.0f;
+// The two columns always end together: the mix line takes what the strips leave, and with all
+// four in use it still has its minimum. The window never changes size.
+static_assert(kTop + 4 * kStripOn + kMixMinH + kSyncRowH <= kLeftBottom, "the audio column must fit the left one");
+constexpr float kBarY = kLeftBottom + 13.0f;                  // the bottom bar
+constexpr float kW = 794.0f, kH = kBarY + 28.0f + 14.0f;      // the Multiviewer's minimum size too (viewer.cpp)
 
 struct FpsOption { const wchar_t* label; int n, d; };
 const FpsOption kFps[] = {
@@ -901,7 +903,7 @@ private:
         name_ = add(new ui::TextField);
         name_->r = { rowRight - 170, kTop + 6, 170, 24 };
         name_->accName = rows[0];
-        name_->committed = [this] { saveSettings(); };
+        name_->committed = [this] { saveSettings(); updateStatus(); };
 
         eye_ = add(new EyeButton);
         eye_->r = { kLeft + 14 + ui::TextWidth(rows[1], Font{}) + 6, kTop + kRow + 6, 26, 24 };
@@ -944,6 +946,11 @@ private:
 
         // ---- stream state: a grid of six cells (three rows of two), the caption above the value
         label(L"État du flux", { kLeft + 6, kStateTop - 32, 200, 26 }, header);
+        // beside the title: a dot (red when live), the state, and what goes wrong
+        status_ = add(new Status);
+        status_->accName = L"État";
+        const float statusX = std::round(kLeft + 6 + ui::TextWidth(L"État du flux", header) + 12);
+        status_->r = { statusX, kStateTop - 32, kLeft + kLeftW - 6 - statusX, 26 };
         ui::Panel* state = panel({ kLeft, kStateTop, kLeftW, kCellH * 3 });
         const float cellW = std::floor(kLeftW / 2);
         state->rules.push_back({ kLeft + cellW, kStateTop, 1, kCellH * 3 });
@@ -1045,8 +1052,9 @@ private:
         multiviewer_->text = L"Multiviewer";
         multiviewer_->accName = L"Ouvrir FluxOMT Multiviewer";
         multiviewer_->clicked = [this] { openMultiviewer(); };
-        status_ = add(new Status);
-        status_->accName = L"État";
+        // bottom left, always: the stream's full name, as receivers list it
+        where_ = label(L"", { 0, 0, 10, 28 }, Font{ 13.0f, Weight::Regular, true }, true);
+        where_->accName = L"Nom du flux sur le réseau";
         layoutAudio();
 
         defaultAction = [this] { if (!live_) startStream(); };
@@ -1104,12 +1112,12 @@ private:
         syncHint_->visible = syncValue_ > 0 && (!measure_ || syncHint_->r.x >= measure_->r.right() + 8);
     }
 
-    // Places the audio strips, the mix and the picture's delay, then the bottom bar, and fits the
-    // window's height. A strip in use has its name line, then its meter and fader; one switched
-    // off only its name line (and its delay, when it has one). The mix line takes the room left so
-    // that the two columns end together; with more strips in use the window grows instead.
+    // Places the audio strips, the mix and the picture's delay, then the bottom bar. A strip in use
+    // has its name line, then its meter and fader; one switched off only its name line (and its
+    // delay, when it has one). The mix line takes the room left, so that the two columns always
+    // end together (see kMixMinH).
     void layoutAudio() {
-        if (!mixer_) return;
+        if (!mixer_ || !where_) return;
         const float stripRight = kRight + kRightW - 10.0f;
         const float levelX = kRight + 14, levelW = stripRight - 58 - 5 - DelayPill::kWidth - 11 - levelX;
         float y = kTop;
@@ -1135,7 +1143,7 @@ private:
             y += h;
             mixer_->separators.push_back(y);
         }
-        const float mixH = std::max(kMixMinH, kLeftBottom - y - kSyncRowH);
+        const float mixH = kLeftBottom - y - kSyncRowH;      // at least kMixMinH (static_assert above)
         mixLabel_->r = { kRight + 14, y, 120, mixH };
         const float mx = kRight + 14 + ui::TextWidth(mixLabel_->text, Font{}) + 10;
         masterMeter_->r = { mx, y + mixH / 2 - 5, stripRight - 58 - 10 - mx, 10 };
@@ -1149,16 +1157,14 @@ private:
         y += kSyncRowH;
         mixer_->r = { kRight, kTop, kRightW, y - kTop };
 
-        const float barY = std::max(kLeftBottom, y) + 13;
+        const float barY = kBarY;
         start_->r = { kW - 16 - 148, barY, 148, 28 };
         const float helpW = help_->naturalWidth(), optionsW = options_->naturalWidth(), mvW = multiviewer_->naturalWidth();
         help_->r = { start_->r.x - 10 - helpW, barY, helpW, 28 };
         options_->r = { help_->r.x - 10 - optionsW, barY, optionsW, 28 };
         multiviewer_->r = { options_->r.x - 10 - mvW, barY, mvW, 28 };
-        status_->r = { kLeft + 10, barY, multiviewer_->r.x - kLeft - 20, 28 };
+        where_->r = { kLeft + 6, barY, multiviewer_->r.x - kLeft - 18, 28 };
         layoutSync();
-        const float h = barY + 28 + 14;
-        if (std::fabs(h - height()) > 0.5f) resize(kW, h);
         repaint();
     }
     void readSyncValue() {
@@ -1795,25 +1801,37 @@ private:
         repaint();
     }
 
+    // The state beside "État du flux", and the stream's full name at the bottom left.
     void updateStatus() {
-        const std::wstring before = status_->head + status_->tail;
+        const std::wstring before = status_->head + status_->tail, whereBefore = where_->text;
         status_->live = live_;
         status_->warning = false;
         if (!live_) {
             // a newer version found without interrupting anyone: said here, installed from Options
             status_->head = updateKnown_ ? L"Hors ligne · " : L"Hors ligne";
-            status_->tail = updateKnown_ ? L"FluxOMT " + updater_.info().version + L" disponible dans Options" : L"";
+            status_->tail = updateKnown_ ? L"mise à jour " + updater_.info().version + L" dans Options" : L"";
         } else {
             const int64_t sec = (QpcNow() - liveSince_) / QpcFreq();
-            wchar_t buf[64];
-            swprintf_s(buf, L"En direct · %02lld:%02lld:%02lld · ", sec / 3600, (sec / 60) % 60, sec % 60);
-            status_->head = buf;
-            // when the source is not delivering, say why instead of repeating the source name
+            // when the source is not delivering, why
             const std::wstring why = captureProblem();
+            wchar_t buf[64];
+            swprintf_s(buf, L"En direct · %02lld:%02lld:%02lld%s", sec / 3600, (sec / 60) % 60, sec % 60, why.empty() ? L"" : L" · ");
+            status_->head = buf;
             status_->warning = !why.empty();
-            status_->tail = why.empty() ? address_ : why;
+            status_->tail = why;
         }
+        where_->text = live_ && !address_.empty() ? address_ : OfflineAddress(name_->text());
         if (status_->head + status_->tail != before) status_->repaint();
+        if (where_->text != whereBefore) where_->repaint();
+    }
+    // The name receivers will list the stream under, as libomt makes it: the computer's name in
+    // capitals, then the stream's name in brackets ("PC-ELEMENT (FluxOMT)").
+    static std::wstring OfflineAddress(const std::wstring& name) {
+        wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1] = {};
+        DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
+        if (!GetComputerNameW(computer, &size)) computer[0] = 0;
+        CharUpperW(computer);
+        return std::wstring(computer) + L" (" + name + L")";
     }
 
     // A laptop with two graphics cards refuses to capture its screen through the one that does
@@ -2120,6 +2138,7 @@ private:
     ui::Label*  mixLabel_ = nullptr;
     float       syncTop_ = 0;           // the top of the picture's delay line (layoutAudio)
     Status*     status_ = nullptr;
+    ui::Label*  where_ = nullptr;
     Strip       strip_[kAudioStrips];
     Meter*      masterMeter_ = nullptr;
     ui::Label*  limiter_ = nullptr;

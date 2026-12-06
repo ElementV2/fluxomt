@@ -77,7 +77,7 @@ Multiviewer ou sur cet écran) ou un double-clic la ferment ; laissée ouverte, 
 | Qualité | Automatique (suit les récepteurs), Économique, Standard, Haute, avec le débit estimé de chacune |
 | Pistes audio | 2 sons du PC (une sortie audio, **Une application** ou **Tout le son sauf** une application) et 2 entrées ; niveau de −48 à +12 dB, coupure, **Mono**, **retard** propre à la piste (jusqu'à 500 ms ; double-clic sur la pastille pour le saisir) ; mix 48 kHz stéréo limité à −1 dBFS |
 | Décalage de l'image | retarder l'image jusqu'à 500 ms, en millisecondes ou en images, en direct ; le son se décale piste par piste (le **retard** de chaque piste). Pour un micro qui arrive 80 ms en retard (Bluetooth, traité) : image et piste du son du PC retardées de 80 ms, et tout repart ensemble |
-| État du flux | images par seconde, débit réseau (ce qui part vers les autres PC ; un récepteur sur le même PC n'en consomme pas), temps d'encodage, récepteurs connectés et combien en aperçu |
+| État du flux | à côté du titre, hors ligne ou en direct (durée, et ce qui ne va pas) ; images par seconde, débit réseau (ce qui part vers les autres PC ; un récepteur sur le même PC n'en consomme pas), temps d'encodage, récepteurs connectés et combien en aperçu. En bas à gauche, toujours : le nom complet du flux, tel que les récepteurs le voient |
 
 **Options…** : lancement avec Windows, démarrage réduit, démarrage automatique du flux, zone de notification,
 mises à jour et carte réseau.
@@ -120,8 +120,8 @@ Une fois par jour au plus, FluxOMT et le Multiviewer demandent à GitHub la dern
 est proposée, jamais pendant un direct ni en plein écran ; **Installer** la télécharge, vérifie son empreinte SHA-256,
 l'installe et relance l'application. Rien d'autre n'est envoyé. Désactivable dans **Options…**.
 
-Trouvée pendant un direct, elle n'apparaît pas à l'arrêt du flux : la ligne d'état l'indique (« FluxOMT x.y.z
-disponible dans Options ») et **Options…** propose **Installer…**. **Rechercher maintenant** répond dans la fenêtre
+Trouvée pendant un direct, elle n'apparaît pas à l'arrêt du flux : l'état, à côté de « État du flux », l'indique
+(« Hors ligne · mise à jour x.y.z dans Options ») et **Options…** propose **Installer…**. **Rechercher maintenant** répond dans la fenêtre
 Options elle-même, direct ou non.
 
 ## Performances
