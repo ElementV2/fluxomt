@@ -834,13 +834,20 @@ private:
     };
 
     static void SetGpuPriority(bool raised) {
-        // above normal (not high): our GPU work is tiny, it only has to get through promptly
+        // Our GPU work is tiny (one conversion a frame), but behind a game that keeps the card
+        // busy it waited its turn for 60 ms and more, a picture repeated each time (measured with
+        // the Multiviewer, same work: down to 15 frames a second). Only the real-time class gets
+        // ahead of a game; Windows grants it to programs run as administrator (OBS does the same).
         using Fn = LONG (WINAPI*)(HANDLE, int);
         static Fn fn = [] {
             HMODULE gdi = LoadLibraryExW(L"gdi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             return gdi ? reinterpret_cast<Fn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass")) : nullptr;
         }();
-        if (fn) fn(GetCurrentProcess(), raised ? 3 /* ABOVE_NORMAL */ : 2 /* NORMAL */);
+        if (!fn) return;
+        if (!raised) { fn(GetCurrentProcess(), 2 /* NORMAL */); return; }
+        wchar_t forced[4] = {};          // FLUXOMT_GPU_CLASS=n (development): that class only
+        if (GetEnvironmentVariableW(L"FLUXOMT_GPU_CLASS", forced, 4)) { fn(GetCurrentProcess(), _wtoi(forced)); return; }
+        if (fn(GetCurrentProcess(), 5 /* REALTIME */) != 0 && fn(GetCurrentProcess(), 4 /* HIGH */) != 0) fn(GetCurrentProcess(), 3 /* ABOVE_NORMAL */);
     }
 
     // ---------------------------------------------------------------- construction

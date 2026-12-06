@@ -133,6 +133,7 @@ Mesures sur un PC à 32 threads, Windows 11.
 | Synchronisation à l'émission | écran et son du PC : le son à 2 ms de l'image (de +1,5 à +3,6 ms sur 5 mesures), sans réglage |
 | Synchronisation dans le Multiviewer | source écoutée : son et image à 0 ms d'écart (de −2,5 à +2,0 ms sur 14 mesures, en fenêtre comme en plein écran) |
 | Multiviewer, 16 sources 720p à 60 images/s | 960 images/s affichées, 9 ms au plus entre deux affichages, 25 % d'un cœur |
+| Derrière un jeu qui occupe toute la carte graphique | FluxOMT envoie 60 images nouvelles par seconde, le Multiviewer en affiche 85 (avant : 13 et 15). Il faut pour cela que Windows leur accorde la priorité graphique temps réel, réservée aux applications lancées en administrateur, comme pour OBS |
 
 ## Ligne de commande
 
@@ -172,7 +173,7 @@ gh release create vx.y.z build\installer\FluxOMT-Setup-x.y.z.exe --title "FluxOM
 Les applications installées comparent leur version à l'étiquette de la dernière version publiée et téléchargent le
 `FluxOMT-Setup-….exe` joint. La fenêtre de mise à jour affiche le début des notes, jusqu'au premier titre.
 
-**Outils** (non livrés) : `cmake --build build --config Release --target omtprobe omtgen avsync camtest motion clapreplay screentest`.
+**Outils** (non livrés) : `cmake --build build --config Release --target omtprobe omtgen avsync camtest motion clapreplay screentest gpuload`.
 
 | Outil | Rôle |
 |---|---|
@@ -181,6 +182,7 @@ Les applications installées comparent leur version à l'étiquette de la derni�
 | `avsync 30` | mire de synchronisation son/image ; `avsync calibrate` mesure la latence de la carte son |
 | `camtest "nom"` | ouvre un périphérique vidéo et liste ses modes |
 | `screentest 3` | essaie la capture d'écran comme FluxOMT et affiche la réponse de Windows pour chaque carte graphique (`--pref-test` : avec le réglage « économie d'énergie ») |
+| `gpuload 30` | fenêtre qui occupe la carte graphique et le processeur comme un jeu au premier plan |
 | `tools\diagnostic` | kit à copier sur un autre PC : rapport complet (cartes graphiques, capture, caméras, sortie audio, réseau, flux) et journal de la mesure de synchro |
 | `clapreplay serie.txt` | rejoue une mesure par claps enregistrée (`FLUXOMT_SYNC_LOG=fichier` dans FluxOMT) dans les détecteurs |
 | `motion 15` | fenêtre animée pour charger la capture |

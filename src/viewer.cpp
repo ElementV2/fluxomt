@@ -1120,6 +1120,26 @@ std::wstring AppDir() {
     return path.substr(0, path.find_last_of(L"\\/"));
 }
 
+// A game in the foreground must not starve the Multiviewer, still on screen beside it:
+// - our draws (0.5 ms of graphics card a frame) waited their turn behind a game's frames, 60 ms
+//   and more, down to 14 frames a second; the "high" class did not change it, the real-time
+//   one did (85 frames a second, 0.5 ms again). Windows grants real time to programs run as
+//   administrator only (OBS does the same); otherwise high, then above normal. Tiny work: the
+//   game hardly loses anything;
+// - Windows 11 slows programs that are not in front (slower cores, coarser timers): opted out.
+void TuneProcess() {
+    using Fn = LONG (WINAPI*)(HANDLE, int);
+    if (HMODULE gdi = LoadLibraryExW(L"gdi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
+        if (auto fn = reinterpret_cast<Fn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass")))
+            if (fn(GetCurrentProcess(), 5 /* REALTIME: administrators only */) != 0 &&
+                fn(GetCurrentProcess(), 4 /* HIGH */) != 0) fn(GetCurrentProcess(), 3 /* ABOVE_NORMAL */);
+    PROCESS_POWER_THROTTLING_STATE throttle{};
+    throttle.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    throttle.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | 0x4 /* PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION */;
+    throttle.StateMask = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttle, sizeof(throttle));
+}
+
 // The OMT libraries are loaded by full path from the application's folder, never searched for.
 bool LoadOmtLibraries() {
     const std::wstring dir = AppDir();
@@ -1143,6 +1163,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int show) {
         const DWORD waited = WaitForSingleObject(single, 8000);
         if (waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED) return 0;
     }
+    TuneProcess();
     if (!LoadOmtLibraries()) {
         MessageBoxW(nullptr, L"libomt.dll et libvmx.dll doivent se trouver à côté de FluxOMT Multiviewer.", L"FluxOMT Multiviewer", MB_ICONERROR);
         return 1;

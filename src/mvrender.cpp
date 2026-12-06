@@ -118,6 +118,8 @@ struct Renderer::Impl {
         ComPtr<IDXGIFactory2> dxgiFactory;
         if (FAILED(device.As(&dxgiDevice)) || FAILED(dxgiDevice->GetAdapter(&adapter)) ||
             FAILED(adapter->GetParent(IID_PPV_ARGS(&dxgiFactory)))) return false;
+        // Our few draws must not queue behind a game's frames (see TuneProcess in viewer.cpp).
+        dxgiDevice->SetGPUThreadPriority(7);
 
         DXGI_SWAP_CHAIN_DESC1 desc{};
         desc.Width = width; desc.Height = height;
@@ -403,11 +405,27 @@ struct Renderer::Impl {
         bool armed = false;         // the swap chain said it can take a frame, and none was presented since
         PreciseTimer pacer;
         int64_t lastDraw = 0, minGap = 0;
-        int presents = 0, uploads = 0, followN = 0;
+        int presents = 0, uploads = 0, followN = 0, readyTimeouts = 0, occluded = 0;
+        int64_t readyWait = 0, drawTime = 0, presentTime = 0, gpuTime = 0;
+        double composeHz = 0;
+        ComPtr<ID3D11Query> gpuDone;
+        if (log) {
+            using Fn = LONG (WINAPI*)(HANDLE, int*);
+            int cls = -1;
+            if (HMODULE gdi = GetModuleHandleW(L"gdi32.dll"))
+                if (auto fn = reinterpret_cast<Fn>(GetProcAddress(gdi, "D3DKMTGetProcessSchedulingPriorityClass"))) fn(GetCurrentProcess(), &cls);
+            fprintf(log, "graphics scheduling class %d (2 normal, 3 above normal, 4 high, 5 realtime)\n", cls);
+        }
         double followSum = 0, followMax = 0, followBehind = 0;
         int64_t lastPresent = 0, maxGap = 0, logAt = QpcNow();
         for (;;) {
             if (WaitForMultipleObjects(3, events, FALSE, INFINITE) == WAIT_OBJECT_0) break;
+            if (log && passes % 240 != 0) {
+                // diagnostics: the rate the desktop is composed at (a game in front can slow it)
+                DWM_TIMING_INFO ci{ sizeof(ci) };
+                if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &ci)) && ci.rateCompose.uiDenominator)
+                    composeHz = (double)ci.rateCompose.uiNumerator / ci.rateCompose.uiDenominator;
+            }
             if (passes++ % 240 == 0) {
                 DWM_TIMING_INFO ti{ sizeof(ti) };
                 if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &ti)) && ti.qpcRefreshPeriod > 0)
@@ -429,7 +447,11 @@ struct Renderer::Impl {
             // Wait until the swap chain wants a frame (just after a refresh), then take the newest
             // pictures: they are on screen at the very next refresh. The signal comes once per
             // frame presented: it is waited for once, and kept if this pass draws nothing.
-            if (frameReady && !armed) armed = WaitForSingleObject(frameReady, 100) == WAIT_OBJECT_0;
+            if (frameReady && !armed) {
+                const int64_t w0 = log ? QpcNow() : 0;
+                armed = WaitForSingleObject(frameReady, 100) == WAIT_OBJECT_0;
+                if (log) { readyWait += QpcNow() - w0; if (!armed) readyTimeouts++; }
+            }
             // A fast display (144, 240 Hz) has nothing to gain from redrawing more often than
             // twice the rate of the fastest source: leave the pictures of one burst time to arrive.
             if (minGap > 0 && lastDraw) {
@@ -506,8 +528,28 @@ struct Renderer::Impl {
                 auto it = tv.rx ? gpu.find(tv.rx.get()) : gpu.end();
                 DrawTile(tv, it != gpu.end() ? &it->second : nullptr);
             }
+            const int64_t d0 = log ? QpcNow() : 0;
             HRESULT hr = dc->EndDraw();
+            const int64_t d1 = log ? QpcNow() : 0;
             if (SUCCEEDED(hr)) hr = swap->Present(1, 0);
+            if (log) {
+                const int64_t d2 = QpcNow();
+                drawTime += d1 - d0; presentTime += d2 - d1;
+                if (hr == DXGI_STATUS_OCCLUDED) occluded++;
+                // diagnostics: how long the graphics card takes to run what was just sent
+                if (!gpuDone) {
+                    D3D11_QUERY_DESC qd{ D3D11_QUERY_EVENT, 0 };
+                    device->CreateQuery(&qd, &gpuDone);
+                }
+                ComPtr<ID3D11DeviceContext> immediate;
+                device->GetImmediateContext(&immediate);
+                if (gpuDone && immediate) {
+                    immediate->End(gpuDone.Get());
+                    BOOL done = FALSE;
+                    while (immediate->GetData(gpuDone.Get(), &done, sizeof(done), 0) == S_FALSE && QpcNow() - d2 < QpcFreq() / 5) Sleep(0);
+                    gpuTime += QpcNow() - d2;
+                }
+            }
             armed = false;
             if (log) {
                 const int64_t t = QpcNow();
@@ -528,8 +570,11 @@ struct Renderer::Impl {
                 lastPresent = t;
                 presents++;
                 if (t - logAt >= QpcFreq()) {
-                    fprintf(log, "tiles %zu  presents %d  uploads %d  longest gap %.1f ms\n", scene.tiles.size(), presents, uploads,
-                            maxGap * 1000.0 / QpcFreq());
+                    fprintf(log, "tiles %zu  presents %d  uploads %d  longest gap %.1f ms  waited for the swap chain %.0f ms (%d timeouts)  occluded %d  refresh %.1f ms  desktop composed at %.1f Hz  per frame: draw %.1f, present %.1f, graphics card %.1f ms\n",
+                            scene.tiles.size(), presents, uploads, maxGap * 1000.0 / QpcFreq(), readyWait * 1000.0 / QpcFreq(), readyTimeouts, occluded, refresh / 10'000.0, composeHz,
+                            presents ? drawTime * 1000.0 / QpcFreq() / presents : 0.0, presents ? presentTime * 1000.0 / QpcFreq() / presents : 0.0,
+                            presents ? gpuTime * 1000.0 / QpcFreq() / presents : 0.0);
+                    readyWait = 0; readyTimeouts = 0; occluded = 0; drawTime = presentTime = gpuTime = 0;
                     if (followN) fprintf(log, "  following the sound: picture %.1f ms older than the sound on average (max %.1f), sound heard %.1f ms after the newest picture, refresh %.1f ms\n",
                                          followSum / followN, followMax, followBehind, refresh / 10'000.0);
                     followN = 0; followSum = 0; followMax = 0;
