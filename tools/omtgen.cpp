@@ -88,6 +88,16 @@ static void Source(int index, int w, int h, int fps, int64_t origin) {
         OMTMediaFrame v{};
         v.Type = OMTFrameType_Video;
         v.Timestamp = n * 10'000'000 / fps;
+        // OMTGEN_JITTER=<percent>: each timestamp moved by up to that share of a frame, as a screen
+        // stamped when Windows showed each picture (nothing missing: the Multiviewer must not
+        // report pictures lost)
+        static const int jitter = getenv("OMTGEN_JITTER") ? std::clamp(atoi(getenv("OMTGEN_JITTER")), 0, 45) : 0;
+        if (jitter > 0) {
+            static uint32_t seed = 12345;
+            seed = seed * 1664525u + 1013904223u;
+            const double unit = ((seed >> 8) / 16777216.0) * 2.0 - 1.0;     // -1 .. 1
+            v.Timestamp += (int64_t)(unit * jitter / 100.0 * 10'000'000 / fps);
+        }
         v.Codec = OMTCodec_UYVY;
         v.Width = w; v.Height = h; v.Stride = w * 2;
         v.FrameRateN = fps; v.FrameRateD = 1;

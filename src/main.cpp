@@ -1930,12 +1930,14 @@ private:
         const double mbps = bytes >= lastBytes_ ? (bytes - lastBytes_) * 8.0 / dt / 1'000'000.0 : 0.0;
         lastFrames_ = frames; lastBytes_ = bytes; lastStatsAt_ = now;
         const int connections = omt_send_connections(sender_);
-        // Reserved4: pictures not sent because a receiver's connection was still full. Two or more
-        // since the last look: the network is saturated, said for three seconds.
-        const int64_t drops = std::max<int64_t>(0, vs.Reserved4);
-        if (drops - lastSendDrops_ >= 2) saturatedUntil_ = now + 3 * QpcFreq();
-        lastSendDrops_ = drops;
         const int receivers = vs.Reserved1 > 0 ? (int)vs.Reserved1 : (connections + 1) / 2;
+        // Reserved4: pictures not sent because a receiver's connection was still full. Saturated
+        // when that is 3 pictures and 3 % at least of what all the receivers were due since the
+        // last look, said for three seconds.
+        const int64_t drops = std::max<int64_t>(0, vs.Reserved4);
+        const double due = fps * dt * std::max(1, receivers);
+        if (drops - lastSendDrops_ >= 3 && drops - lastSendDrops_ >= due * 0.03) saturatedUntil_ = now + 3 * QpcFreq();
+        lastSendDrops_ = drops;
         const int previews = (int)std::clamp<int64_t>(vs.Reserved2, 0, receivers);
         const int w = video_.stats.width.load(), h = video_.stats.height.load();
         // Nobody connected: nothing is encoded nor sent (FluxOMT waits for a receiver), and the

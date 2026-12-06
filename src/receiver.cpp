@@ -138,9 +138,14 @@ void Receiver::loop() {
     int64_t lastVideo = 0, lastAudio = 0, windowStart = started, lastAttempt = 0;
     int framesInWindow = 0;
     int64_t bytesAtWindow = 0;
-    // pictures missing from the sender's timestamps, and those libomt dropped here (not the network)
-    int64_t lastTs = 0, droppedAtWindow = 0;
-    int missingInWindow = 0, lossSeconds = 0;
+    // Pictures lost on the way, counted once a second: how many pictures the sender's timestamps
+    // cover since the last one counted, against how many arrived (and how many libomt dropped
+    // here, which is not the network). Counted over a second, not gap by gap: a screen is
+    // stamped when Windows showed each picture, so the gaps vary without anything missing.
+    int64_t lastTs = 0, tsAtWindow = 0, droppedAtWindow = 0;
+    double interval = 0;                // 100 ns units, from the rate the sender declares
+    unsigned lossHistory = 0;           // the last three seconds, one bit each: pictures lost
+    int holdSeconds = 0;
     bool fullKnown = false;
     // Pictures are filled here without any lock, then published. A buffer is reused once nobody
     // holds it (only this pool refers to it); a reader that keeps one simply makes a new one appear.
@@ -190,13 +195,8 @@ void Receiver::loop() {
             back->width = w; back->height = h; back->stride = row;
             back->seq = ++seq;
             back->ts = f->Timestamp;
-            // a hole in the timestamps: pictures the sender did not get through (a pause of more
-            // than two seconds, or the sender starting again, is not counted)
-            if (f->FrameRateN > 0 && f->FrameRateD > 0 && lastTs && f->Timestamp > lastTs) {
-                const double interval = 10'000'000.0 * f->FrameRateD / f->FrameRateN;
-                const int64_t gap = f->Timestamp - lastTs;
-                if (gap < 20'000'000) missingInWindow += std::max(0, (int)std::lround(gap / interval) - 1);
-            }
+            interval = f->FrameRateN > 0 && f->FrameRateD > 0 ? 10'000'000.0 * f->FrameRateD / f->FrameRateN : 0.0;
+            if (f->Timestamp < lastTs) tsAtWindow = 0;      // the sender started again: count afresh
             lastTs = f->Timestamp;
             size_t kept = 0;            // pictures the history holds after this one
             {
@@ -264,14 +264,27 @@ void Receiver::loop() {
             fps = (float)(framesInWindow / dt);
             mbps = (float)((bytes - bytesAtWindow) * 8.0 / dt / 1e6);
             bytesAtWindow = bytes;
-            // lost on the way: the holes, less the pictures libomt dropped on this side
+            // lost on the way: the pictures the timestamps cover since the last one counted, less
+            // those that arrived and those libomt dropped on this side (a pause of more than
+            // three seconds is not counted)
             const int droppedHere = (int)std::max<int64_t>(0, vs.FramesDropped - droppedAtWindow);
             droppedAtWindow = vs.FramesDropped;
-            const int lost = std::max(0, missingInWindow - droppedHere);
+            int lost = 0;
+            if (interval > 0 && tsAtWindow && lastTs > tsAtWindow && lastTs - tsAtWindow < 30'000'000) {
+                const int due = (int)std::lround((lastTs - tsAtWindow) / interval);
+                lost = std::max(0, due - framesInWindow - droppedHere);
+            }
+            tsAtWindow = lastTs;
             lostPercent = framesInWindow + lost > 0 ? 100.0f * lost / (framesInWindow + lost) : 0.0f;
-            // saturated: at least two pictures and 2 % lost; said for three seconds after the last loss
-            lossSeconds = lost >= 2 && lostPercent >= 2.0f ? 3 : std::max(0, lossSeconds - 1);
-            missingInWindow = 0;
+            // A loss only counts when fewer pictures arrive than the sender announces (60 out of 60:
+            // nothing is missing, whatever the count says), with 3 pictures and 3 % at least.
+            // "Réseau saturé" needs two such seconds out of the last three, and stays three seconds.
+            const double declared = interval > 0 ? 10'000'000.0 / interval : 0.0;
+            const bool lossy = declared > 0 && fps < declared * 0.97 && lost >= 3 && lostPercent >= 3.0f;
+            lossHistory = ((lossHistory << 1) | (lossy ? 1u : 0u)) & 7u;
+            const int lossyOfThree = (int)(lossHistory & 1) + (int)((lossHistory >> 1) & 1) + (int)((lossHistory >> 2) & 1);
+            holdSeconds = lossyOfThree >= 2 ? 3 : std::max(0, holdSeconds - 1);
+            if (!lossy) lostPercent = 0;
             framesInWindow = 0;
             windowStart = t;
         }
@@ -291,7 +304,7 @@ void Receiver::loop() {
             if (second) {
                 info_.fps = fps; info_.mbps = mbps;
                 info_.lostPercent = lostPercent;
-                info_.networkLoss = lossSeconds > 0 && state == ReceiverInfo::Live;
+                info_.networkLoss = holdSeconds > 0 && state == ReceiverInfo::Live;
                 changed = true;
             }
         }
