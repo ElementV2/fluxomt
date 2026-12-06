@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FluxOMT VERSION 1.6.38 LANGUAGES CXX RC)
+project(FluxOMT VERSION 1.6.39 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -111,7 +111,7 @@ target_link_options(FluxOMTMultiviewer PRIVATE /MANIFEST:NO /guard:cf /CETCOMPAT
   $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO>)
 target_link_directories(FluxOMTMultiviewer PRIVATE third_party/omt)
 target_link_libraries(FluxOMTMultiviewer PRIVATE libomt delayimp d2d1 dwrite dwmapi d3d11 dxgi ole32 oleaut32 oleacc imm32
-  advapi32 shlwapi bcrypt winhttp shell32)
+  advapi32 shlwapi bcrypt winhttp shell32 iphlpapi)
 add_custom_command(TARGET FluxOMTMultiviewer POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     ${CMAKE_SOURCE_DIR}/third_party/omt/libomt.dll

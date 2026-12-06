@@ -22,6 +22,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <algorithm>
+#include <map>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -819,13 +820,19 @@ protected:
 
 private:
     // Stops the renderer and lets go of the receivers (closed in the background). Twice is fine.
+    // A receiver shared by several tiles is retired once.
     void shutDown() {
         output_.reset();
         discovery_.reset();
         renderer_.reset();
+        std::vector<std::shared_ptr<Receiver>> receivers;
         for (Tile* t : tiles_) {
-            if (t->rx) t->rx->setMonitor(nullptr);
-            Receiver::Retire(std::move(t->rx));
+            if (t->rx && std::find(receivers.begin(), receivers.end(), t->rx) == receivers.end()) receivers.push_back(t->rx);
+            t->rx.reset();
+        }
+        for (auto& rx : receivers) {
+            rx->setMonitor(nullptr);
+            Receiver::Retire(std::move(rx));
         }
     }
 
@@ -939,23 +946,44 @@ private:
 
     // Every tile of the layout that has a source has a receiver - also while one tile is shown
     // alone, so that coming back to the mosaic is instant. The tiles outside the layout have none.
+    // One receiver per source: tiles showing the same source share it (one connection, one copy
+    // sent by the source, in full quality when one of them needs it).
     void syncReceivers() {
         if (!renderer_) return;
         const int inLayout = (int)layout().cells.size();
+        std::vector<std::shared_ptr<Receiver>> before;
+        for (Tile* t : tiles_)
+            if (t->rx && std::find(before.begin(), before.end(), t->rx) == before.end()) before.push_back(t->rx);
+        std::map<std::string, std::shared_ptr<Receiver>> bySource;
         for (Tile* t : tiles_) {
             const bool want = t->index < inLayout && !t->address.empty();
-            if (t->rx && (!want || t->rx->address() != t->address)) {
-                if (t->rx.get() == heard_) { monitor_->clear(); heard_ = nullptr; }
-                t->rx->setMonitor(nullptr);
-                Receiver::Retire(std::move(t->rx));
-                t->info = {};
-                t->full = false;
+            std::shared_ptr<Receiver> rx;
+            if (want) {
+                auto it = bySource.find(t->address);
+                if (it != bySource.end()) rx = it->second;
+                else {
+                    // kept from before (this tile's, or another tile's for the same source)
+                    for (const auto& b : before) if (b->address() == t->address) { rx = b; break; }
+                    if (!rx) {
+                        const bool full = t->solo || t->quality == 2 || (t->quality == 0 && quality_->current == kQualityFull);
+                        rx = std::make_shared<Receiver>(t->address, !full, [hub = wakers_] { hub->wake(); });
+                    }
+                    bySource[t->address] = rx;
+                }
             }
-            if (want && !t->rx) {
-                t->full = t->solo || t->quality == 2 || (t->quality == 0 && quality_->current == kQualityFull);
-                t->rx = std::make_shared<Receiver>(t->address, !t->full, [hub = wakers_] { hub->wake(); });
-                t->info = {};
+            if (rx != t->rx) {
+                if (!rx || !t->rx || rx->address() != t->rx->address()) { t->info = {}; t->full = false; }
+                t->rx = rx;
             }
+        }
+        // the receivers no tile shows any more stop, each once
+        for (auto& b : before) {
+            bool used = false;
+            for (const auto& s : bySource) if (s.second == b) { used = true; break; }
+            if (used) continue;
+            if (b.get() == heard_) { monitor_->clear(); heard_ = nullptr; }
+            b->setMonitor(nullptr);
+            Receiver::Retire(std::move(b));
         }
         hear();
         refreshQuality();
@@ -983,11 +1011,15 @@ private:
         }
         std::stable_sort(wide.begin(), wide.end(), [](const Tile* a, const Tile* b) { return a->r.w * a->r.h > b->r.w * b->r.h; });
         for (size_t i = 0; i < wide.size(); i++) setFull(wide[i], (int)i < kMaxAutoFull);
+        // a receiver shared by several tiles takes the full stream when one of them needs it
+        for (Tile* t : tiles_) {
+            if (!t->rx) continue;
+            bool full = false;
+            for (const Tile* o : tiles_) if (o->rx == t->rx && o->full) { full = true; break; }
+            t->rx->setPreview(!full);
+        }
     }
-    void setFull(Tile* t, bool full) {
-        t->full = full;
-        t->rx->setPreview(!full);
-    }
+    void setFull(Tile* t, bool full) { t->full = full; }
 
     void assign(Tile* t, const std::string& address) {
         if (t->address == address) return;

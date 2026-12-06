@@ -33,8 +33,9 @@ struct ReceiverInfo {
     // more pictures than arrived (it dropped them because the network could not carry them),
     // apart from those libomt dropped here. A source that slows down leaves no such gap: its
     // sender repeats pictures (FluxOMT, vMix) or announces what it sends.
-    float lostPercent = 0;                     // of the pictures due, over the last second (0 when nothing is lost)
+    float lostPercent = 0;                     // of the pictures due, over the last three seconds
     bool  networkLoss = false;                 // lost on the way in two of the last three seconds: the network is saturated
+    bool  saturatedHere = false;               // this computer's network card is nearly full: the saturation is here, not at the sender
 };
 
 class Receiver {

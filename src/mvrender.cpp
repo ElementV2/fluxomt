@@ -11,7 +11,7 @@
 #include <iterator>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
+#include <map>
 
 namespace {
 
@@ -71,7 +71,8 @@ struct Renderer::Impl {
     float formatScale = 0;
     ComPtr<IDWriteTextFormat> fmtName, fmtHost, fmtStatus, fmtHint, fmtDetail;
     ComPtr<ID2D1PathGeometry> speakerBody, speakerWaves;       // drawn in a 14 x 12 box
-    std::unordered_map<Receiver*, TileGpu> gpu;
+    // per tile: two tiles of one source share the receiver, not their caches (sizes, texts differ)
+    std::map<std::pair<const Receiver*, size_t>, TileGpu> gpu;
 
     ~Impl() { CloseHandle(quit); }
 
@@ -255,7 +256,8 @@ struct Renderer::Impl {
         if (i.frameRate > 0) d += L"  ·  " + Fr(i.fps, 0) + L"/" + Fr(i.frameRate, i.frameRate == std::floor(i.frameRate) ? 0 : 2) + L" i/s";
         d += L"  ·  " + Fr(i.mbps, i.mbps < 10 ? 1 : 0) + L" Mb/s";
         d += i.preview ? L"  ·  aperçu" : L"  ·  pleine qualité";
-        if (i.networkLoss) d += L"  ·  réseau saturé" + (i.lostPercent >= 0.5f ? L"  ·  " + Fr(i.lostPercent, 0) + L" % perdues" : std::wstring());
+        if (i.networkLoss) d += std::wstring(i.saturatedHere ? L"  ·  réseau saturé ici" : L"  ·  émetteur saturé") +
+                                (i.lostPercent >= 0.5f ? L"  ·  " + Fr(i.lostPercent, 0) + L" % perdues" : std::wstring());
         return d;
     }
 
@@ -342,9 +344,9 @@ struct Renderer::Impl {
                 brush->SetColor(White());
                 dc->DrawTextLayout({ strip.left + 24 * s, strip.top }, g->nameLayout.Get(), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
-            // after the name: the computer, or "Réseau saturé" while pictures are lost on the way
+            // after the name: the computer, or where it saturates while pictures are lost on the way
             const bool saturated = info.networkLoss && info.state == ReceiverInfo::Live;
-            const std::wstring after = saturated ? std::wstring(L"Réseau saturé") : tv.host;
+            const std::wstring after = saturated ? std::wstring(info.saturatedHere ? L"Réseau saturé ici" : L"Émetteur saturé") : tv.host;
             if (!after.empty() && (ow > 260 * s || (saturated && ow > 150 * s))) {
                 const float hostMax = strip.right - 12 * s - meterW - (strip.left + 32 * s + g->nameWidth);
                 if (!g->hostLayout || g->hostText != after || g->hostMax != hostMax) {
@@ -478,9 +480,10 @@ struct Renderer::Impl {
             float fastest = 0;
             int64_t nextDue = -1;
             for (auto& g : gpu) g.second.seen = false;
-            for (const TileView& tv : scene.tiles) {
+            for (size_t ti = 0; ti < scene.tiles.size(); ti++) {
+                const TileView& tv = scene.tiles[ti];
                 if (!tv.rx) continue;
-                TileGpu& g = gpu[tv.rx.get()];
+                TileGpu& g = gpu[{ tv.rx.get(), ti }];
                 g.seen = true;
                 int64_t dueIn = -1;
                 std::shared_ptr<const ReceivedPicture> pic = tv.rx->displayPicture(refresh, &dueIn);
@@ -515,7 +518,7 @@ struct Renderer::Impl {
                 const int px[2] = { MeterPixels(info.peak[0], 40.0f * scene.scale), MeterPixels(info.peak[1], 40.0f * scene.scale) };
                 const bool metersMoved = !scene.square && (info.audio != g.info.audio || px[0] != g.meterPx[0] || px[1] != g.meterPx[1]);
                 if (info.state != g.info.state || metersMoved || info.sourceWidth != g.info.sourceWidth || info.sourceHeight != g.info.sourceHeight ||
-                    info.networkLoss != g.info.networkLoss)
+                    info.networkLoss != g.info.networkLoss || info.saturatedHere != g.info.saturatedHere)
                     changed = true;
                 g.meterPx[0] = px[0]; g.meterPx[1] = px[1];
                 g.info = info;
@@ -541,8 +544,9 @@ struct Renderer::Impl {
             dc->BeginDraw();
             dc->SetTransform(D2D1::Matrix3x2F::Identity());
             dc->Clear(scene.background);
-            for (const TileView& tv : scene.tiles) {
-                auto it = tv.rx ? gpu.find(tv.rx.get()) : gpu.end();
+            for (size_t ti = 0; ti < scene.tiles.size(); ti++) {
+                const TileView& tv = scene.tiles[ti];
+                auto it = tv.rx ? gpu.find({ tv.rx.get(), ti }) : gpu.end();
                 DrawTile(tv, it != gpu.end() ? &it->second : nullptr);
             }
             const int64_t d0 = log ? QpcNow() : 0;

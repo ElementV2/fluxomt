@@ -171,6 +171,14 @@ int main(int argc, char** argv) {
         const int n = vFrames - 1;
         const double mean = arrSum / n, sd = std::sqrt(std::max(0.0, arrSq / n - mean * mean));
         printf("timestamp step: min %.3f ms  max %.3f ms\n", vTsMin / 10000.0, vTsMax / 10000.0);
+        // what the Multiviewer counts: the pictures the timestamps cover, against those received
+        if (fpsN > 0 && fpsD > 0 && lastVTs > firstVTs) {
+            const double interval = 10'000'000.0 * fpsD / fpsN;
+            const long covered = std::lround((lastVTs - firstVTs) / interval) + 1;
+            const long missing = std::max(0L, covered - vFrames - (long)vs.FramesDropped);
+            printf("pictures covered by the timestamps: %ld  received: %d  missing on the way: %ld (%.1f %%)\n",
+                   covered, vFrames, missing, covered > 0 ? 100.0 * missing / covered : 0.0);
+        }
         printf("arrival interval: mean %.3f ms  stddev %.3f ms  min %.3f  max %.3f\n", mean, sd, arrMin, arrMax);
     }
     printf("bytes received: %lld  => %.1f Mb/s   dropped (receiver): %lld\n", (long long)vs.BytesReceived,
