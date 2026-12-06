@@ -268,7 +268,7 @@ struct Renderer::Impl {
 
         const ReceiverInfo info = g ? g->info : ReceiverInfo{};
         const bool live = g && g->bitmap && info.state == ReceiverInfo::Live;
-        D2D1_RECT_F framed = r;         // what the frames go around: the picture when there is one
+        D2D1_RECT_F pic = r;            // the picture when there is one, the tile otherwise
         if (live) {
             // fitted with the proportions of the stream (the preview has the same)
             const float aspect = info.sourceWidth > 0 && info.sourceHeight > 0 ? (float)info.sourceWidth / info.sourceHeight
@@ -277,7 +277,7 @@ struct Renderer::Impl {
             if (ph > h) { ph = h; pw = ph * aspect; }
             const float cx = (r.left + r.right) * 0.5f, cy = (r.top + r.bottom) * 0.5f;
             const D2D1_RECT_F dst = { std::round(cx - pw / 2), std::round(cy - ph / 2), std::round(cx + pw / 2), std::round(cy + ph / 2) };
-            framed = dst;
+            pic = dst;
             // shrinking a full-quality picture a lot needs more than two samples per pixel
             const bool shrink = pw < g->bitmapW * 0.6f;
             dc->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -304,9 +304,8 @@ struct Renderer::Impl {
         // Full screen is immersive: nothing is drawn over the picture (no name bar, no meters, no
         // details). A tile without a picture still says why.
         const bool overlays = !scene.square;
-        // They sit on the picture itself, not on the black around it: the frame, drawn against the
-        // picture, never runs through them.
-        const D2D1_RECT_F o = framed;
+        // They sit on the picture itself, not on the black around it.
+        const D2D1_RECT_F o = pic;
         const float ow = o.right - o.left, oh = o.bottom - o.top;
 
         // name bar: state, name, host, sound meter
@@ -380,15 +379,19 @@ struct Renderer::Impl {
             }
         }
 
-        // The frames go around the picture, against its outermost pixels: nothing covers it and
-        // nothing is left between. A whole number of pixels wide, on pixel edges: no blur.
+        // The frames go around the whole tile, whatever the proportions of the picture inside: the
+        // same frame for every tile of a size. A whole number of pixels wide, on pixel edges: no blur.
+        // In a window they sit just outside the tile, in the room left around it. In full screen
+        // the tiles touch each other and the screen's edges: they sit on the tile's outermost
+        // pixels instead, the selection a little thicker so that the source heard can be told.
         const float thick = std::max(1.0f, std::round(3.0f * s)), thin = std::max(1.0f, std::round(2.0f * s));
-        // In the Multiviewer in full screen the tiles touch each other and the screen's edges: the selection
-        // frame goes on the picture's outermost pixels instead, a little thicker, so that the
-        // source heard can still be told.
-        if (tv.dropTarget || tv.focusRing) StrokeRound(framed, -thick / 2, 0.0f, scene.accent, thick);
-        else if (tv.selected && !scene.square) StrokeRound(framed, -thin / 2, 0.0f, scene.accent, thin);
-        else if (tv.selected && !scene.output) StrokeRound(framed, thick / 2, 0.0f, scene.accent, thick);
+        if (scene.output) return;
+        if (!scene.square) {
+            if (tv.dropTarget || tv.focusRing) StrokeRound(r, -thick / 2, 0.0f, scene.accent, thick);
+            else if (tv.selected) StrokeRound(r, -thin / 2, 0.0f, scene.accent, thin);
+        } else if (tv.dropTarget || tv.focusRing || tv.selected) {
+            StrokeRound(r, thick / 2, 0.0f, scene.accent, thick);
+        }
     }
 
     void Run() {
