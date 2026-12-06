@@ -255,6 +255,7 @@ struct Renderer::Impl {
         if (i.frameRate > 0) d += L"  ·  " + Fr(i.fps, 0) + L"/" + Fr(i.frameRate, i.frameRate == std::floor(i.frameRate) ? 0 : 2) + L" i/s";
         d += L"  ·  " + Fr(i.mbps, i.mbps < 10 ? 1 : 0) + L" Mb/s";
         d += i.preview ? L"  ·  aperçu" : L"  ·  pleine qualité";
+        if (i.networkLoss) d += L"  ·  réseau saturé, " + Fr(i.lostPercent, 0) + L" % d'images perdues en route";
         return d;
     }
 
@@ -316,7 +317,9 @@ struct Renderer::Impl {
             const float sy = (strip.top + strip.bottom) * 0.5f;
             dc->PushAxisAlignedClip(o, D2D1_ANTIALIAS_MODE_ALIASED);
             Fill(strip, Black(0.59f));
-            brush->SetColor(info.state == ReceiverInfo::Live ? scene.green : info.state == ReceiverInfo::Connecting ? scene.yellow : scene.red);
+            // yellow while pictures are lost on the way: the network, not the source nor this application
+            brush->SetColor(info.state == ReceiverInfo::Live ? (info.networkLoss ? scene.yellow : scene.green)
+                            : info.state == ReceiverInfo::Connecting ? scene.yellow : scene.red);
             dc->FillEllipse(D2D1::Ellipse({ strip.left + 14 * s, sy }, 3.5f * s, 3.5f * s), brush.Get());
 
             // The name comes first: on a narrow tile the meter, then the speaker, give it their room.
@@ -339,16 +342,20 @@ struct Renderer::Impl {
                 brush->SetColor(White());
                 dc->DrawTextLayout({ strip.left + 24 * s, strip.top }, g->nameLayout.Get(), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
-            if (!tv.host.empty() && ow > 260 * s) {
+            // after the name: the computer, or "Réseau saturé" while pictures are lost on the way
+            const bool saturated = info.networkLoss && info.state == ReceiverInfo::Live;
+            const std::wstring after = saturated ? std::wstring(L"Réseau saturé") : tv.host;
+            if (!after.empty() && (ow > 260 * s || (saturated && ow > 150 * s))) {
                 const float hostMax = strip.right - 12 * s - meterW - (strip.left + 32 * s + g->nameWidth);
-                if (!g->hostLayout || g->hostText != tv.host || g->hostMax != hostMax) {
+                if (!g->hostLayout || g->hostText != after || g->hostMax != hostMax) {
                     g->hostLayout.Reset();
-                    g->hostText = tv.host; g->hostMax = hostMax;
+                    g->hostText = after; g->hostMax = hostMax;
                     if (fmtHost && hostMax > 0)
-                        ui::DWrite()->CreateTextLayout(tv.host.c_str(), (UINT32)tv.host.size(), fmtHost.Get(), hostMax, bar, &g->hostLayout);
+                        ui::DWrite()->CreateTextLayout(after.c_str(), (UINT32)after.size(), fmtHost.Get(), hostMax, bar, &g->hostLayout);
                 }
                 if (g->hostLayout && hostMax >= 40 * s) {
-                    brush->SetColor(White(0.55f));
+                    if (saturated) brush->SetColor(scene.yellow);
+                    else brush->SetColor(White(0.55f));
                     dc->DrawTextLayout({ strip.left + 32 * s + g->nameWidth, strip.top }, g->hostLayout.Get(), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
             }
@@ -507,7 +514,8 @@ struct Renderer::Impl {
                 const ReceiverInfo info = tv.rx->info();
                 const int px[2] = { MeterPixels(info.peak[0], 40.0f * scene.scale), MeterPixels(info.peak[1], 40.0f * scene.scale) };
                 const bool metersMoved = !scene.square && (info.audio != g.info.audio || px[0] != g.meterPx[0] || px[1] != g.meterPx[1]);
-                if (info.state != g.info.state || metersMoved || info.sourceWidth != g.info.sourceWidth || info.sourceHeight != g.info.sourceHeight)
+                if (info.state != g.info.state || metersMoved || info.sourceWidth != g.info.sourceWidth || info.sourceHeight != g.info.sourceHeight ||
+                    info.networkLoss != g.info.networkLoss)
                     changed = true;
                 g.meterPx[0] = px[0]; g.meterPx[1] = px[1];
                 g.info = info;

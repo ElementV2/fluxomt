@@ -536,8 +536,10 @@ extern "C" {
     * (BytesSent includes receivers that have disconnected); Reserved1 is the number of receivers
     * connected and Reserved2 how many of them take the preview only (omt_send_connections counts
     * connections: a receiver opens one for video and one for audio); Reserved3 is the part of
-    * BytesSent that went to other computers (what crosses the network card); the other fields
-    * are those of the first connected receiver.
+    * BytesSent that went to other computers (what crosses the network card); Reserved4 counts the
+    * frames not sent to a receiver because its connection was still full (the network, or that
+    * receiver, could not keep up), all receivers together; the other fields are those of the
+    * first connected receiver.
     */
     void omt_send_getvideostatistics(omt_send_t* instance, OMTStatistics* stats);
     void omt_send_getaudiostatistics(omt_send_t* instance, OMTStatistics* stats);

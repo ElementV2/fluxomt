@@ -29,6 +29,11 @@ struct ReceiverInfo {
     float peak[2] = {};                        // audio peak of the last moments, linear 0..1+
     bool  audio = false;                       // the source sends sound
     bool  preview = true;                      // the pictures are the 1/8 preview
+    // Pictures lost on the way: the sender's timestamps have holes (it dropped them because the
+    // network could not carry them), apart from those libomt dropped here. A slow source leaves
+    // no hole: its sender repeats pictures or stamps them as they come.
+    float lostPercent = 0;                     // of the pictures due, over the last second
+    bool  networkLoss = false;                 // lost on the way in the last seconds: the network is saturated
 };
 
 class Receiver {

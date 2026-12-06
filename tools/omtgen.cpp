@@ -95,7 +95,10 @@ static void Source(int index, int w, int h, int fps, int64_t origin) {
         v.ColorSpace = OMTColorSpace_BT709;
         v.Data = frame.data();
         v.DataLength = (int)frame.size();
-        omt_send(tx, &v);
+        // OMTGEN_SKIP=<n>: one picture in n is not sent, its time slot left empty, as a saturated
+        // network does (to test the Multiviewer's "Réseau saturé")
+        static const int64_t skipEvery = getenv("OMTGEN_SKIP") ? atoi(getenv("OMTGEN_SKIP")) : 0;
+        if (skipEvery < 2 || n % skipEvery != 0) omt_send(tx, &v);
         // OMTGEN_STATS=1: once a second, what libomt counts as sent to all video receivers
         static const bool printStats = getenv("OMTGEN_STATS") != nullptr;
         if (printStats && n % fps == 0) {

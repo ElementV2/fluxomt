@@ -1,0 +1,81 @@
+From a48cc805f039922bceee836b698389e8718657e3 Mon Sep 17 00:00:00 2001
+From: FluxOMT <fluxomt@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 23:40:45 +0100
+Subject: [PATCH] Video statistics: frames not sent because a receiver's
+ connection was full
+
+---
+ src/OMTPublicTypes.cs | 4 ++++
+ src/OMTSend.cs        | 6 +++++-
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/OMTPublicTypes.cs b/src/OMTPublicTypes.cs
+index 6ef45b5..0f30e1a 100644
+--- a/src/OMTPublicTypes.cs
++++ b/src/OMTPublicTypes.cs
+@@ -211,6 +211,9 @@ namespace libomtnet
+         public long Receivers;
+         public long PreviewReceivers;
+         public long NetworkBytesSent;
++        // Reserved4: the frames not sent to a receiver because its connection was still full (the
++        // network, or that receiver, could not keep up), all receivers together, only ever growing.
++        public long SendDrops;
+ 
+         public void ToIntPtr(IntPtr ptr)
+         {
+@@ -228,6 +231,7 @@ namespace libomtnet
+                 Marshal.WriteInt64(ptr + 72, Receivers);
+                 Marshal.WriteInt64(ptr + 80, PreviewReceivers);
+                 Marshal.WriteInt64(ptr + 88, NetworkBytesSent);
++                Marshal.WriteInt64(ptr + 96, SendDrops);
+             }
+         }
+     }
+diff --git a/src/OMTSend.cs b/src/OMTSend.cs
+index 0bf8c31..f24401d 100644
+--- a/src/OMTSend.cs
++++ b/src/OMTSend.cs
+@@ -43,6 +43,7 @@ namespace libomtnet
+         private OMTChannel[] channels = { };
+         private long closedVideoBytes;      // sent to video receivers that have since disconnected
+         private long closedNetworkBytes;    // the part of it sent to other computers
++        private long closedVideoDrops;      // frames those receivers could not be sent (their connection was full)
+         private object channelsLock = new object();
+         private OMTDiscovery discovery;
+         private OMTDiscoveryServer discoveryServer;
+@@ -139,7 +140,7 @@ namespace libomtnet
+                 OMTChannel[] ch = channels;
+                 OMTStatistics first = new OMTStatistics();
+                 bool found = false;
+-                long total = closedVideoBytes, sinceLast = 0, network = closedNetworkBytes;
++                long total = closedVideoBytes, sinceLast = 0, network = closedNetworkBytes, dropped = closedVideoDrops;
+                 if (ch != null)
+                 {
+                     foreach (OMTChannel c in ch)
+@@ -149,6 +150,7 @@ namespace libomtnet
+                         total += s.BytesSent;
+                         sinceLast += s.BytesSentSinceLast;
+                         if (!c.SameComputer) network += s.BytesSent;
++                        dropped += s.FramesDropped;
+                         if (!found && c.Connected)
+                         {
+                             first = s;
+@@ -167,6 +169,7 @@ namespace libomtnet
+                 first.BytesSent = total;
+                 first.BytesSentSinceLast = sinceLast;
+                 first.NetworkBytesSent = network;
++                first.SendDrops = dropped;
+                 CountReceivers(ch, out first.Receivers, out first.PreviewReceivers);
+                 return first;
+             }
+@@ -517,6 +520,7 @@ namespace libomtnet
+                             long sent = channel.GetStatistics().BytesSent;
+                             closedVideoBytes += sent;
+                             if (!channel.SameComputer) closedNetworkBytes += sent;
++                            closedVideoDrops += channel.GetStatistics().FramesDropped;
+                         }
+                         channel.Changed -= Channel_Changed;
+                         channel.Dispose();
+-- 
+2.47.1.windows.2
+

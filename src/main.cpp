@@ -516,6 +516,25 @@ struct EyeButton : ui::Control {
     std::wstring accAction() const override { return on ? L"Fermer l'aperçu" : L"Afficher l'aperçu"; }
 };
 
+// A small "i" in a circle: opens a help sheet.
+struct InfoButton : ui::Control {
+    std::function<void()> clicked;
+    bool interactive() const override { return true; }
+    bool focusable() const override { return true; }
+    float focusRadius() const override { return r.h / 2; }
+    void paint(ui::Canvas& c) override {
+        if (hovered || pressed) c.fillRound(r, r.h / 2, ui::T.hover);
+        const ui::Color ink = hovered ? ui::T.text : ui::T.secondary;
+        const float d = 14.0f;
+        c.strokeRound({ r.cx() - d / 2, r.cy() - d / 2, d, d }, d / 2, ink, 1.2f);
+        c.text(L"i", r, ui::Font{ 11.0f, ui::Weight::Semibold }, ink, ui::Align::Center);
+    }
+    void release(float, float, bool inside) override { if (inside) activate(); }
+    void activate() override { if (clicked) clicked(); }
+    DWORD accRole() const override { return ROLE_SYSTEM_PUSHBUTTON; }
+    std::wstring accAction() const override { return L"Ouvrir"; }
+};
+
 // "Mono", beside the name of an audio strip: a small pill, filled when on.
 struct MonoToggle : ui::Control {
     bool on = false;
@@ -750,6 +769,8 @@ public:
         live_ = true;
         liveSince_ = QpcNow();
         lastFrames_ = lastBytes_ = 0;
+        lastSendDrops_ = 0;
+        saturatedUntil_ = 0;
         lastStatsAt_ = QpcNow();
         // Keep the PC awake, and keep this application's windows out of the picture so its meters
         // and dialogs never show up in the stream nor wake the encoder on a still desktop.
@@ -950,7 +971,12 @@ private:
         status_ = add(new Status);
         status_->accName = L"État";
         const float statusX = std::round(kLeft + 6 + ui::TextWidth(L"État du flux", header) + 12);
-        status_->r = { statusX, kStateTop - 32, kLeft + kLeftW - 6 - statusX, 26 };
+        // at the end of the title line: how many streams a network carries
+        auto* netHelp = add(new InfoButton);
+        netHelp->r = { kLeft + kLeftW - 24, kStateTop - 30, 22, 22 };
+        netHelp->accName = L"Capacité du réseau : combien de flux une carte réseau fait passer";
+        netHelp->clicked = [this] { showNetworkHelp(); };
+        status_->r = { statusX, kStateTop - 32, netHelp->r.x - 6 - statusX, 26 };
         ui::Panel* state = panel({ kLeft, kStateTop, kLeftW, kCellH * 3 });
         const float cellW = std::floor(kLeftW / 2);
         state->rules.push_back({ kLeft + cellW, kStateTop, 1, kCellH * 3 });
@@ -1812,26 +1838,20 @@ private:
             status_->tail = updateKnown_ ? L"mise à jour " + updater_.info().version + L" dans Options" : L"";
         } else {
             const int64_t sec = (QpcNow() - liveSince_) / QpcFreq();
-            // when the source is not delivering, why
-            const std::wstring why = captureProblem();
+            // when the source is not delivering, why; else when pictures cannot all be sent (a
+            // receiver's connection full: the network is saturated, the application is fine)
+            std::wstring why = captureProblem();
+            if (why.empty() && QpcNow() < saturatedUntil_) why = L"réseau saturé";
             wchar_t buf[64];
             swprintf_s(buf, L"En direct · %02lld:%02lld:%02lld%s", sec / 3600, (sec / 60) % 60, sec % 60, why.empty() ? L"" : L" · ");
             status_->head = buf;
             status_->warning = !why.empty();
             status_->tail = why;
         }
-        where_->text = live_ && !address_.empty() ? address_ : OfflineAddress(name_->text());
+        // offline, the name receivers will list it under, as libomt makes it ("PC-ELEMENT (FluxOMT)")
+        where_->text = live_ && !address_.empty() ? address_ : ComputerName() + L" (" + Trim(name_->text()) + L")";
         if (status_->head + status_->tail != before) status_->repaint();
         if (where_->text != whereBefore) where_->repaint();
-    }
-    // The name receivers will list the stream under, as libomt makes it: the computer's name in
-    // capitals, then the stream's name in brackets ("PC-ELEMENT (FluxOMT)").
-    static std::wstring OfflineAddress(const std::wstring& name) {
-        wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1] = {};
-        DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
-        if (!GetComputerNameW(computer, &size)) computer[0] = 0;
-        CharUpperW(computer);
-        return std::wstring(computer) + L" (" + name + L")";
     }
 
     // A laptop with two graphics cards refuses to capture its screen through the one that does
@@ -1920,6 +1940,11 @@ private:
         const double mbps = bytes >= lastBytes_ ? (bytes - lastBytes_) * 8.0 / dt / 1'000'000.0 : 0.0;
         lastFrames_ = frames; lastBytes_ = bytes; lastStatsAt_ = now;
         const int connections = omt_send_connections(sender_);
+        // Reserved4: pictures not sent because a receiver's connection was still full. Two or more
+        // since the last look: the network is saturated, said for three seconds.
+        const int64_t drops = std::max<int64_t>(0, vs.Reserved4);
+        if (drops - lastSendDrops_ >= 2) saturatedUntil_ = now + 3 * QpcFreq();
+        lastSendDrops_ = drops;
         const int receivers = vs.Reserved1 > 0 ? (int)vs.Reserved1 : (connections + 1) / 2;
         const int previews = (int)std::clamp<int64_t>(vs.Reserved2, 0, receivers);
         const int w = video_.stats.width.load(), h = video_.stats.height.load();
@@ -2015,6 +2040,82 @@ private:
             { L"Plus tard", L"Installer" }, 1, &never, L"Ne plus me le demander");
         if (never) IniSet(L"obs", L"dontAsk", L"1");
         if (choice == 1) installObsPlugin(this);
+    }
+
+    // How many full-quality streams a network card carries, for the usual computer sizes at 60
+    // frames/s: from the same estimate as the "Qualité" line, with a quarter kept in reserve
+    // (each picture leaves in one burst, and the network carries other things too).
+    void showNetworkHelp() {
+        const float width = 470.0f, margin = 24.0f, textW = width - 2 * margin;
+        ui::View dlg(this, L"Capacité du réseau", width, 100, false);
+        float y = kBar + 4;
+        auto paragraph = [&](const std::wstring& markup, bool note) {
+            auto* p = dlg.add(new Paragraph);
+            p->markup = markup;
+            p->accName = ui::StripMarkup(markup);
+            if (note) { p->font = Font{ 12.0f }; p->secondary = true; }
+            const float h = ui::RichHeight(p->markup, p->font, textW);
+            p->r = { margin, y, textW, h };
+            y += h;
+        };
+        paragraph(L"Combien de flux en <b>pleine qualité</b> une carte réseau fait passer, à 60 images par seconde. "
+                  L"Chaque case : qualité <b>Standard</b> · <b>Haute</b>.", false);
+        y += 12;
+
+        const double links[3] = { 1000, 2500, 5000 };
+        const wchar_t* linkNames[3] = { L"1 Gb/s", L"2,5 Gb/s", L"5 Gb/s" };
+        struct Size { const wchar_t* label; int w, h; };
+        const Size sizes[3] = { { L"1920 × 1080", 1920, 1080 }, { L"2560 × 1440", 2560, 1440 }, { L"3840 × 2160", 3840, 2160 } };
+        const float rowH = 30.0f, firstW = 168.0f, colW = (textW - firstW) / 3;
+        ui::Panel* table = dlg.panel({ margin, y, textW, rowH * 5 });
+        for (int i = 1; i < 5; i++) table->separators.push_back(y + rowH * i);
+        for (int c = 0; c < 3; c++)
+            dlg.label(linkNames[c], { margin + firstW + colW * c, y, colW, rowH }, Font{ 12.0f, Weight::Semibold }, true, ui::Align::Center);
+        auto streams = [](double link, double mbps) { return (int)std::floor(link * 0.75 / std::max(1.0, mbps)); };
+        const Font cell{ 13.0f, Weight::Regular, true };
+        for (int r = 0; r < 3; r++) {
+            const float ry = y + rowH * (r + 1);
+            dlg.label(sizes[r].label, { margin + 14, ry, firstW - 14, rowH }, cell);
+            for (int c = 0; c < 3; c++) {
+                const int standard = streams(links[c], EstimatedMbps(sizes[r].w, sizes[r].h, 60.0, 1));
+                const int high = streams(links[c], EstimatedMbps(sizes[r].w, sizes[r].h, 60.0, 2));
+                ui::Label* l = dlg.label(std::to_wstring(standard) + L" · " + std::to_wstring(high),
+                                         { margin + firstW + colW * c, ry, colW, rowH }, cell, false, ui::Align::Center);
+                l->accName = std::wstring(sizes[r].label) + L", " + linkNames[c] + L", Standard puis Haute";
+            }
+        }
+        {
+            // the Multiviewer's preview: about a tenth of the 1080p Standard rate, 16 tiles at most
+            const float ry = y + rowH * 4;
+            dlg.label(L"Multiviewer en aperçu", { margin + 14, ry, firstW - 14, rowH }, cell);
+            const double preview = EstimatedMbps(1920, 1080, 60.0, 1) / 10.0;
+            for (int c = 0; c < 3; c++) {
+                ui::Label* l = dlg.label(std::to_wstring(std::min(16, streams(links[c], preview))),
+                                         { margin + firstW + colW * c, ry, colW, rowH }, cell, false, ui::Align::Center);
+                l->accName = std::wstring(L"Multiviewer en aperçu, ") + linkNames[c];
+            }
+        }
+        y += rowH * 5 + 14;
+        paragraph(L"<b>Envoi</b> : chaque récepteur reçoit sa propre copie. Ces chiffres limitent le nombre de récepteurs de ce PC.", false);
+        y += 6;
+        paragraph(L"<b>Réception</b> : les flux s'additionnent sur le PC qui reçoit (vMix, OBS, Multiviewer).", false);
+        y += 6;
+        paragraph(L"<b>Même PC</b> : un récepteur sur ce PC ne passe pas par la carte réseau et ne compte pas.", false);
+        y += 10;
+        paragraph(L"Pour une image typique (jeu, caméra), avec un quart de marge ; un bureau fixe consomme bien moins. "
+                  L"En 30 images par seconde, environ le double. Wi-Fi déconseillé. Quand une carte sature, l'état "
+                  L"indique « réseau saturé » et les récepteurs perdent des images.", true);
+        y += 18;
+        auto* close = dlg.add(new ui::Button);
+        close->text = L"Fermer";
+        close->accName = close->text;
+        close->kind = ui::Button::Primary;
+        close->r = { width - margin - 90, y, 90, 28 };
+        close->clicked = [&dlg] { dlg.endModal(0); };
+        dlg.defaultAction = close->clicked;
+        dlg.resize(width, y + 28 + 18);
+        dlg.setFocus(close, false);
+        dlg.runModal();
     }
 
     void showReceiveDialog() {
@@ -2157,6 +2258,7 @@ private:
     int64_t liveSince_ = 0, lastMeterAt_ = 0, lastStatsAt_ = 0;
     float limiterDb_ = 0.0f;
     uint64_t lastFrames_ = 0, lastBytes_ = 0;
+    int64_t  lastSendDrops_ = 0, saturatedUntil_ = 0;   // pictures a full connection kept from being sent
 };
 
 // ------------------------------------------------------------------ synchronisation check

@@ -138,6 +138,9 @@ void Receiver::loop() {
     int64_t lastVideo = 0, lastAudio = 0, windowStart = started, lastAttempt = 0;
     int framesInWindow = 0;
     int64_t bytesAtWindow = 0;
+    // pictures missing from the sender's timestamps, and those libomt dropped here (not the network)
+    int64_t lastTs = 0, droppedAtWindow = 0;
+    int missingInWindow = 0, lossSeconds = 0;
     bool fullKnown = false;
     // Pictures are filled here without any lock, then published. A buffer is reused once nobody
     // holds it (only this pool refers to it); a reader that keeps one simply makes a new one appear.
@@ -187,6 +190,14 @@ void Receiver::loop() {
             back->width = w; back->height = h; back->stride = row;
             back->seq = ++seq;
             back->ts = f->Timestamp;
+            // a hole in the timestamps: pictures the sender did not get through (a pause of more
+            // than two seconds, or the sender starting again, is not counted)
+            if (f->FrameRateN > 0 && f->FrameRateD > 0 && lastTs && f->Timestamp > lastTs) {
+                const double interval = 10'000'000.0 * f->FrameRateD / f->FrameRateN;
+                const int64_t gap = f->Timestamp - lastTs;
+                if (gap < 20'000'000) missingInWindow += std::max(0, (int)std::lround(gap / interval) - 1);
+            }
+            lastTs = f->Timestamp;
             size_t kept = 0;            // pictures the history holds after this one
             {
                 std::lock_guard<std::mutex> lock(mx_);
@@ -243,7 +254,7 @@ void Receiver::loop() {
 
         // once a second: received rate and data
         const bool second = t - windowStart >= freq;
-        float fps = 0, mbps = 0;
+        float fps = 0, mbps = 0, lostPercent = 0;
         if (second) {
             OMTStatistics vs{}, as{};
             omt_receive_getvideostatistics(rx, &vs);
@@ -253,6 +264,14 @@ void Receiver::loop() {
             fps = (float)(framesInWindow / dt);
             mbps = (float)((bytes - bytesAtWindow) * 8.0 / dt / 1e6);
             bytesAtWindow = bytes;
+            // lost on the way: the holes, less the pictures libomt dropped on this side
+            const int droppedHere = (int)std::max<int64_t>(0, vs.FramesDropped - droppedAtWindow);
+            droppedAtWindow = vs.FramesDropped;
+            const int lost = std::max(0, missingInWindow - droppedHere);
+            lostPercent = framesInWindow + lost > 0 ? 100.0f * lost / (framesInWindow + lost) : 0.0f;
+            // saturated: at least two pictures and 2 % lost; said for three seconds after the last loss
+            lossSeconds = lost >= 2 && lostPercent >= 2.0f ? 3 : std::max(0, lossSeconds - 1);
+            missingInWindow = 0;
             framesInWindow = 0;
             windowStart = t;
         }
@@ -269,7 +288,12 @@ void Receiver::loop() {
                 info_.audio = false;
                 changed = true;
             }
-            if (second) { info_.fps = fps; info_.mbps = mbps; changed = true; }
+            if (second) {
+                info_.fps = fps; info_.mbps = mbps;
+                info_.lostPercent = lostPercent;
+                info_.networkLoss = lossSeconds > 0 && state == ReceiverInfo::Live;
+                changed = true;
+            }
         }
         if (changed && wake_) wake_();
     }
