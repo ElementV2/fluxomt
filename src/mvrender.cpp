@@ -406,7 +406,7 @@ struct Renderer::Impl {
         PreciseTimer pacer;
         int64_t lastDraw = 0, minGap = 0;
         int presents = 0, uploads = 0, followN = 0, readyTimeouts = 0, occluded = 0;
-        int64_t readyWait = 0, drawTime = 0, presentTime = 0, gpuTime = 0;
+        int64_t readyWait = 0, drawTime = 0, presentTime = 0, gpuTime = 0, uploadTime = 0, uploadBytes = 0;
         double composeHz = 0;
         ComPtr<ID3D11Query> gpuDone;
         if (log) {
@@ -485,7 +485,9 @@ struct Renderer::Impl {
                             g.bitmapW = g.pic->width; g.bitmapH = g.pic->height;
                         }
                     }
+                    const int64_t u0 = log ? QpcNow() : 0;
                     if (g.bitmap) g.bitmap->CopyFromMemory(nullptr, g.pic->bgra.data(), g.pic->stride);
+                    if (log) { uploadTime += QpcNow() - u0; uploadBytes += (int64_t)g.pic->stride * g.pic->height; }
                     if (log && g.pic->width > 0 && g.pic->height > 0) {
                         static bool wasBright = false;
                         const bool bright = g.pic->bgra[(size_t)(g.pic->height / 2) * g.pic->stride + (size_t)(g.pic->width / 2) * 4 + 1] > 128;
@@ -570,11 +572,11 @@ struct Renderer::Impl {
                 lastPresent = t;
                 presents++;
                 if (t - logAt >= QpcFreq()) {
-                    fprintf(log, "tiles %zu  presents %d  uploads %d  longest gap %.1f ms  waited for the swap chain %.0f ms (%d timeouts)  occluded %d  refresh %.1f ms  desktop composed at %.1f Hz  per frame: draw %.1f, present %.1f, graphics card %.1f ms\n",
+                    fprintf(log, "tiles %zu  presents %d  uploads %d  longest gap %.1f ms  waited for the swap chain %.0f ms (%d timeouts)  occluded %d  refresh %.1f ms  desktop composed at %.1f Hz  per frame: draw %.1f, present %.1f, graphics card %.1f ms  uploads %.1f ms for %.0f MB\n",
                             scene.tiles.size(), presents, uploads, maxGap * 1000.0 / QpcFreq(), readyWait * 1000.0 / QpcFreq(), readyTimeouts, occluded, refresh / 10'000.0, composeHz,
                             presents ? drawTime * 1000.0 / QpcFreq() / presents : 0.0, presents ? presentTime * 1000.0 / QpcFreq() / presents : 0.0,
-                            presents ? gpuTime * 1000.0 / QpcFreq() / presents : 0.0);
-                    readyWait = 0; readyTimeouts = 0; occluded = 0; drawTime = presentTime = gpuTime = 0;
+                            presents ? gpuTime * 1000.0 / QpcFreq() / presents : 0.0, uploadTime * 1000.0 / QpcFreq(), uploadBytes / 1e6);
+                    readyWait = 0; readyTimeouts = 0; occluded = 0; drawTime = presentTime = gpuTime = uploadTime = uploadBytes = 0;
                     if (followN) fprintf(log, "  following the sound: picture %.1f ms older than the sound on average (max %.1f), sound heard %.1f ms after the newest picture, refresh %.1f ms\n",
                                          followSum / followN, followMax, followBehind, refresh / 10'000.0);
                     followN = 0; followSum = 0; followMax = 0;

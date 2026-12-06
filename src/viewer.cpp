@@ -16,6 +16,7 @@
 #include "version.h"
 #include "libomt.h"
 
+#include <dxgi1_2.h>
 #include <windowsx.h>
 #include <objbase.h>
 #include <shlobj.h>
@@ -1129,7 +1130,13 @@ std::wstring AppDir() {
 // - Windows 11 slows programs that are not in front (slower cores, coarser timers): opted out.
 void TuneProcess() {
     using Fn = LONG (WINAPI*)(HANDLE, int);
-    if (HMODULE gdi = LoadLibraryExW(L"gdi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
+    // not on Intel's graphics, as OBS does: raising it there is known to do more harm than good
+    ComPtr<IDXGIFactory1> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 desc{};
+    const bool intel = SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapters1(0, &adapter)) &&
+                       SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x8086;
+    if (HMODULE gdi = intel ? nullptr : LoadLibraryExW(L"gdi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
         if (auto fn = reinterpret_cast<Fn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass")))
             if (fn(GetCurrentProcess(), 5 /* REALTIME: administrators only */) != 0 &&
                 fn(GetCurrentProcess(), 4 /* HIGH */) != 0) fn(GetCurrentProcess(), 3 /* ABOVE_NORMAL */);

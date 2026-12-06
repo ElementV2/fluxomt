@@ -133,7 +133,7 @@ Mesures sur un PC à 32 threads, Windows 11.
 | Synchronisation à l'émission | écran et son du PC : le son à 2 ms de l'image (de +1,5 à +3,6 ms sur 5 mesures), sans réglage |
 | Synchronisation dans le Multiviewer | source écoutée : son et image à 0 ms d'écart (de −2,5 à +2,0 ms sur 14 mesures, en fenêtre comme en plein écran) |
 | Multiviewer, 16 sources 720p à 60 images/s | 960 images/s affichées, 9 ms au plus entre deux affichages, 25 % d'un cœur |
-| Derrière un jeu qui occupe toute la carte graphique | FluxOMT envoie 60 images nouvelles par seconde, le Multiviewer en affiche 85 (avant : 13 et 15). Il faut pour cela que Windows leur accorde la priorité graphique temps réel, réservée aux applications lancées en administrateur, comme pour OBS |
+| Derrière un jeu qui occupe toute la carte graphique | FluxOMT envoie 60 images nouvelles par seconde, le Multiviewer en affiche 85 (avant : 13 et 15). Il faut pour cela que Windows leur accorde la priorité graphique temps réel, réservée aux applications lancées en administrateur, comme pour OBS (sur une carte graphique Intel, la priorité reste normale, comme le fait OBS) |
 
 ## Ligne de commande
 

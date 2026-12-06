@@ -833,6 +833,16 @@ private:
         std::wstring    devId;      // "off", "" (Windows default) or an endpoint id
     };
 
+    // Intel's graphics are left at normal priority, as OBS does: raising it there is known to do more
+    // harm than good. (On a laptop with two cards, a game runs on the other one anyway.)
+    static bool OnIntelGraphics() {
+        ComPtr<IDXGIFactory1> f;
+        ComPtr<IDXGIAdapter1> a;
+        DXGI_ADAPTER_DESC1 d{};
+        return SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f))) && SUCCEEDED(f->EnumAdapters1(0, &a)) &&
+               SUCCEEDED(a->GetDesc1(&d)) && d.VendorId == 0x8086;
+    }
+
     static void SetGpuPriority(bool raised) {
         // Our GPU work is tiny (one conversion a frame), but behind a game that keeps the card
         // busy it waited its turn for 60 ms and more, a picture repeated each time (measured with
@@ -844,7 +854,7 @@ private:
             return gdi ? reinterpret_cast<Fn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass")) : nullptr;
         }();
         if (!fn) return;
-        if (!raised) { fn(GetCurrentProcess(), 2 /* NORMAL */); return; }
+        if (!raised || OnIntelGraphics()) { fn(GetCurrentProcess(), 2 /* NORMAL */); return; }
         wchar_t forced[4] = {};          // FLUXOMT_GPU_CLASS=n (development): that class only
         if (GetEnvironmentVariableW(L"FLUXOMT_GPU_CLASS", forced, 4)) { fn(GetCurrentProcess(), _wtoi(forced)); return; }
         if (fn(GetCurrentProcess(), 5 /* REALTIME */) != 0 && fn(GetCurrentProcess(), 4 /* HIGH */) != 0) fn(GetCurrentProcess(), 3 /* ABOVE_NORMAL */);
@@ -2512,12 +2522,14 @@ void MainView::showSyncDialog() {
 }
 
 
-// The process keeps its cadence even when minimised: Windows must not throttle it in the
-// background. Priorities are left at normal: the capture and audio threads get theirs from MMCSS.
+// The process keeps its cadence even when minimised or hidden in the notification area (where
+// it usually streams from): Windows must not throttle it in the background, neither its speed nor,
+// since Windows 11, the timer resolution it asks for while live. Priorities are left at normal:
+// the capture and audio threads get theirs from MMCSS.
 void TuneProcess() {
     PROCESS_POWER_THROTTLING_STATE throttle{};
     throttle.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    throttle.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    throttle.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
     throttle.StateMask = 0;
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttle, sizeof(throttle));
 }
