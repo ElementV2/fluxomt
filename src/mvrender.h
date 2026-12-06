@@ -27,7 +27,7 @@ struct TileView {
 struct Scene {
     std::vector<TileView> tiles;
     float scale = 1.0f;                 // pixels per device-independent pixel
-    bool  square = false;               // full screen: no rounded corners, no selection frame
+    bool  square = false;               // full screen: no rounded corners; the selection frame on the picture
     bool  paused = false;               // the window is minimised: draw nothing
     bool  output = false;               // the output on another screen: no "click to choose" hint
     D2D1_COLOR_F background{}, accent{}, green{}, yellow{}, red{};

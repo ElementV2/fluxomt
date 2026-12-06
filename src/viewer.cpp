@@ -647,7 +647,9 @@ public:
                        (LONG)std::lround((t->r.right() - ox) * s), (LONG)std::lround((t->r.bottom() - oy) * s) };
             v.rx = t->rx;
             if (!t->address.empty()) SplitAddress(t->address, v.name, v.host);
-            v.selected = t->selected; v.dropTarget = t->dropTarget; v.hovered = t->hovered;
+            // a source alone over the whole screen needs no frame to say it is the one heard
+            v.selected = t->selected && !(fullScreen() && solo_ >= 0);
+            v.dropTarget = t->dropTarget; v.hovered = t->hovered;
             v.listening = t->listening; v.pinInfo = t->pinInfo;
             v.focusRing = t->focused && focusRingShown();
             scene.tiles.push_back(std::move(v));
@@ -702,17 +704,17 @@ public:
         refreshQuality();
         scheduleSave();
     }
-    // The "Plein écran" button: the mosaic over its own screen, or the selected source over
-    // another screen.
+    // The "Plein écran" button: the Multiviewer itself over its whole screen (the same tiles and
+    // selection, without the bar), or the selected source alone over a screen.
     void fullMenu() {
         const HMONITOR mine = MonitorFromWindow(hwnd(), MONITOR_DEFAULTTONEAREST);
         const std::vector<Screen> screens = EnumerateScreens();
         constexpr int kMosaic = 1, kClose = 2, kScreen = 100;
         std::vector<ui::MenuEntry> m;
-        ui::MenuEntry mosaic{ L"Mosaïque en plein écran (F11)" };
+        ui::MenuEntry mosaic{ L"Multiviewer en plein écran (F11)" };
         mosaic.id = kMosaic;
         m.push_back(mosaic);
-        ui::MenuEntry on{ L"Source sélectionnée sur" };
+        ui::MenuEntry on{ L"Source sélectionnée en plein écran sur" };
         for (size_t i = 0; i < screens.size(); i++) {
             std::wstring tags;
             if (screens[i].primary) tags = L"principal";
@@ -724,7 +726,7 @@ public:
         }
         m.push_back(std::move(on));
         m.push_back({ L"", false, true, true });
-        ui::MenuEntry close{ L"Fermer la sortie", false, output_ != nullptr };
+        ui::MenuEntry close{ L"Fermer la source en plein écran", false, output_ != nullptr };
         close.id = kClose;
         m.push_back(close);
         ui::ShowMenuAt(this, full_->r.x, full_->r.bottom() + 4, m, [this, screens](int id) {
@@ -772,9 +774,13 @@ protected:
             return true;
         }
         if (vk == 'M') { mute_->activate(); return true; }     // cuts the sound, or brings it back
+        // Escape closes, one at a time: a source alone, the Multiviewer in full screen, the
+        // selected source in full screen (which opens without taking the focus: its own Escape
+        // works only once it is clicked).
         if (vk == VK_ESCAPE) {
             if (solo_ >= 0) { solo_ = -1; applyLayout(); return true; }
             if (fullScreen()) { toggleFullScreen(); return true; }
+            if (output_) { closeOutput(); return true; }
         }
         return false;
     }

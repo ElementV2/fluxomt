@@ -53,18 +53,18 @@ Toutes les sources OMT du réseau (FluxOMT, vMix, OBS…) dans une seule fenêtr
 
 - **Mosaïque** : 1, 2, 2 × 2, 3 × 3, 4 × 4, 1 grande + 5, 1 grande + 7 ou 2 grandes + 4. Les nouvelles sources remplissent les vignettes libres ; glissez une vignette sur une autre pour les échanger.
 - **Léger** : chaque vignette reçoit l'aperçu intégré au flux, environ dix fois moins de débit. En **Auto**, les grandes vignettes passent en pleine qualité.
-- **Sélection** : un clic sélectionne une vignette, celle qu'on entend et que montre la sortie (touches **1** à **9**). Le clic droit ouvre le menu de la vignette sans changer la sélection ; sur une vignette vide, il ouvre la liste des sources.
-- **Son** : celui de la source sélectionnée, synchronisé avec son image : la vignette écoutée et la sortie affichent l'image de l'instant qu'on entend, d'après les dates du flux et l'horloge de la carte son. Le bouton de la barre (ou **M**) coupe et rétablit le son.
+- **Sélection** : un clic sélectionne une vignette, celle qu'on entend et que montre la source en plein écran (touches **1** à **9**). Le clic droit ouvre le menu de la vignette sans changer la sélection ; sur une vignette vide, il ouvre la liste des sources.
+- **Son** : celui de la source sélectionnée, synchronisé avec son image : la vignette écoutée et la source en plein écran affichent l'image de l'instant qu'on entend, d'après les dates du flux et l'horloge de la carte son. Le bouton de la barre (ou **M**) coupe et rétablit le son.
 - **Double-clic** : une source seule, en pleine qualité, sans reconnexion. **Échap** pour revenir.
-- **Plein écran** (F11) : la mosaïque seule, sans surcouche ; le pointeur disparaît au bout de trois secondes.
+- **Plein écran** › **Multiviewer en plein écran** (F11) : la même mosaïque sur tout l'écran, sans la barre ni les informations des vignettes ; le cadre bleu montre toujours la source sélectionnée, et le pointeur disparaît au bout de trois secondes.
 
 ![Menu d'une vignette](docs/images/multiviewer-menu.png)
 
-**Sortie sur un autre écran** : **Plein écran** › **Source sélectionnée sur** › un de vos écrans. La source sélectionnée
-y occupe tout l'écran, en pleine qualité et sans surcouche, et suit la sélection sans reconnexion. **Échap** ou un
-double-clic la ferment ; laissée ouverte, elle revient au lancement suivant.
+**Source sélectionnée en plein écran** : **Plein écran** › **Source sélectionnée en plein écran sur** › un de vos écrans. La source sélectionnée
+y occupe tout l'écran, en pleine qualité et sans surcouche, et suit la sélection sans reconnexion. **Échap** (dans le
+Multiviewer ou sur cet écran) ou un double-clic la ferment ; laissée ouverte, elle revient au lancement suivant.
 
-![Sortie sur un autre écran](docs/images/multiviewer-output.png)
+![Source sélectionnée en plein écran](docs/images/multiviewer-output.png)
 
 ## Réglages
 

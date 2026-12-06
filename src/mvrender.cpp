@@ -383,8 +383,12 @@ struct Renderer::Impl {
         // The frames go around the picture, against its outermost pixels: nothing covers it and
         // nothing is left between. A whole number of pixels wide, on pixel edges: no blur.
         const float thick = std::max(1.0f, std::round(3.0f * s)), thin = std::max(1.0f, std::round(2.0f * s));
+        // In the Multiviewer in full screen the tiles touch each other and the screen's edges: the selection
+        // frame goes on the picture's outermost pixels instead, a little thicker, so that the
+        // source heard can still be told.
         if (tv.dropTarget || tv.focusRing) StrokeRound(framed, -thick / 2, 0.0f, scene.accent, thick);
         else if (tv.selected && !scene.square) StrokeRound(framed, -thin / 2, 0.0f, scene.accent, thin);
+        else if (tv.selected && !scene.output) StrokeRound(framed, thick / 2, 0.0f, scene.accent, thick);
     }
 
     void Run() {
