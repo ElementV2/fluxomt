@@ -53,10 +53,15 @@ enum : UINT { kTrayOpen = 1, kTrayStream, kTrayQuit, kTrayMultiviewer };
 const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 // window geometry, in device-independent pixels
-constexpr float kW = 910.0f, kH = 634.0f;     // the Multiviewer's minimum size too (viewer.cpp)
-constexpr float kLeft = 20.0f, kLeftW = 410.0f, kRight = 450.0f, kRightW = 440.0f;
-constexpr float kTop = 66.0f, kRow = 40.0f, kStateTop = 388.0f, kStateRow = 30.0f, kStrip = 80.0f;
-constexpr float kBarY = 588.0f;               // 20 below the "État du flux" panel
+// The height follows the audio strips in use (layoutAudio): kH is that of the usual case, two of
+// them switched off.
+constexpr float kW = 950.0f, kH = 480.0f;     // the Multiviewer's minimum size too (viewer.cpp)
+constexpr float kLeft = 16.0f, kLeftW = 414.0f, kRight = 446.0f, kRightW = 488.0f;
+constexpr float kHeaderY = 46.0f, kTop = 78.0f, kRow = 36.0f;
+constexpr float kStateTop = 334.0f, kCellH = 45.0f;           // "État du flux": two rows of three
+constexpr float kLeftBottom = kStateTop + 2 * kCellH;          // where the left column ends
+constexpr float kStripOn = 73.0f, kStripOff = 36.0f;          // a strip in use, one switched off
+constexpr float kMixMinH = 44.0f, kSyncRowH = 46.0f;
 
 struct FpsOption { const wchar_t* label; int n, d; };
 const FpsOption kFps[] = {
@@ -389,14 +394,16 @@ struct Meter : ui::Control {
     }
 };
 
-// Bottom-left status: a red dot when live, then the state, then the source or the reason it fails.
+// Bottom-left status: a dot (red when live, grey otherwise), then the state, then the source or
+// the reason it fails.
 struct Status : ui::Control {
     bool live = false, warning = false;
     std::wstring head, tail;
     void paint(ui::Canvas& c) override {
         const Font font{ 13.0f, Weight::Regular, true };
         float x = r.x;
-        if (live) { c.circle(x + 5.0f, r.cy(), 4.5f, ui::T.red); x += 18.0f; }
+        c.circle(x + 4.0f, r.cy(), live ? 4.5f : 3.5f, live ? ui::T.red : ui::T.secondary);
+        x += 15.0f;
         c.text(head, { x, r.y, r.right() - x, r.h }, font, ui::T.secondary);
         if (!tail.empty()) {
             x += ui::TextWidth(head, font);
@@ -875,24 +882,27 @@ private:
         const Font header{ 13.0f, Weight::Semibold };
         const float rowRight = kLeft + kLeftW - 10.0f;
 
-        // ---- video
-        label(L"Vidéo", { kLeft + 6, kBar, 200, 26 }, header);
-        ui::Panel* video = panel({ kLeft, kTop, kLeftW, kRow * 7 });
-        for (int i = 1; i < 7; i++) video->separators.push_back(kTop + kRow * i);
-        const wchar_t* rows[7] = { L"Nom du flux", L"Source", L"Caméra incrustée", L"Résolution", L"Images par seconde", L"Qualité",
+        // ---- video: six rows, resolution and frame rate side by side on the fourth
+        label(L"Vidéo", { kLeft + 6, kHeaderY, 200, 26 }, header);
+        ui::Panel* video = panel({ kLeft, kTop, kLeftW, kRow * 6 });
+        for (int i = 1; i < 6; i++) video->separators.push_back(kTop + kRow * i);
+        const float splitX = kLeft + 207.0f;           // between "Résolution" and "Images/s"
+        video->rules.push_back({ splitX, kTop + kRow * 3, 1, kRow });
+        const wchar_t* rows[6] = { L"Nom du flux", L"Source", L"Caméra incrustée", L"Résolution", L"Qualité",
                                    L"Afficher le pointeur de la souris" };
-        for (int i = 0; i < 7; i++) label(rows[i], { kLeft + 14, kTop + kRow * i, 240, kRow });
+        for (int i = 0; i < 6; i++) label(rows[i], { kLeft + 14, kTop + kRow * i, i == 3 ? 120.0f : 240.0f, kRow });
+        label(L"Images/s", { splitX + 14, kTop + kRow * 3, 90, kRow });
 
         name_ = add(new ui::TextField);
-        name_->r = { rowRight - 210, kTop + 8, 210, 24 };
+        name_->r = { rowRight - 210, kTop + 6, 210, 24 };
         name_->accName = rows[0];
         name_->committed = [this] { saveSettings(); };
 
         eye_ = add(new EyeButton);
-        eye_->r = { kLeft + 14 + ui::TextWidth(rows[1], Font{}) + 6, kTop + kRow + 8, 26, 24 };
+        eye_->r = { kLeft + 14 + ui::TextWidth(rows[1], Font{}) + 6, kTop + kRow + 6, 26, 24 };
         eye_->accName = L"Aperçu de l'image envoyée";
         eye_->clicked = [this] { if (preview_) closePreview(); else showPreview(); };
-        source_ = popUp(rowRight, kTop + kRow + 8, 250, rows[1]);
+        source_ = popUp(rowRight, kTop + kRow + 6, 250, rows[1]);
         source_->refresh = [this] { devices_.RefreshSoon(); fillSources(); };
         source_->activated = [this](int i) {
             sourceId_ = source_->data[i];
@@ -901,7 +911,7 @@ private:
             showPreview();          // which one it was: see it
         };
         // a camera over the screen: placed and resized in the preview, which opens for it
-        pipCam_ = popUp(rowRight, kTop + kRow * 2 + 8, 230, rows[2]);
+        pipCam_ = popUp(rowRight, kTop + kRow * 2 + 6, 230, rows[2]);
         pipCam_->refresh = [this] { devices_.RefreshSoon(); fillPipCameras(); };
         pipCam_->activated = [this](int i) {
             overlay_->SetDevice(pipCam_->data[i]);
@@ -910,55 +920,57 @@ private:
             if (!pipCam_->data[i].empty()) showPreview();
             else refreshPreview();
         };
-        res_ = popUp(rowRight, kTop + kRow * 3 + 8, 230, rows[3]);
+        res_ = popUp(splitX - 10, kTop + kRow * 3 + 6, 100, rows[3]);
         for (const auto& r : kRes) res_->add(r.label);
         res_->activated = [this](int) { saveSettings(); refreshPreview(); };
-        fps_ = popUp(rowRight, kTop + kRow * 4 + 8, 230, rows[4]);
+        fps_ = popUp(rowRight, kTop + kRow * 3 + 6, 90, L"Images par seconde");
         for (const auto& f : kFps) fps_->add(f.label);
         fps_->activated = [this](int) { updateSync(); saveSettings(); refreshPreview(); };
 
-        quality_ = popUp(rowRight, kTop + kRow * 5 + 8, 230, rows[5]);
+        quality_ = popUp(rowRight, kTop + kRow * 4 + 6, 230, rows[4]);
         for (const wchar_t* q : kQualities) quality_->add(q);
         quality_->activated = [this](int) { saveSettings(); };
         quality_->refresh = [this] { updateQualityLabels(); };
 
         cursor_ = add(new ui::Switch);
-        cursor_->r = { rowRight - 34, kTop + kRow * 6 + 10, 34, 20 };
-        cursor_->accName = rows[6];
+        cursor_->r = { rowRight - 34, kTop + kRow * 5 + 8, 34, 20 };
+        cursor_->accName = rows[5];
         cursor_->toggled = [this](bool) { saveSettings(); refreshPreview(); };
 
-        // ---- stream state
-        label(L"État du flux", { kLeft + 6, kStateTop - 26, 200, 26 }, header);
-        ui::Panel* state = panel({ kLeft, kStateTop, kLeftW, kStateRow * 6 });
-        for (int i = 1; i < 6; i++) state->separators.push_back(kStateTop + kStateRow * i);
-        const wchar_t* captions[6] = { L"Images par seconde", L"Débit", L"Encodage", L"Connexions", L"Images perdues", L"Sortie" };
+        // ---- stream state: a grid of six cells, the caption above the value
+        label(L"État du flux", { kLeft + 6, kStateTop - 32, 200, 26 }, header);
+        ui::Panel* state = panel({ kLeft, kStateTop, kLeftW, kCellH * 2 });
+        const float cellW = std::floor(kLeftW / 3);
+        for (int c = 1; c < 3; c++) state->rules.push_back({ kLeft + cellW * c, kStateTop, 1, kCellH * 2 });
+        state->rules.push_back({ kLeft, kStateTop + kCellH, kLeftW, 1 });
+        const wchar_t* captions[6] = { L"Images/s", L"Débit réseau", L"Encodage", L"Récepteurs", L"Images perdues", L"Sortie" };
         for (int i = 0; i < 6; i++) {
-            const float y = kStateTop + kStateRow * i;
-            label(captions[i], { kLeft + 14, y, 200, kStateRow });
-            stat_[i] = label(L"—", { kLeft + kLeftW - 14 - 180, y, 180, kStateRow }, Font{ 13.0f, Weight::Regular, true }, true, ui::Align::Right);
+            const float x = kLeft + cellW * (i % 3) + 12, y = kStateTop + kCellH * (i / 3);
+            label(captions[i], { x, y + 4, cellW - 20, 18 }, Font{ 12.0f }, true);
+            stat_[i] = label(L"—", { x, y + 21, cellW - 20, 20 }, Font{ 13.0f, Weight::Regular, true });
             stat_[i]->accName = captions[i];
         }
 
-        // ---- mixer
-        label(L"Audio", { kRight + 6, kBar, 200, 26 }, header);
-        ui::Panel* mixer = panel({ kRight, kTop, kRightW, kStrip * kAudioStrips + 80 });
-        for (int i = 1; i <= kAudioStrips; i++) mixer->separators.push_back(kTop + kStrip * i);
-        mixer->separators.push_back(kTop + kStrip * kAudioStrips + 40);
-        const float stripRight = kRight + kRightW - 10.0f;
-        // the meter and fader leave room, at their right, for the strip's delay
-        const float levelX = kRight + 14 + 30 + 10, levelW = stripRight - 58 - 10 - levelX - DelayPill::kWidth - 10;
+        // ---- mixer: placed by layoutAudio, a strip switched off taking a single line
+        label(L"Audio", { kRight + 6, kHeaderY, 200, 26 }, header);
+        mixer_ = panel({ kRight, kTop, kRightW, 100 });
         for (int i = 0; i < kAudioStrips; i++) {
             Strip& s = strip_[i];
-            const float top = kTop + kStrip * i;
             const std::wstring name = kStripNames[i];
-            s.name = label(name, { kRight + 14, top + 8, 150, 24 });
+            s.mute = add(new ui::MuteButton);
+            s.mute->accName = name + L", couper";
+            s.mute->toggled = [this, i](bool on) {
+                audio_.SetMuted(i, on);
+                updateStripState(i);
+                saveSettings();
+            };
+            s.name = label(name, { 0, 0, 150, 24 });
             // Mono: for a microphone on one input of a stereo pair (the left of "Analog 7+8"),
-            // heard on both sides. Right after the name, above the mute button.
+            // heard on both sides. Right after the name.
             s.mono = add(new MonoToggle);
-            s.mono->r = { kRight + 14 + ui::TextWidth(name, Font{}) + 10, top + 11, MonoToggle::kWidth, MonoToggle::kHeight };
             s.mono->accName = name + L", mono (le son sur les deux côtés)";
             s.mono->toggled = [this, i](bool on) { audio_.SetMono(i, on); saveSettings(); };
-            s.device = popUp(stripRight, top + 8, 230, name + L", périphérique");
+            s.device = popUp(kRight + kRightW - 10.0f, 0, 230, name + L", périphérique");
             s.device->refresh = [this, i] { devices_.RefreshSoon(); fillDevices(i); };
             s.device->activated = [this, i](int index) {
                 strip_[i].devId = strip_[i].device->data[index];
@@ -966,18 +978,9 @@ private:
                 updateStripState(i);
                 saveSettings();
             };
-            s.mute = add(new ui::MuteButton);
-            s.mute->r = { kRight + 14, top + 40, 30, 24 };
-            s.mute->accName = name + L", couper";
-            s.mute->toggled = [this, i](bool on) {
-                audio_.SetMuted(i, on);
-                updateStripState(i);
-                saveSettings();
-            };
+            s.device->resized = [this] { layoutAudio(); };
             s.meter = add(new Meter);
-            s.meter->r = { levelX, top + 36, levelW, 10 };
             s.fader = add(new ui::Slider);
-            s.fader->r = { levelX, top + 47, levelW, 22 };
             s.fader->max = kFaderSteps;
             s.fader->snap = kFaderUnity;
             s.fader->value = kFaderUnity;
@@ -989,72 +992,57 @@ private:
                 strip_[i].db->repaint();
             };
             s.fader->released = [this] { saveSoon(); };
-            s.db = label(L"", { stripRight - 58, top + 36, 58, 33 }, Font{ 12.0f, Weight::Regular, true }, true, ui::Align::Right);
+            s.db = label(L"", { 0, 0, 58, 33 }, Font{ 12.0f, Weight::Regular, true }, true, ui::Align::Right);
             // its own delay: the PC's sound waits for a late microphone (Bluetooth, processed),
             // without moving the rest
             s.delay = add(new DelayPill);
-            s.delay->r = { levelX + levelW + 10, top + 44, DelayPill::kWidth, DelayPill::kHeight };
             s.delay->accName = name + L", retard";
-            s.delay->changed = [this, i](int ms) { audio_.SetStripDelay(i, ms); saveSettings(); };
+            s.delay->changed = [this, i](int ms) { audio_.SetStripDelay(i, ms); saveSettings(); layoutAudio(); };
         }
-        {
-            const float top = kTop + kStrip * kAudioStrips;
-            const std::wstring mix = L"Mix envoyé";
-            label(mix, { kRight + 14, top, 120, 40 });
-            const float x = kRight + 14 + ui::TextWidth(mix, Font{}) + 10;
-            masterMeter_ = add(new Meter);
-            masterMeter_->r = { x, top + 15, stripRight - 58 - 10 - x, 10 };
-            limiter_ = label(L"Limiteur", { stripRight - 58, top, 58, 40 }, Font{ 12.0f, Weight::Regular, true }, true, ui::Align::Right);
-            limiter_->accName = L"Limiteur";
+        mixLabel_ = label(L"Mix envoyé", { 0, 0, 120, 40 });
+        masterMeter_ = add(new Meter);
+        limiter_ = label(L"Limiteur", { 0, 0, 58, 40 }, Font{ 12.0f, Weight::Regular, true }, true, ui::Align::Right);
+        limiter_->accName = L"Limiteur";
 
-            // The picture's delay; the sound is delayed strip by strip (the pill of each strip).
-            syncLabel_ = label(L"Décalage de l'image", { kRight + 14, top + 40, 200, 40 });
-            measure_ = add(new ui::Button);
-            measure_->text = L"Mesurer…";
-            measure_->accName = L"Mesurer la synchronisation de l'image et du son";
-            measure_->r = { kRight + 14 + ui::TextWidth(L"Décalage de l'image", Font{}) + 10, top + 48, measure_->naturalWidth(), 24 };
-            measure_->clicked = [this] { showSyncDialog(); };
-            syncHint_ = label(L"", { 0, top + 40, 10, 40 }, Font{ 13.0f, Weight::Regular, true }, true, ui::Align::Right);
-            syncField_ = add(new ui::TextField);
-            syncField_->numeric = true;
-            syncField_->alignRight = true;
-            syncField_->maxLength = 3;
-            syncField_->font = Font{ 13.0f, Weight::Regular, true };
-            syncField_->accName = L"Décalage de l'image";
-            syncField_->committed = [this] { readSyncValue(); };
-            syncUnit_ = popUp(stripRight, top + 48, 120, L"Unité du décalage de l'image");
-            syncUnit_->add(L"ms");
-            syncUnit_->add(L"images");
-            syncUnit_->activated = [this](int unit) { changeSyncUnit(unit); };
-            syncUnit_->resized = [this] { layoutSync(); };
-        }
+        // The picture's delay; the sound is delayed strip by strip (the pill of each strip).
+        syncLabel_ = label(L"Décalage de l'image", { 0, 0, 200, kSyncRowH });
+        measure_ = add(new ui::Button);
+        measure_->text = L"Mesurer…";
+        measure_->accName = L"Mesurer la synchronisation de l'image et du son";
+        measure_->clicked = [this] { showSyncDialog(); };
+        syncHint_ = label(L"", { 0, 0, 10, kSyncRowH }, Font{ 13.0f, Weight::Regular, true }, true, ui::Align::Right);
+        syncField_ = add(new ui::TextField);
+        syncField_->numeric = true;
+        syncField_->alignRight = true;
+        syncField_->maxLength = 3;
+        syncField_->font = Font{ 13.0f, Weight::Regular, true };
+        syncField_->accName = L"Décalage de l'image";
+        syncField_->committed = [this] { readSyncValue(); };
+        syncUnit_ = popUp(kRight + kRightW - 10.0f, 0, 120, L"Unité du décalage de l'image");
+        syncUnit_->add(L"ms");
+        syncUnit_->add(L"images");
+        syncUnit_->activated = [this](int unit) { changeSyncUnit(unit); };
+        syncUnit_->resized = [this] { layoutSync(); };
 
-        // ---- bottom bar (help first: Tab follows the reading order)
+        // ---- bottom bar (help first: Tab follows the reading order); placed by layoutAudio
         help_ = add(new ui::Button);
         help_->text = L"OBS / vMix…";
         help_->accName = L"OBS et vMix : recevoir et envoyer en OMT";
+        help_->clicked = [this] { showReceiveDialog(); };
         start_ = add(new ui::Button);
         start_->kind = ui::Button::Primary;
         start_->text = L"Démarrer le flux";
-        start_->r = { kW - 20 - 150, kBarY, 150, 28 };
         start_->clicked = [this] { live_ ? stopStream() : startStream(); };
-        const float helpW = help_->naturalWidth();
-        help_->r = { start_->r.x - 10 - helpW, kBarY, helpW, 28 };
-        help_->clicked = [this] { showReceiveDialog(); };
         options_ = add(new ui::Button);
         options_->text = L"Options…";
-        const float optionsW = options_->naturalWidth();
-        options_->r = { help_->r.x - 10 - optionsW, kBarY, optionsW, 28 };
         options_->clicked = [this] { showOptions(); };
         multiviewer_ = add(new ui::Button);
         multiviewer_->text = L"Multiviewer";
         multiviewer_->accName = L"Ouvrir FluxOMT Multiviewer";
-        const float mvW = multiviewer_->naturalWidth();
-        multiviewer_->r = { options_->r.x - 10 - mvW, kBarY, mvW, 28 };
         multiviewer_->clicked = [this] { openMultiviewer(); };
         status_ = add(new Status);
-        status_->r = { kLeft + 6, kBarY, multiviewer_->r.x - kLeft - 20, 28 };
         status_->accName = L"État";
+        layoutAudio();
 
         defaultAction = [this] { if (!live_) startStream(); };
         canClose = [this] {
@@ -1102,12 +1090,71 @@ private:
         repaint();
     }
     void layoutSync() {
-        const float y = kTop + kStrip * kAudioStrips + 40;
-        syncField_->r = { syncUnit_->r.x - 6 - 48, y + 8, 48, 24 };
+        const float y = syncTop_;
+        syncField_->r = { syncUnit_->r.x - 6 - 54, y + 11, 54, 24 };
         const float hintW = ui::TextWidth(syncHint_->text, syncHint_->font);
-        syncHint_->r = { syncField_->r.x - 10 - hintW, y, hintW, 40 };
-        // the equivalence in the other unit only where it does not run into the button
-        syncHint_->visible = !measure_ || syncHint_->r.x >= measure_->r.right() + 8;
+        syncHint_->r = { syncField_->r.x - 10 - hintW, y, hintW, kSyncRowH };
+        // the equivalence in the other unit only when there is a delay to convert, and only where
+        // it does not run into the button
+        syncHint_->visible = syncValue_ > 0 && (!measure_ || syncHint_->r.x >= measure_->r.right() + 8);
+    }
+
+    // Places the audio strips, the mix and the picture's delay, then the bottom bar, and fits the
+    // window's height. A strip in use has its name line, then its meter and fader; one switched
+    // off only its name line (and its delay, when it has one). The mix line takes the room left so
+    // that the two columns end together; with more strips in use the window grows instead.
+    void layoutAudio() {
+        if (!mixer_) return;
+        const float stripRight = kRight + kRightW - 10.0f;
+        const float levelX = kRight + 14, levelW = stripRight - 58 - 5 - DelayPill::kWidth - 11 - levelX;
+        float y = kTop;
+        mixer_->separators.clear();
+        for (int i = 0; i < kAudioStrips; i++) {
+            Strip& s = strip_[i];
+            const bool on = s.devId != L"off";
+            const float h = on ? kStripOn : kStripOff;
+            const float cy = y + (on ? 20.0f : h / 2);         // the name line
+            s.mute->r = { kRight + 12, cy - 11, 28, 22 };
+            s.name->r = { kRight + 48, cy - 12, 150, 24 };
+            s.mono->r = { kRight + 48 + ui::TextWidth(s.name->text, Font{}) + 8, cy - MonoToggle::kHeight / 2,
+                          MonoToggle::kWidth, MonoToggle::kHeight };
+            s.device->r.y = cy - 12;
+            s.meter->visible = s.fader->visible = s.db->visible = on;
+            s.meter->r = { levelX, y + 40, levelW, 10 };
+            s.fader->r = { levelX, y + 49, levelW, 22 };
+            s.db->r = { stripRight - 58, y + 36, 58, 33 };
+            // switched off, the delay stays in sight only when there is one, before the device
+            s.delay->visible = on || s.delay->ms > 0;
+            s.delay->r = on ? Rect{ levelX + levelW + 11, y + 43, DelayPill::kWidth, DelayPill::kHeight }
+                            : Rect{ s.device->r.x - 8 - DelayPill::kWidth, cy - DelayPill::kHeight / 2, DelayPill::kWidth, DelayPill::kHeight };
+            y += h;
+            mixer_->separators.push_back(y);
+        }
+        const float mixH = std::max(kMixMinH, kLeftBottom - y - kSyncRowH);
+        mixLabel_->r = { kRight + 14, y, 120, mixH };
+        const float mx = kRight + 14 + ui::TextWidth(mixLabel_->text, Font{}) + 10;
+        masterMeter_->r = { mx, y + mixH / 2 - 5, stripRight - 58 - 10 - mx, 10 };
+        limiter_->r = { stripRight - 58, y, 58, mixH };
+        y += mixH;
+        mixer_->separators.push_back(y);
+        syncTop_ = y;
+        syncLabel_->r = { kRight + 14, y, 200, kSyncRowH };
+        measure_->r = { kRight + 14 + ui::TextWidth(syncLabel_->text, Font{}) + 10, y + 11, measure_->naturalWidth(), 24 };
+        syncUnit_->r.y = y + 11;
+        y += kSyncRowH;
+        mixer_->r = { kRight, kTop, kRightW, y - kTop };
+
+        const float barY = std::max(kLeftBottom, y) + 13;
+        start_->r = { kW - 16 - 148, barY, 148, 28 };
+        const float helpW = help_->naturalWidth(), optionsW = options_->naturalWidth(), mvW = multiviewer_->naturalWidth();
+        help_->r = { start_->r.x - 10 - helpW, barY, helpW, 28 };
+        options_->r = { help_->r.x - 10 - optionsW, barY, optionsW, 28 };
+        multiviewer_->r = { options_->r.x - 10 - mvW, barY, mvW, 28 };
+        status_->r = { kLeft + 10, barY, multiviewer_->r.x - kLeft - 20, 28 };
+        layoutSync();
+        const float h = barY + 28 + 14;
+        if (std::fabs(h - height()) > 0.5f) resize(kW, h);
+        repaint();
     }
     void readSyncValue() {
         syncValue_ = _wtoi(syncField_->text().c_str());
@@ -1344,7 +1391,7 @@ private:
         st.fader->enabled = enabled;
         st.db->enabled = enabled;
         st.meter->active = enabled && !st.mute->on;
-        repaint();
+        layoutAudio();          // switched on or off: the strip takes two lines or one
     }
 
     // ---------------------------------------------------------------- frame rate
@@ -1838,21 +1885,29 @@ private:
         const int64_t now = QpcNow();
         const double dt = (double)(now - lastStatsAt_) / QpcFreq();
         if (dt < 0.2) return;
-        const uint64_t frames = video_.stats.framesSent.load(), bytes = video_.stats.bytesSent.load();
+        // FluxOMT's libomt adds to the video statistics: the receivers, not the connections (each
+        // receiver opens a video and an audio connection) in Reserved1, those in preview in
+        // Reserved2, and in Reserved3 the bytes sent to other computers. The data rate shown is
+        // that one, what crosses the network card: a receiver on this PC costs the network nothing.
+        OMTStatistics vs{};
+        omt_send_getvideostatistics(sender_, &vs);
+        const uint64_t frames = video_.stats.framesSent.load(), bytes = (uint64_t)std::max<int64_t>(0, vs.Reserved3);
         // a counter that went back (another sender) gives no rate for this once, not a huge one
         const double fps = frames >= lastFrames_ ? (frames - lastFrames_) / dt : 0.0;
         const double mbps = bytes >= lastBytes_ ? (bytes - lastBytes_) * 8.0 / dt / 1'000'000.0 : 0.0;
         lastFrames_ = frames; lastBytes_ = bytes; lastStatsAt_ = now;
         const int connections = omt_send_connections(sender_);
+        const int receivers = vs.Reserved1 > 0 ? (int)vs.Reserved1 : (connections + 1) / 2;
+        const int previews = (int)std::clamp<int64_t>(vs.Reserved2, 0, receivers);
         const int w = video_.stats.width.load(), h = video_.stats.height.load();
         // Nobody connected: nothing is encoded nor sent (FluxOMT waits for a receiver), and the
-        // lines say so rather than showing a dash.
+        // cells say so rather than showing a dash.
         const bool waiting = connections <= 0;
         const std::wstring values[6] = {
             waiting ? L"en pause" : Fr(fps, 2),
             waiting ? L"0 Mb/s" : Fr(mbps, 0) + L" Mb/s",
             waiting ? L"en pause" : Fr(video_.stats.encodeMicros.load() / 1000.0, 1) + L" ms",
-            waiting ? L"en attente d'un récepteur" : std::to_wstring(connections),
+            waiting ? L"aucun" : std::to_wstring(receivers) + (previews > 0 ? L" · " + std::to_wstring(previews) + L" en aperçu" : L""),
             std::to_wstring(video_.stats.framesDropped.load() + video_.stats.ticksLate.load()),
             w > 0 ? std::to_wstring(w) + L" × " + std::to_wstring(h) : L"—",
         };
@@ -2056,6 +2111,9 @@ private:
     void showSyncDialog();
     ui::Button* help_ = nullptr;
     ui::Label*  stat_[6] = {};
+    ui::Panel*  mixer_ = nullptr;
+    ui::Label*  mixLabel_ = nullptr;
+    float       syncTop_ = 0;           // the top of the picture's delay line (layoutAudio)
     Status*     status_ = nullptr;
     Strip       strip_[kAudioStrips];
     Meter*      masterMeter_ = nullptr;

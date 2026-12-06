@@ -1128,7 +1128,6 @@ struct VideoEngine::Impl {
         constexpr size_t kMaxDelayedBytes = 768ull << 20;
         const int64_t halfTick = kTicksPerSecond * cfg.fpsD / cfg.fpsN / 2;
         int64_t lastSentTs = INT64_MIN;
-        int statsEvery = 0;
 
         auto giveBack = [&](int slot) {
             std::lock_guard<std::mutex> lock(mx);
@@ -1169,12 +1168,6 @@ struct VideoEngine::Impl {
             stats->encodeMicros = prev ? (prev * 7 + us) / 8 : us;
             stats->framesEncoded++;
             if (rc > 0) stats->framesSent++;
-            if (++statsEvery >= 15) {       // the interface reads it twice a second
-                statsEvery = 0;
-                OMTStatistics vs{};
-                omt_send_getvideostatistics(sender, &vs);
-                stats->bytesSent = (uint64_t)vs.BytesSent;
-            }
         };
         auto dropDelayed = [&]() {
             delayed.clear();
@@ -1413,7 +1406,7 @@ bool VideoEngine::Start(void* sender, const VideoConfig& cfg, int64_t originQpc,
     Stop();
     auto d = new Impl();
     d->stats = &stats;
-    stats.framesSent = 0; stats.framesEncoded = 0; stats.framesDropped = 0; stats.framesRepeated = 0; stats.ticksLate = 0; stats.bytesSent = 0;
+    stats.framesSent = 0; stats.framesEncoded = 0; stats.framesDropped = 0; stats.framesRepeated = 0; stats.ticksLate = 0;
     stats.encodeMicros = 0; stats.width = 0; stats.height = 0; stats.captureOk = false;
     d->sender = static_cast<omt_send_t*>(sender);
     d->delay = &delay_;

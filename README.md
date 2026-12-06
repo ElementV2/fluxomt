@@ -77,7 +77,7 @@ Multiviewer ou sur cet écran) ou un double-clic la ferment ; laissée ouverte, 
 | Qualité | Automatique (suit les récepteurs), Économique, Standard, Haute, avec le débit estimé de chacune |
 | Pistes audio | 2 sons du PC (une sortie audio, **Une application** ou **Tout le son sauf** une application) et 2 entrées ; niveau de −48 à +12 dB, coupure, **Mono**, **retard** propre à la piste (jusqu'à 500 ms ; double-clic sur la pastille pour le saisir) ; mix 48 kHz stéréo limité à −1 dBFS |
 | Décalage de l'image | retarder l'image jusqu'à 500 ms, en millisecondes ou en images, en direct ; le son se décale piste par piste (le **retard** de chaque piste). Pour un micro qui arrive 80 ms en retard (Bluetooth, traité) : image et piste du son du PC retardées de 80 ms, et tout repart ensemble |
-| État du flux | images par seconde, débit total envoyé, temps d'encodage, récepteurs connectés |
+| État du flux | images par seconde, débit réseau (ce qui part vers les autres PC ; un récepteur sur le même PC n'en consomme pas), temps d'encodage, récepteurs connectés et combien en aperçu |
 
 **Options…** : lancement avec Windows, démarrage réduit, démarrage automatique du flux, zone de notification,
 mises à jour et carte réseau.

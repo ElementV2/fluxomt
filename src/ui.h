@@ -162,6 +162,7 @@ struct Label : Control {
 // A rounded panel; `separators` are the y positions of the hairlines between its rows.
 struct Panel : Control {
     std::vector<float> separators;
+    std::vector<Rect>  rules;       // other hairlines, edge to edge (a grid, a row split in two)
     void paint(Canvas& c) override;
 };
 

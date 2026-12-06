@@ -533,8 +533,11 @@ extern "C" {
     * Retrieve statistics for video and audio.
     * 
     * FluxOMT build: for video, BytesSent and BytesSentSinceLast are for all receivers together
-    * (BytesSent includes receivers that have disconnected); the other fields are those of the
-    * first connected receiver.
+    * (BytesSent includes receivers that have disconnected); Reserved1 is the number of receivers
+    * connected and Reserved2 how many of them take the preview only (omt_send_connections counts
+    * connections: a receiver opens one for video and one for audio); Reserved3 is the part of
+    * BytesSent that went to other computers (what crosses the network card); the other fields
+    * are those of the first connected receiver.
     */
     void omt_send_getvideostatistics(omt_send_t* instance, OMTStatistics* stats);
     void omt_send_getaudiostatistics(omt_send_t* instance, OMTStatistics* stats);

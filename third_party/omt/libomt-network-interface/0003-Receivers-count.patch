@@ -1,0 +1,176 @@
+From a6cff7a3e91ccefdfcca0073b9b42fbcdb56431e Mon Sep 17 00:00:00 2001
+From: FluxOMT <fluxomt@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:28:13 +0100
+Subject: [PATCH] Video statistics: receivers connected, how many take the
+ preview, bytes sent over the network
+
+---
+ src/OMTChannel.cs     | 24 +++++++++++++++++++++++-
+ src/OMTPublicTypes.cs | 11 +++++++++++
+ src/OMTSend.cs        | 43 +++++++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 75 insertions(+), 3 deletions(-)
+
+diff --git a/src/OMTChannel.cs b/src/OMTChannel.cs
+index accbd7a..9a07a97 100644
+--- a/src/OMTChannel.cs
++++ b/src/OMTChannel.cs
+@@ -66,11 +66,28 @@ namespace libomtnet
+ 
+         public string RedirectAddress {  get { return redirectAddress;  } }
+         public IPEndPoint RemoteEndPoint { get { return endPoint; } }
+-        
++
++        /// <summary>
++        /// The other end is on this computer (loopback, or this computer's own address): what goes
++        /// through this connection never reaches the network card.
++        /// </summary>
++        public bool SameComputer { get { return sameComputer; } }
++        private bool sameComputer;
++
+         public OMTChannel(Socket sck, OMTFrameType receiveFrameType, AutoResetEvent frameReady, AutoResetEvent metadataReady, bool metadataServer)
+         {
+             socket = sck;
+             endPoint = (IPEndPoint)sck.RemoteEndPoint;
++            try
++            {
++                IPEndPoint local = sck.LocalEndPoint as IPEndPoint;
++                IPAddress remoteAddress = endPoint != null ? endPoint.Address : null;
++                IPAddress localAddress = local != null ? local.Address : null;
++                if (remoteAddress != null && remoteAddress.IsIPv4MappedToIPv6) remoteAddress = remoteAddress.MapToIPv4();
++                if (localAddress != null && localAddress.IsIPv4MappedToIPv6) localAddress = localAddress.MapToIPv4();
++                sameComputer = remoteAddress != null && (IPAddress.IsLoopback(remoteAddress) || remoteAddress.Equals(localAddress));
++            }
++            catch (Exception) { sameComputer = false; }
+ 
+             socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.NoDelay, true);
+             socket.SendBufferSize = OMTConstants.NETWORK_SEND_BUFFER;
+@@ -184,6 +201,11 @@ namespace libomtnet
+             return false;
+         }
+ 
++        /// <summary>
++        /// The receiver asked for the preview layer only (CHANNEL_PREVIEW_VIDEO_ON).
++        /// </summary>
++        public bool Preview { get { return preview; } }
++
+         public int Send(OMTFrame frame)
+         {
+             lock (sendSync)
+diff --git a/src/OMTPublicTypes.cs b/src/OMTPublicTypes.cs
+index 55aec7e..6ef45b5 100644
+--- a/src/OMTPublicTypes.cs
++++ b/src/OMTPublicTypes.cs
+@@ -204,6 +204,14 @@ namespace libomtnet
+         public long CodecTime;
+         public long CodecTimeSinceLast;
+ 
++        // A sender's video statistics only (0 elsewhere), in Reserved1 to Reserved3 of the C
++        // structure: the receivers connected (each one opens a video and an audio connection,
++        // counted once together), how many of them take the preview layer only, and the part of
++        // BytesSent that went to other computers (the rest never reaches the network card).
++        public long Receivers;
++        public long PreviewReceivers;
++        public long NetworkBytesSent;
++
+         public void ToIntPtr(IntPtr ptr)
+         {
+             if (ptr != IntPtr.Zero)
+@@ -217,6 +225,9 @@ namespace libomtnet
+                 Marshal.WriteInt64(ptr + 48, FramesDropped);
+                 Marshal.WriteInt64(ptr + 56, CodecTime);
+                 Marshal.WriteInt64(ptr + 64, CodecTimeSinceLast);
++                Marshal.WriteInt64(ptr + 72, Receivers);
++                Marshal.WriteInt64(ptr + 80, PreviewReceivers);
++                Marshal.WriteInt64(ptr + 88, NetworkBytesSent);
+             }
+         }
+     }
+diff --git a/src/OMTSend.cs b/src/OMTSend.cs
+index c9cd9bc..0bf8c31 100644
+--- a/src/OMTSend.cs
++++ b/src/OMTSend.cs
+@@ -42,6 +42,7 @@ namespace libomtnet
+         private Socket listener;
+         private OMTChannel[] channels = { };
+         private long closedVideoBytes;      // sent to video receivers that have since disconnected
++        private long closedNetworkBytes;    // the part of it sent to other computers
+         private object channelsLock = new object();
+         private OMTDiscovery discovery;
+         private OMTDiscoveryServer discoveryServer;
+@@ -138,7 +139,7 @@ namespace libomtnet
+                 OMTChannel[] ch = channels;
+                 OMTStatistics first = new OMTStatistics();
+                 bool found = false;
+-                long total = closedVideoBytes, sinceLast = 0;
++                long total = closedVideoBytes, sinceLast = 0, network = closedNetworkBytes;
+                 if (ch != null)
+                 {
+                     foreach (OMTChannel c in ch)
+@@ -147,6 +148,7 @@ namespace libomtnet
+                         OMTStatistics s = c.GetStatistics();
+                         total += s.BytesSent;
+                         sinceLast += s.BytesSentSinceLast;
++                        if (!c.SameComputer) network += s.BytesSent;
+                         if (!found && c.Connected)
+                         {
+                             first = s;
+@@ -164,10 +166,45 @@ namespace libomtnet
+                 }
+                 first.BytesSent = total;
+                 first.BytesSentSinceLast = sinceLast;
++                first.NetworkBytesSent = network;
++                CountReceivers(ch, out first.Receivers, out first.PreviewReceivers);
+                 return first;
+             }
+         }
+ 
++        /// <summary>
++        /// A receiver opens one connection for video (and metadata) and one for audio. Grouped by
++        /// the address they come from, each address has as many receivers as it has connections of
++        /// the more numerous kind: two receivers on one computer, each with video and audio, are
++        /// two. A connection that has subscribed to nothing yet is not counted.
++        /// </summary>
++        private static void CountReceivers(OMTChannel[] ch, out long receivers, out long previews)
++        {
++            receivers = 0;
++            previews = 0;
++            if (ch == null) return;
++            Dictionary<string, int[]> perAddress = new Dictionary<string, int[]>();
++            foreach (OMTChannel c in ch)
++            {
++                if (!c.Connected) continue;
++                bool video = c.IsVideo(), audio = c.IsAudio();
++                bool metadataOnly = !video && !audio && c.IsMetadata();
++                if (!video && !audio && !metadataOnly) continue;
++                IPEndPoint ep = c.RemoteEndPoint;
++                string key = ep != null ? ep.Address.ToString() : "";
++                int[] n;
++                if (!perAddress.TryGetValue(key, out n))
++                {
++                    n = new int[2];
++                    perAddress.Add(key, n);
++                }
++                if (video || metadataOnly) n[0]++;
++                else n[1]++;
++                if (video && c.Preview) previews++;
++            }
++            foreach (int[] n in perAddress.Values) receivers += Math.Max(n[0], n[1]);
++        }
++
+         public override OMTStatistics GetAudioStatistics()
+         {
+             OMTChannel[] ch = channels;
+@@ -477,7 +514,9 @@ namespace libomtnet
+                         channels = list.ToArray();
+                         if (channel.IsVideo())
+                         {
+-                            closedVideoBytes += channel.GetStatistics().BytesSent;
++                            long sent = channel.GetStatistics().BytesSent;
++                            closedVideoBytes += sent;
++                            if (!channel.SameComputer) closedNetworkBytes += sent;
+                         }
+                         channel.Changed -= Channel_Changed;
+                         channel.Dispose();
+-- 
+2.47.1.windows.2
+

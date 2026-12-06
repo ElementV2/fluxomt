@@ -839,6 +839,7 @@ void Panel::paint(Canvas& c) {
     c.fillRound(r, 10, T.group);
     c.strokeRound(r, 10, T.groupBorder);
     for (float y : separators) c.fill({ r.x + 14, y, r.w - 28, 1 }, T.separator);
+    for (const Rect& rule : rules) c.fill(rule, T.separator);
 }
 
 int PopUp::find(const std::wstring& value) const {

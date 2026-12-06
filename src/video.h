@@ -23,7 +23,6 @@ struct VideoStats {
     std::atomic<uint64_t> framesDropped{0};   // ticks not sent: the sender was behind, or the delay buffer full
     std::atomic<uint64_t> framesRepeated{0};  // a new picture was not ready in time: the previous one went out again
     std::atomic<uint64_t> ticksLate{0};       // capture ticks skipped after a system stall
-    std::atomic<uint64_t> bytesSent{0};       // as counted by libomt, all receivers together
     std::atomic<int> encodeMicros{0};         // time spent in omt_send (encode + queue)
     std::atomic<int> width{0}, height{0};
     std::atomic<bool> captureOk{false};
