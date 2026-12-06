@@ -1610,12 +1610,7 @@ private:
         sw[2]->toggled = [](bool on) { IniSet(L"app", L"autoStream", on ? L"1" : L"0"); };
         sw[3]->toggled = [this](bool on) { trayMinimize_ = on; IniSet(L"app", L"trayMinimize", on ? L"1" : L"0"); };
         sync();
-        float y = top + rowH * 4 + 10;
-        ui::Label* note = dlg.label(L"Les deux réglages du milieu s'appliquent au lancement avec Windows. L'icône dans la zone de "
-                                    L"notification rouvre la fenêtre ; son clic droit démarre ou arrête le flux, ou quitte.",
-                                    { margin + 6, y, panelW - 12, 48 }, Font{ 11.0f }, true);
-        note->wrap = true;
-        y += 48 + 10;
+        float y = top + rowH * 4 + 14;
 
         // updates
         ui::Panel* updates = dlg.panel({ margin, y, panelW, rowH * 2 });
@@ -1700,12 +1695,7 @@ private:
             IniSet(L"network", L"interface", nic->data[i]);
             ApplyAdapter();
         };
-        y += rowH + 6;
-        ui::Label* nicNote = dlg.label(L"Le flux n'est annoncé et accepté que par cette carte (un VLAN vidéo par exemple). "
-                                       L"S'applique au prochain démarrage du flux ; le Multiviewer la suit à son prochain lancement.",
-                                       { margin + 6, y, panelW - 12, 48 }, Font{ 11.0f }, true);
-        nicNote->wrap = true;
-        y += 48 + 8;
+        y += rowH + 18;
 
         auto* done = dlg.add(new ui::Button);
         done->text = L"OK";
@@ -2046,66 +2036,67 @@ private:
     // frames/s: from the same estimate as the "Qualité" line, with a quarter kept in reserve
     // (each picture leaves in one burst, and the network carries other things too).
     void showNetworkHelp() {
-        const float width = 470.0f, margin = 24.0f, textW = width - 2 * margin;
+        const float width = 450.0f, margin = 24.0f, textW = width - 2 * margin;
         ui::View dlg(this, L"Capacité du réseau", width, 100, false);
-        float y = kBar + 4;
-        auto paragraph = [&](const std::wstring& markup, bool note) {
-            auto* p = dlg.add(new Paragraph);
-            p->markup = markup;
-            p->accName = ui::StripMarkup(markup);
-            if (note) { p->font = Font{ 12.0f }; p->secondary = true; }
-            const float h = ui::RichHeight(p->markup, p->font, textW);
-            p->r = { margin, y, textW, h };
-            y += h;
-        };
-        paragraph(L"Combien de flux en <b>pleine qualité</b> une carte réseau fait passer, à 60 images par seconde. "
-                  L"Chaque case : qualité <b>Standard</b> · <b>Haute</b>.", false);
-        y += 12;
+        float y = kBar + 6;
+        dlg.label(L"Combien de flux passent sur votre réseau", { margin, y, textW, 24 }, Font{ 17.0f, Weight::Semibold });
+        y += 26;
+        dlg.label(L"Qualité Standard · 60 images par seconde · un flux par récepteur", { margin, y, textW, 18 }, Font{ 12.0f }, true);
+        y += 30;
 
+        // one number per cell: the full-quality streams at 60 frames/s, Standard quality
         const double links[3] = { 1000, 2500, 5000 };
         const wchar_t* linkNames[3] = { L"1 Gb/s", L"2,5 Gb/s", L"5 Gb/s" };
-        struct Size { const wchar_t* label; int w, h; };
-        const Size sizes[3] = { { L"1920 × 1080", 1920, 1080 }, { L"2560 × 1440", 2560, 1440 }, { L"3840 × 2160", 3840, 2160 } };
-        const float rowH = 30.0f, firstW = 168.0f, colW = (textW - firstW) / 3;
-        ui::Panel* table = dlg.panel({ margin, y, textW, rowH * 5 });
-        for (int i = 1; i < 5; i++) table->separators.push_back(y + rowH * i);
+        struct Size { const wchar_t* label; const wchar_t* tag; int w, h; };
+        const Size sizes[3] = { { L"1920 × 1080", L"Full HD", 1920, 1080 }, { L"2560 × 1440", L"QHD", 2560, 1440 },
+                                { L"3840 × 2160", L"4K", 3840, 2160 } };
+        const float headH = 30.0f, rowH = 40.0f, firstW = 160.0f, colW = (textW - firstW) / 3;
+        ui::Panel* table = dlg.panel({ margin, y, textW, headH + rowH * 3 });
+        for (int i = 0; i < 3; i++) table->separators.push_back(y + headH + rowH * i);
         for (int c = 0; c < 3; c++)
-            dlg.label(linkNames[c], { margin + firstW + colW * c, y, colW, rowH }, Font{ 12.0f, Weight::Semibold }, true, ui::Align::Center);
+            dlg.label(linkNames[c], { margin + firstW + colW * c, y, colW, headH }, Font{ 12.0f, Weight::Semibold }, true, ui::Align::Center);
         auto streams = [](double link, double mbps) { return (int)std::floor(link * 0.75 / std::max(1.0, mbps)); };
-        const Font cell{ 13.0f, Weight::Regular, true };
         for (int r = 0; r < 3; r++) {
-            const float ry = y + rowH * (r + 1);
-            dlg.label(sizes[r].label, { margin + 14, ry, firstW - 14, rowH }, cell);
+            const float ry = y + headH + rowH * r;
+            const Font name{ 14.0f, Weight::Medium, true };
+            dlg.label(sizes[r].label, { margin + 14, ry, 100, rowH }, name);
+            dlg.label(sizes[r].tag, { margin + 14 + ui::TextWidth(sizes[r].label, name) + 6, ry, 60, rowH }, Font{ 12.0f }, true);
             for (int c = 0; c < 3; c++) {
-                const int standard = streams(links[c], EstimatedMbps(sizes[r].w, sizes[r].h, 60.0, 1));
-                const int high = streams(links[c], EstimatedMbps(sizes[r].w, sizes[r].h, 60.0, 2));
-                ui::Label* l = dlg.label(std::to_wstring(standard) + L" · " + std::to_wstring(high),
-                                         { margin + firstW + colW * c, ry, colW, rowH }, cell, false, ui::Align::Center);
-                l->accName = std::wstring(sizes[r].label) + L", " + linkNames[c] + L", Standard puis Haute";
+                const int n = streams(links[c], EstimatedMbps(sizes[r].w, sizes[r].h, 60.0, 1));
+                ui::Label* l = dlg.label(std::to_wstring(n), { margin + firstW + colW * c, ry, colW, rowH },
+                                         Font{ 18.0f, Weight::Semibold, true }, false, ui::Align::Center);
+                l->accName = std::wstring(sizes[r].label) + L", " + linkNames[c] + L", flux";
             }
         }
-        {
-            // the Multiviewer's preview: about a tenth of the 1080p Standard rate, 16 tiles at most
-            const float ry = y + rowH * 4;
-            dlg.label(L"Multiviewer en aperçu", { margin + 14, ry, firstW - 14, rowH }, cell);
-            const double preview = EstimatedMbps(1920, 1080, 60.0, 1) / 10.0;
-            for (int c = 0; c < 3; c++) {
-                ui::Label* l = dlg.label(std::to_wstring(std::min(16, streams(links[c], preview))),
-                                         { margin + firstW + colW * c, ry, colW, rowH }, cell, false, ui::Align::Center);
-                l->accName = std::wstring(L"Multiviewer en aperçu, ") + linkNames[c];
-            }
+        y += headH + rowH * 3 + 18;
+
+        // how to adapt it: two rules, and the Multiviewer
+        const float ruleH = 34.0f;
+        const wchar_t* rules[3][2] = {
+            { L"En 30 images par seconde", L"2 × plus de flux" },
+            { L"En qualité Haute", L"environ 1,5 × moins" },
+            { L"Multiviewer en aperçu", L"16 vignettes, même en 1 Gb/s" },
+        };
+        ui::Panel* adapt = dlg.panel({ margin, y, textW, ruleH * 3 });
+        for (int i = 1; i < 3; i++) adapt->separators.push_back(y + ruleH * i);
+        for (int i = 0; i < 3; i++) {
+            const float ry = y + ruleH * i;
+            dlg.label(rules[i][0], { margin + 14, ry, 200, ruleH });
+            ui::Label* v = dlg.label(rules[i][1], { margin + 200, ry, textW - 214, ruleH }, Font{ 13.0f, Weight::Semibold }, false, ui::Align::Right);
+            v->accName = rules[i][0];
         }
-        y += rowH * 5 + 14;
-        paragraph(L"<b>Envoi</b> : chaque récepteur reçoit sa propre copie. Ces chiffres limitent le nombre de récepteurs de ce PC.", false);
-        y += 6;
-        paragraph(L"<b>Réception</b> : les flux s'additionnent sur le PC qui reçoit (vMix, OBS, Multiviewer).", false);
-        y += 6;
-        paragraph(L"<b>Même PC</b> : un récepteur sur ce PC ne passe pas par la carte réseau et ne compte pas.", false);
-        y += 10;
-        paragraph(L"Pour une image typique (jeu, caméra), avec un quart de marge ; un bureau fixe consomme bien moins. "
-                  L"En 30 images par seconde, environ le double. Wi-Fi déconseillé. Quand une carte sature, l'état "
-                  L"indique « réseau saturé » et les récepteurs perdent des images.", true);
-        y += 18;
+        y += ruleH * 3 + 14;
+
+        auto* note = dlg.add(new Paragraph);
+        note->markup = L"Chaque récepteur reçoit sa propre copie ; un récepteur sur ce PC ne passe pas par le réseau. "
+                       L"Image typique (jeu, caméra), un quart de marge gardé. Wi-Fi déconseillé.";
+        note->accName = ui::StripMarkup(note->markup);
+        note->font = Font{ 12.0f };
+        note->secondary = true;
+        const float noteH = ui::RichHeight(note->markup, note->font, textW);
+        note->r = { margin, y, textW, noteH };
+        y += noteH + 18;
+
         auto* close = dlg.add(new ui::Button);
         close->text = L"Fermer";
         close->accName = close->text;
@@ -2120,20 +2111,16 @@ private:
 
     void showReceiveDialog() {
         const float width = 580.0f, margin = 24.0f, textW = width - 2 * margin;
-        std::wstring source = live_ && !address_.empty() ? address_ : ComputerName() + L" (" + Trim(name_->text()) + L")";
         const std::wstring paragraphs[] = {
-            L"Sur le réseau, ce flux s'appelle <b>" + ui::Escape(source) + L"</b>.",
             L"<b>Recevoir ce flux</b>",
-            L"<b>vMix</b> (29 ou plus) : <i>Add Input</i> › <i>NDI / OMT / Desktop Capture</i> › la source.\n"
-            L"<b>OBS</b> (31 ou plus) : plugin OMT (ci-dessous), puis <i>Sources</i> › <b>+</b> › <i>OMT Source</i>.",
+            L"<b>vMix</b> (29 ou plus) : Add Input › NDI / OMT / Desktop Capture › la source.\n"
+            L"<b>OBS</b> (31 ou plus) : plugin OMT (ci-dessous), puis Sources › <b>+</b> › OMT Source.",
             L"<b>Envoyer en OMT</b> — pour le Multiviewer, ou un autre PC",
-            L"<b>vMix</b> : <i>Settings</i> › <i>Outputs / NDI / OMT / SRT</i> › bouton <i>OMT</i> d'<i>Output 1</i>.\n"
-            L"<b>OBS</b> : plugin OMT, puis <i>Outils</i> › <i>OMT Output Settings</i> › <i>Output Enabled</i>. "
-            L"Le son envoyé est celui de la piste 1 (<i>Propriétés audio avancées</i>).",
-            L"<b>Réseau</b> : OMT n'a ni mot de passe ni chiffrement. Restez sur un réseau local de confiance, autorisez "
-            L"FluxOMT sur les réseaux privés seulement ; filaire Gigabit conseillé.",
+            L"<b>vMix</b> : Settings › Outputs / NDI / OMT / SRT › bouton OMT d'Output 1.\n"
+            L"<b>OBS</b> : plugin OMT, puis Outils › OMT Output Settings › Output Enabled. "
+            L"Le son envoyé est celui de la piste 1 (Propriétés audio avancées).",
         };
-        const float gaps[] = { 0, 14, 4, 14, 4, 14 };
+        const float gaps[] = { 0, 4, 14, 4 };
 
         ui::View dlg(this, L"OBS et vMix", width, 100, false);
         float y = kBar + 4;
@@ -2164,8 +2151,7 @@ private:
             const ObsInfo obs = DetectObs();
             const std::wstring product = obs.version.empty() ? L"OBS Studio" : L"OBS Studio " + obs.version;
             if (!obs.installed) {
-                status->markup = L"OBS Studio n'a pas été trouvé sur ce PC (les versions portables ne sont pas détectées). "
-                                 L"Le plugin peut quand même être préinstallé : OBS le chargera une fois installé.";
+                status->markup = L"OBS Studio n'a pas été trouvé sur ce PC. Le plugin peut quand même être préinstallé.";
                 install->text = L"Préinstaller le plugin OMT pour OBS";
             } else if (!obs.compatible) {
                 status->markup = product + L" est installé, mais le plugin OMT demande OBS 31 ou plus récent. Mettez OBS à jour.";
@@ -2301,14 +2287,7 @@ struct MainView::SyncDialog : ui::View {
 
     explicit SyncDialog(MainView* owner) : ui::View(owner, L"Vérifier la synchro", kW, 100, false), m(owner) {
         const float pw = kW - 2 * kMargin, row = 40.0f;
-        float y = kBar + 4;
-        auto* intro = add(new Paragraph);
-        intro->markup = L"Mesure l'écart entre l'image et le son de ce qui est envoyé, puis propose les retards qui les remettent ensemble.";
-        intro->secondary = true;
-        intro->font = Font{ 12.0f };
-        const float ih = ui::RichHeight(intro->markup, intro->font, pw - 12);
-        intro->r = { kMargin + 6, y, pw - 12, ih };
-        y += ih + 12;
+        float y = kBar + 6;
 
         // ---- screen and the PC's sound
         panel({ kMargin, y, pw, row + 52 })->separators.push_back(y + row);
@@ -2709,7 +2688,7 @@ struct MainView::SyncDialog : ui::View {
         st.havePc = haveScreen; st.haveMic = haveCam;
         st.pc = dPc; st.mic = dMic;
         if (!st.havePc && !haveCam) {
-            summary->markup = L"Faites une mesure : les réglages à changer s'afficheront ici.";
+            summary->markup.clear();        // the proposal appears here after a measurement
             apply->enabled = false;
             return;
         }
