@@ -255,7 +255,7 @@ struct Renderer::Impl {
         if (i.frameRate > 0) d += L"  ·  " + Fr(i.fps, 0) + L"/" + Fr(i.frameRate, i.frameRate == std::floor(i.frameRate) ? 0 : 2) + L" i/s";
         d += L"  ·  " + Fr(i.mbps, i.mbps < 10 ? 1 : 0) + L" Mb/s";
         d += i.preview ? L"  ·  aperçu" : L"  ·  pleine qualité";
-        if (i.networkLoss) d += L"  ·  réseau saturé, " + Fr(i.lostPercent, 0) + L" % d'images perdues en route";
+        if (i.networkLoss) d += L"  ·  réseau saturé" + (i.lostPercent >= 0.5f ? L"  ·  " + Fr(i.lostPercent, 0) + L" % perdues" : std::wstring());
         return d;
     }
 
