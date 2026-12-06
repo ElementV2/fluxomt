@@ -55,11 +55,13 @@ const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\R
 // window geometry, in device-independent pixels
 // The height follows the audio strips in use (layoutAudio): kH is that of the usual case, two of
 // them switched off.
-constexpr float kW = 950.0f, kH = 480.0f;     // the Multiviewer's minimum size too (viewer.cpp)
-constexpr float kLeft = 16.0f, kLeftW = 414.0f, kRight = 446.0f, kRightW = 488.0f;
+// Long names (a screen, a camera, an audio device) are shortened with an ellipsis: the columns are
+// as narrow as their rows allow, the "Résolution | Images/s" row deciding the left one.
+constexpr float kW = 794.0f, kH = 510.0f;     // the Multiviewer's minimum size too (viewer.cpp)
+constexpr float kLeft = 16.0f, kLeftW = 356.0f, kRight = 388.0f, kRightW = 390.0f;
 constexpr float kHeaderY = 46.0f, kTop = 78.0f, kRow = 36.0f;
-constexpr float kStateTop = 334.0f, kCellH = 45.0f;           // "État du flux": two rows of three
-constexpr float kLeftBottom = kStateTop + 2 * kCellH;          // where the left column ends
+constexpr float kStateTop = 334.0f, kCellH = 40.0f;           // "État du flux": three rows of two
+constexpr float kLeftBottom = kStateTop + 3 * kCellH;          // where the left column ends
 constexpr float kStripOn = 73.0f, kStripOff = 36.0f;          // a strip in use, one switched off
 constexpr float kMixMinH = 44.0f, kSyncRowH = 46.0f;
 
@@ -886,15 +888,18 @@ private:
         label(L"Vidéo", { kLeft + 6, kHeaderY, 200, 26 }, header);
         ui::Panel* video = panel({ kLeft, kTop, kLeftW, kRow * 6 });
         for (int i = 1; i < 6; i++) video->separators.push_back(kTop + kRow * i);
-        const float splitX = kLeft + 207.0f;           // between "Résolution" and "Images/s"
+        // between "Résolution" and "Images/s": right after the widest resolution
+        float widestRes = 0;
+        for (const auto& r : kRes) widestRes = std::max(widestRes, ui::TextWidth(r.label, Font{}));
+        const float splitX = std::round(kLeft + 14 + ui::TextWidth(L"Résolution", Font{}) + 8 + widestRes + 34 + 8);
         video->rules.push_back({ splitX, kTop + kRow * 3, 1, kRow });
         const wchar_t* rows[6] = { L"Nom du flux", L"Source", L"Caméra incrustée", L"Résolution", L"Qualité",
                                    L"Afficher le pointeur de la souris" };
         for (int i = 0; i < 6; i++) label(rows[i], { kLeft + 14, kTop + kRow * i, i == 3 ? 120.0f : 240.0f, kRow });
-        label(L"Images/s", { splitX + 14, kTop + kRow * 3, 90, kRow });
+        label(L"Images/s", { splitX + 12, kTop + kRow * 3, 90, kRow });
 
         name_ = add(new ui::TextField);
-        name_->r = { rowRight - 210, kTop + 6, 210, 24 };
+        name_->r = { rowRight - 170, kTop + 6, 170, 24 };
         name_->accName = rows[0];
         name_->committed = [this] { saveSettings(); };
 
@@ -902,7 +907,7 @@ private:
         eye_->r = { kLeft + 14 + ui::TextWidth(rows[1], Font{}) + 6, kTop + kRow + 6, 26, 24 };
         eye_->accName = L"Aperçu de l'image envoyée";
         eye_->clicked = [this] { if (preview_) closePreview(); else showPreview(); };
-        source_ = popUp(rowRight, kTop + kRow + 6, 250, rows[1]);
+        source_ = popUp(rowRight, kTop + kRow + 6, 200, rows[1]);
         source_->refresh = [this] { devices_.RefreshSoon(); fillSources(); };
         source_->activated = [this](int i) {
             sourceId_ = source_->data[i];
@@ -911,7 +916,7 @@ private:
             showPreview();          // which one it was: see it
         };
         // a camera over the screen: placed and resized in the preview, which opens for it
-        pipCam_ = popUp(rowRight, kTop + kRow * 2 + 6, 230, rows[2]);
+        pipCam_ = popUp(rowRight, kTop + kRow * 2 + 6, 180, rows[2]);
         pipCam_->refresh = [this] { devices_.RefreshSoon(); fillPipCameras(); };
         pipCam_->activated = [this](int i) {
             overlay_->SetDevice(pipCam_->data[i]);
@@ -920,14 +925,14 @@ private:
             if (!pipCam_->data[i].empty()) showPreview();
             else refreshPreview();
         };
-        res_ = popUp(splitX - 10, kTop + kRow * 3 + 6, 100, rows[3]);
+        res_ = popUp(splitX - 8, kTop + kRow * 3 + 6, widestRes, rows[3]);
         for (const auto& r : kRes) res_->add(r.label);
         res_->activated = [this](int) { saveSettings(); refreshPreview(); };
         fps_ = popUp(rowRight, kTop + kRow * 3 + 6, 90, L"Images par seconde");
         for (const auto& f : kFps) fps_->add(f.label);
         fps_->activated = [this](int) { updateSync(); saveSettings(); refreshPreview(); };
 
-        quality_ = popUp(rowRight, kTop + kRow * 4 + 6, 230, rows[4]);
+        quality_ = popUp(rowRight, kTop + kRow * 4 + 6, 200, rows[4]);
         for (const wchar_t* q : kQualities) quality_->add(q);
         quality_->activated = [this](int) { saveSettings(); };
         quality_->refresh = [this] { updateQualityLabels(); };
@@ -937,17 +942,17 @@ private:
         cursor_->accName = rows[5];
         cursor_->toggled = [this](bool) { saveSettings(); refreshPreview(); };
 
-        // ---- stream state: a grid of six cells, the caption above the value
+        // ---- stream state: a grid of six cells (three rows of two), the caption above the value
         label(L"État du flux", { kLeft + 6, kStateTop - 32, 200, 26 }, header);
-        ui::Panel* state = panel({ kLeft, kStateTop, kLeftW, kCellH * 2 });
-        const float cellW = std::floor(kLeftW / 3);
-        for (int c = 1; c < 3; c++) state->rules.push_back({ kLeft + cellW * c, kStateTop, 1, kCellH * 2 });
-        state->rules.push_back({ kLeft, kStateTop + kCellH, kLeftW, 1 });
+        ui::Panel* state = panel({ kLeft, kStateTop, kLeftW, kCellH * 3 });
+        const float cellW = std::floor(kLeftW / 2);
+        state->rules.push_back({ kLeft + cellW, kStateTop, 1, kCellH * 3 });
+        for (int r = 1; r < 3; r++) state->rules.push_back({ kLeft, kStateTop + kCellH * r, kLeftW, 1 });
         const wchar_t* captions[6] = { L"Images/s", L"Débit réseau", L"Encodage", L"Récepteurs", L"Images perdues", L"Sortie" };
         for (int i = 0; i < 6; i++) {
-            const float x = kLeft + cellW * (i % 3) + 12, y = kStateTop + kCellH * (i / 3);
-            label(captions[i], { x, y + 4, cellW - 20, 18 }, Font{ 12.0f }, true);
-            stat_[i] = label(L"—", { x, y + 21, cellW - 20, 20 }, Font{ 13.0f, Weight::Regular, true });
+            const float x = kLeft + cellW * (i % 2) + 12, y = kStateTop + kCellH * (i / 2);
+            label(captions[i], { x, y + 3, cellW - 20, 17 }, Font{ 12.0f }, true);
+            stat_[i] = label(L"—", { x, y + 19, cellW - 20, 18 }, Font{ 13.0f, Weight::Regular, true });
             stat_[i]->accName = captions[i];
         }
 
@@ -970,7 +975,7 @@ private:
             s.mono = add(new MonoToggle);
             s.mono->accName = name + L", mono (le son sur les deux côtés)";
             s.mono->toggled = [this, i](bool on) { audio_.SetMono(i, on); saveSettings(); };
-            s.device = popUp(kRight + kRightW - 10.0f, 0, 230, name + L", périphérique");
+            s.device = popUp(kRight + kRightW - 10.0f, 0, 160, name + L", périphérique");
             s.device->refresh = [this, i] { devices_.RefreshSoon(); fillDevices(i); };
             s.device->activated = [this, i](int index) {
                 strip_[i].devId = strip_[i].device->data[index];
