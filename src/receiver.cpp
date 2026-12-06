@@ -69,34 +69,40 @@ Reaper& TheReaper() { static Reaper r; return r; }
 
 } // namespace
 
-// How full this computer's busiest network card is on the receiving side, over the last second
-// (0 to 1: received data against the card's speed). Shared by all the receivers, measured at most
-// once a second. Only the physical cards count (not the virtual ones nor the loopback).
-static float LocalReceiveLoad() {
+// This computer's network cards on the receiving side, over the last second: how full the
+// fullest is (0 to 1: received data against the card's speed), and whether most of what arrives
+// comes through Wi-Fi. Shared by all the receivers, measured at most once a second. Only the
+// physical cards count (not the virtual ones nor the loopback).
+struct LocalNet { float load = 0; bool wifi = false; };
+static LocalNet LocalReceive() {
     static std::mutex mx;
     static int64_t lastAt = 0;
-    static float load = 0;
+    static LocalNet state;
     static std::map<uint64_t, uint64_t> previous;      // by interface: bytes received at the last look
     std::lock_guard<std::mutex> lock(mx);
     const int64_t now = QpcNow(), freq = QpcFreq();
-    if (lastAt && now - lastAt < freq * 9 / 10) return load;
+    if (lastAt && now - lastAt < freq * 9 / 10) return state;
     MIB_IF_TABLE2* table = nullptr;
-    if (GetIfTable2(&table) != NO_ERROR || !table) return load;
+    if (GetIfTable2(&table) != NO_ERROR || !table) return state;
     const double dt = lastAt ? (double)(now - lastAt) / freq : 0.0;
-    float busiest = 0;
+    LocalNet found;
+    uint64_t most = 0;          // bytes received by the card that received the most
     for (ULONG i = 0; i < table->NumEntries; i++) {
         const MIB_IF_ROW2& r = table->Table[i];
         if (r.OperStatus != IfOperStatusUp || !r.InterfaceAndOperStatusFlags.HardwareInterface || r.ReceiveLinkSpeed == 0) continue;
         const uint64_t key = r.InterfaceLuid.Value;
         const auto it = previous.find(key);
-        if (it != previous.end() && dt > 0 && r.InOctets >= it->second)
-            busiest = std::max(busiest, (float)((r.InOctets - it->second) * 8.0 / dt / (double)r.ReceiveLinkSpeed));
+        if (it != previous.end() && dt > 0 && r.InOctets >= it->second) {
+            const uint64_t got = r.InOctets - it->second;
+            found.load = std::max(found.load, (float)(got * 8.0 / dt / (double)r.ReceiveLinkSpeed));
+            if (got > most) { most = got; found.wifi = r.Type == IF_TYPE_IEEE80211; }
+        }
         previous[key] = r.InOctets;
     }
     FreeMibTable(table);
     lastAt = now;
-    load = busiest;
-    return load;
+    state = found;
+    return state;
 }
 
 Receiver::Receiver(const std::string& address, bool preview, std::function<void()> wake)
@@ -179,7 +185,7 @@ void Receiver::loop() {
     int64_t lastTs = 0, tsAtWindow = 0, droppedAtWindow = 0;
     double interval = 0;                // 100 ns units, from the rate the sender declares
     unsigned lossHistory = 0;           // the last three seconds, one bit each: pictures lost
-    int holdSeconds = 0, hereSeconds = 0;
+    int holdSeconds = 0, hereSeconds = 0, wifiSeconds = 0;
     int lostRecent[3] = {}, dueRecent[3] = {};      // the last three seconds: pictures lost, pictures due
     bool fullKnown = false;
     // Pictures are filled here without any lock, then published. A buffer is reused once nobody
@@ -325,9 +331,13 @@ void Receiver::loop() {
             dueRecent[0] = framesInWindow + lost;
             const int lostSum = lostRecent[0] + lostRecent[1] + lostRecent[2], dueSum = dueRecent[0] + dueRecent[1] + dueRecent[2];
             lostPercent = dueSum > 0 ? 100.0f * lostSum / dueSum : 0.0f;
-            // where it saturates: this computer's card nearly full (85 % of its speed) in the last
-            // seconds, or else the sender's side (its card sends one copy per receiver)
-            hereSeconds = LocalReceiveLoad() >= 0.85f ? 3 : std::max(0, hereSeconds - 1);
+            // Where it saturates. A sender drops pictures connection by connection: the slowest way
+            // loses them. Through Wi-Fi, that is the Wi-Fi (its announced speed is far above what it
+            // carries, so it is not compared). Wired, this computer's card nearly full (85 % of its
+            // speed) is here; else the sender's side (its card sends one copy per receiver).
+            const LocalNet net = LocalReceive();
+            hereSeconds = net.load >= 0.85f ? 3 : std::max(0, hereSeconds - 1);
+            wifiSeconds = net.wifi ? 3 : std::max(0, wifiSeconds - 1);
             framesInWindow = 0;
             windowStart = t;
         }
@@ -349,6 +359,7 @@ void Receiver::loop() {
                 info_.lostPercent = lostPercent;
                 info_.networkLoss = holdSeconds > 0 && state == ReceiverInfo::Live;
                 info_.saturatedHere = hereSeconds > 0;
+                info_.overWifi = wifiSeconds > 0;
                 changed = true;
             }
         }

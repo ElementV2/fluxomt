@@ -36,6 +36,7 @@ struct ReceiverInfo {
     float lostPercent = 0;                     // of the pictures due, over the last three seconds
     bool  networkLoss = false;                 // lost on the way in two of the last three seconds: the network is saturated
     bool  saturatedHere = false;               // this computer's network card is nearly full: the saturation is here, not at the sender
+    bool  overWifi = false;                    // most of what this computer receives comes through Wi-Fi: a loss is the Wi-Fi's
 };
 
 class Receiver {

@@ -256,7 +256,7 @@ struct Renderer::Impl {
         if (i.frameRate > 0) d += L"  ·  " + Fr(i.fps, 0) + L"/" + Fr(i.frameRate, i.frameRate == std::floor(i.frameRate) ? 0 : 2) + L" i/s";
         d += L"  ·  " + Fr(i.mbps, i.mbps < 10 ? 1 : 0) + L" Mb/s";
         d += i.preview ? L"  ·  aperçu" : L"  ·  pleine qualité";
-        if (i.networkLoss) d += std::wstring(i.saturatedHere ? L"  ·  réseau saturé ici" : L"  ·  émetteur saturé") +
+        if (i.networkLoss) d += std::wstring(i.overWifi ? L"  ·  Wi-Fi saturé" : i.saturatedHere ? L"  ·  réseau saturé ici" : L"  ·  émetteur saturé") +
                                 (i.lostPercent >= 0.5f ? L"  ·  " + Fr(i.lostPercent, 0) + L" % perdues" : std::wstring());
         return d;
     }
@@ -346,7 +346,7 @@ struct Renderer::Impl {
             }
             // after the name: the computer, or where it saturates while pictures are lost on the way
             const bool saturated = info.networkLoss && info.state == ReceiverInfo::Live;
-            const std::wstring after = saturated ? std::wstring(info.saturatedHere ? L"Réseau saturé ici" : L"Émetteur saturé") : tv.host;
+            const std::wstring after = saturated ? std::wstring(info.overWifi ? L"Wi-Fi saturé" : info.saturatedHere ? L"Réseau saturé ici" : L"Émetteur saturé") : tv.host;
             if (!after.empty() && (ow > 260 * s || (saturated && ow > 150 * s))) {
                 const float hostMax = strip.right - 12 * s - meterW - (strip.left + 32 * s + g->nameWidth);
                 if (!g->hostLayout || g->hostText != after || g->hostMax != hostMax) {
@@ -518,7 +518,7 @@ struct Renderer::Impl {
                 const int px[2] = { MeterPixels(info.peak[0], 40.0f * scene.scale), MeterPixels(info.peak[1], 40.0f * scene.scale) };
                 const bool metersMoved = !scene.square && (info.audio != g.info.audio || px[0] != g.meterPx[0] || px[1] != g.meterPx[1]);
                 if (info.state != g.info.state || metersMoved || info.sourceWidth != g.info.sourceWidth || info.sourceHeight != g.info.sourceHeight ||
-                    info.networkLoss != g.info.networkLoss || info.saturatedHere != g.info.saturatedHere)
+                    info.networkLoss != g.info.networkLoss || info.saturatedHere != g.info.saturatedHere || info.overWifi != g.info.overWifi)
                     changed = true;
                 g.meterPx[0] = px[0]; g.meterPx[1] = px[1];
                 g.info = info;
