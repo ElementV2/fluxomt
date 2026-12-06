@@ -1017,7 +1017,8 @@ private:
 
     void load() {
         layout_->select(std::clamp(IniInt(L"layout", 2), 0, (int)kLayouts.size() - 1));
-        quality_->select(std::clamp(IniInt(L"quality", kQualityAuto), 0, kQualityFull));
+        // light by default: a Multiviewer costs the senders next to nothing until asked otherwise
+        quality_->select(std::clamp(IniInt(L"quality", kQualityPreview), 0, kQualityFull));
         volume_->set(std::clamp(IniInt(L"volume", 80), 0, 100));
         mute_->on = IniInt(L"muted", 0) != 0;
         applyVolume();

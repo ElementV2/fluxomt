@@ -52,7 +52,7 @@ Toutes les sources OMT du réseau (FluxOMT, vMix, OBS…) dans une seule fenêtr
 ![FluxOMT Multiviewer](docs/images/multiviewer.png)
 
 - **Mosaïque** : 1, 2, 2 × 2, 3 × 3, 4 × 4, 1 grande + 5, 1 grande + 7 ou 2 grandes + 4. Les nouvelles sources remplissent les vignettes libres ; glissez une vignette sur une autre pour les échanger.
-- **Léger** : chaque vignette reçoit l'aperçu intégré au flux, environ dix fois moins de débit. En **Auto**, les grandes vignettes passent en pleine qualité.
+- **Léger** : par défaut (**Aperçu**), chaque vignette reçoit l'aperçu intégré au flux, environ dix fois moins de débit. En **Auto**, les grandes vignettes (quatre au plus) passent en pleine qualité ; une source seule ou en plein écran est toujours en pleine qualité.
 - **Sélection** : un clic sélectionne une vignette, celle qu'on entend et que montre la source en plein écran (touches **1** à **9**). Le clic droit ouvre le menu de la vignette sans changer la sélection ; sur une vignette vide, il ouvre la liste des sources.
 - **Son** : celui de la source sélectionnée, synchronisé avec son image : la vignette écoutée et la source en plein écran affichent l'image de l'instant qu'on entend, d'après les dates du flux et l'horloge de la carte son. Le bouton de la barre (ou **M**) coupe et rétablit le son.
 - **Double-clic** : une source seule, en pleine qualité, sans reconnexion. **Échap** pour revenir.
