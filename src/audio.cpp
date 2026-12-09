@@ -63,6 +63,8 @@ constexpr int64_t kLatencyTicks = (int64_t)(((kBaseAhead + kLeadRoom) / kRate + 
 
 const GUID kSubtypeFloat = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 const PROPERTYKEY kFriendlyName = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
+const PROPERTYKEY kDeviceDesc = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 2 };
+const PROPERTYKEY kInterfaceName = { { 0x026e516e, 0xb814, 0x414b, { 0x83, 0xcd, 0x85, 0x6d, 0x6f, 0xef, 0x48, 0x22 } }, 2 };
 
 float g_sinc[kPhases + 1][kTaps];
 
@@ -115,16 +117,26 @@ inline float Sane(float v) {
     return std::clamp(v, -16.0f, 16.0f);
 }
 
+// The name Windows shows ("DVS Transmit 1-2 (Dante Virtual Soundcard)"). Some drivers create
+// their endpoints first and name them a moment later (Dante Virtual Soundcard when it starts):
+// without the full name, it is made the way Windows makes it, from the endpoint's own name and
+// its card's.
 std::wstring DeviceName(IMMDevice* dev) {
-    std::wstring name;
     ComPtr<IPropertyStore> props;
-    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props))) {
+    if (FAILED(dev->OpenPropertyStore(STGM_READ, &props))) return {};
+    auto read = [&](const PROPERTYKEY& key) {
+        std::wstring s;
         PROPVARIANT v;
         PropVariantInit(&v);
-        if (SUCCEEDED(props->GetValue(kFriendlyName, &v)) && v.vt == VT_LPWSTR && v.pwszVal) name = v.pwszVal;
+        if (SUCCEEDED(props->GetValue(key, &v)) && v.vt == VT_LPWSTR && v.pwszVal) s = v.pwszVal;
         PropVariantClear(&v);
-    }
-    return name;
+        return s;
+    };
+    std::wstring name = read(kFriendlyName);
+    if (!name.empty()) return name;
+    const std::wstring desc = read(kDeviceDesc), card = read(kInterfaceName);
+    if (!desc.empty() && !card.empty()) return desc + L" (" + card + L")";
+    return !desc.empty() ? desc : card;
 }
 
 // An endpoint that has been opened and started, ready to be read.

@@ -804,6 +804,7 @@ protected:
         else if (id == kStatsTimer) {
             if (startPending_ && ui::ModalDepth() == 0) { startPending_ = false; startStream(); }
             if (updatePending_) offerUpdate();
+            if (devicesPending_ && !ui::MenuOpen()) refillDevices();
             if (video_.CaptureError() == L"cross-gpu") crossGpuSeen_ = true;
             fixGraphicsCard();
             updateStats();
@@ -827,10 +828,9 @@ protected:
             return true;
         }
         if (msg == kMsgDevicesChanged) {
-            if (!ui::MenuOpen()) {
-                fillSources();
-                for (int i = 0; i < kAudioStrips; i++) fillDevices(i);
-            }
+            // not under an open menu: done as soon as it closes (the statistics timer looks)
+            if (ui::MenuOpen()) devicesPending_ = true;
+            else refillDevices();
             return true;
         }
         if (msg == kMsgTray) { trayEvent(LOWORD(lp), wp); return true; }
@@ -1377,6 +1377,11 @@ private:
         repaint();
     }
 
+    void refillDevices() {
+        devicesPending_ = false;
+        fillSources();
+        for (int i = 0; i < kAudioStrips; i++) fillDevices(i);
+    }
     void fillDevices(int i) {
         Strip& st = strip_[i];
         const auto snap = devices_.Get();
@@ -2192,6 +2197,7 @@ private:
     bool metersShown_ = true;
     Updater updater_;
     bool updatePending_ = false;    // an automatic find, to offer at the next quiet moment
+    bool devicesPending_ = false;   // the device lists changed while a menu was open: refill once it closes
     bool updateKnown_ = false;      // a newer version is known (and not skipped): said in the status line and Options
     bool installing_ = false;       // the installer was started: closing, without asking
     std::function<void(UpdateResult, bool)> optionsCheck_;     // set while Options is open: the answer goes there
