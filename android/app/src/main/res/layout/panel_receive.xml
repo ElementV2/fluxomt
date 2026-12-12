@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical">
+
+    <LinearLayout
+        android:id="@+id/receiveToolbar"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:gravity="center_vertical"
+        android:paddingStart="8dp" android:paddingEnd="8dp" android:paddingTop="6dp" android:paddingBottom="6dp">
+
+        <Spinner
+            android:id="@+id/mosaicLayout"
+            android:layout_width="wrap_content" android:layout_height="40dp" android:minWidth="110dp"
+            android:background="@drawable/field" android:paddingStart="10dp" android:paddingEnd="10dp"
+            android:popupBackground="@color/field" />
+
+        <Spinner
+            android:id="@+id/tileQuality"
+            android:layout_width="wrap_content" android:layout_height="40dp" android:layout_marginStart="8dp"
+            android:background="@drawable/field" android:paddingStart="10dp" android:paddingEnd="10dp"
+            android:popupBackground="@color/field" />
+
+        <Button
+            android:id="@+id/soundButton"
+            android:layout_width="wrap_content" android:layout_height="40dp" android:layout_marginStart="8dp"
+            android:background="@drawable/button_flat" android:minWidth="0dp" android:paddingStart="12dp" android:paddingEnd="12dp"
+            android:textAllCaps="false" android:textColor="@color/text" android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/sourceCount"
+            android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+            android:layout_marginStart="10dp" android:gravity="end" android:singleLine="true" android:ellipsize="end"
+            android:text="Recherche des sources…" android:textColor="@color/text2" android:textSize="12sp" />
+    </LinearLayout>
+
+    <FrameLayout
+        android:id="@+id/mosaicHost"
+        android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+        android:background="#FF000000" />
+</LinearLayout>

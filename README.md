@@ -209,6 +209,11 @@ Les exécutables sont compilés avec Control Flow Guard et la compatibilité CET
 `System32` ou, pour les bibliothèques OMT, par leur chemin complet. libomt est recompilée avec deux ajouts (choix de
 la carte réseau, débit total dans les statistiques) : voir `third_party/omt/README.md`.
 
+## Android
+
+Une version pour téléphones et tablettes Android (caméra, écran avec caméra incrustée, micro et son de l'appareil
+en OMT ; Multiviewer de poche) est dans [`android/`](android/README.md).
+
 ## Licences
 
 - `third_party/omt` : Open Media Transport (libomt, libvmx, plugin OBS), licence MIT ; runtime .NET embarqué, licence MIT.

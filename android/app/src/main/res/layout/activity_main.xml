@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:fitsSystemWindows="true" android:background="@color/background">
+
+    <LinearLayout
+        android:layout_width="match_parent" android:layout_height="52dp"
+        android:orientation="horizontal" android:background="@color/panel" android:gravity="center_vertical">
+
+        <LinearLayout
+            android:layout_width="wrap_content" android:layout_height="match_parent"
+            android:orientation="vertical" android:gravity="center_vertical" android:paddingStart="16dp" android:paddingEnd="16dp">
+            <TextView
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="FluxOMT" android:textColor="@color/text" android:textSize="18sp" android:textStyle="bold" />
+            <TextView
+                android:id="@+id/version"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:textColor="@color/text2" android:textSize="11sp" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/tabSend"
+            android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1"
+            android:background="@drawable/tab" android:gravity="center" android:text="Envoyer"
+            android:textSize="15sp" android:textStyle="bold" android:clickable="true" android:focusable="true" />
+
+        <TextView
+            android:id="@+id/tabReceive"
+            android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1"
+            android:background="@drawable/tab" android:gravity="center" android:text="Recevoir"
+            android:textSize="15sp" android:textStyle="bold" android:clickable="true" android:focusable="true" />
+    </LinearLayout>
+
+    <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+        <include android:id="@+id/sendPanel" layout="@layout/panel_send" />
+        <include android:id="@+id/receivePanel" layout="@layout/panel_receive" android:visibility="gone" />
+    </FrameLayout>
+</LinearLayout>

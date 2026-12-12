@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/sendRoot"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical">
+
+    <fr.fluxomt.android.ui.AspectFrameLayout
+        android:id="@+id/previewBox"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_gravity="center" android:background="#FF000000">
+
+        <SurfaceView
+            android:id="@+id/previewSurface"
+            android:layout_width="match_parent" android:layout_height="match_parent" />
+
+        <TextView
+            android:id="@+id/screenNote"
+            android:layout_width="match_parent" android:layout_height="match_parent"
+            android:gravity="center" android:padding="16dp" android:visibility="gone"
+            android:text="L'écran de l'appareil sera envoyé.\nAndroid demandera votre accord au démarrage du flux."
+            android:textColor="@color/text2" android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/tally"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:layout_gravity="top|start" android:layout_margin="10dp"
+            android:paddingStart="10dp" android:paddingEnd="10dp" android:paddingTop="4dp" android:paddingBottom="4dp"
+            android:textColor="#FFFFFFFF" android:textSize="13sp" android:textStyle="bold" android:visibility="gone" />
+    </fr.fluxomt.android.ui.AspectFrameLayout>
+
+    <ScrollView
+        android:id="@+id/sendControls"
+        android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+
+        <LinearLayout
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:padding="16dp">
+
+            <Button
+                android:id="@+id/startButton"
+                android:layout_width="match_parent" android:layout_height="56dp"
+                android:background="@drawable/button_start" android:text="Démarrer le flux"
+                android:textAllCaps="false" android:textColor="#FFFFFFFF" android:textSize="17sp" android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/status"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="10dp" android:text="Hors ligne" android:textColor="@color/text2" android:textSize="14sp" />
+
+            <TextView style="@style/Label" android:text="Nom du flux" />
+            <EditText
+                android:id="@+id/streamName" style="@style/Field"
+                android:inputType="text" android:maxLength="40" android:singleLine="true" android:imeOptions="actionDone"
+                android:textColor="@color/text" android:textSize="15sp" />
+
+            <TextView style="@style/Label" android:text="Source" />
+            <Spinner android:id="@+id/cameraSpinner" style="@style/Field" android:popupBackground="@color/field" />
+
+            <LinearLayout
+                android:id="@+id/overlayGroup"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical" android:visibility="gone">
+                <TextView style="@style/Label" android:text="Caméra incrustée" />
+                <Spinner android:id="@+id/overlaySpinner" style="@style/Field" android:popupBackground="@color/field" />
+                <LinearLayout
+                    android:id="@+id/overlayPlacement"
+                    android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp" android:orientation="horizontal">
+                    <Spinner android:id="@+id/overlayCorner" style="@style/Field"
+                        android:layout_width="0dp" android:layout_weight="3" android:popupBackground="@color/field" />
+                    <Spinner android:id="@+id/overlaySize" style="@style/Field"
+                        android:layout_width="0dp" android:layout_weight="2" android:layout_marginStart="8dp"
+                        android:popupBackground="@color/field" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <TextView style="@style/Label" android:text="Résolution" />
+            <Spinner android:id="@+id/resolutionSpinner" style="@style/Field" android:popupBackground="@color/field" />
+
+            <TextView style="@style/Label" android:text="Images par seconde" />
+            <Spinner android:id="@+id/fpsSpinner" style="@style/Field" android:popupBackground="@color/field" />
+
+            <TextView style="@style/Label" android:text="Qualité" />
+            <Spinner android:id="@+id/qualitySpinner" style="@style/Field" android:popupBackground="@color/field" />
+
+            <LinearLayout
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="18dp" android:orientation="horizontal" android:gravity="center_vertical">
+                <Switch
+                    android:id="@+id/micSwitch"
+                    android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                    android:text="Micro de l'appareil" android:textColor="@color/text" android:textSize="15sp" />
+                <TextView
+                    android:id="@+id/micGainText"
+                    android:layout_width="64dp" android:layout_height="wrap_content" android:gravity="end"
+                    android:textColor="@color/text2" android:textSize="13sp" />
+            </LinearLayout>
+
+            <Switch
+                android:id="@+id/deviceAudioSwitch"
+                android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp"
+                android:text="Son de l'appareil (vidéos, jeux…)" android:textColor="@color/text" android:textSize="15sp"
+                android:visibility="gone" />
+
+            <SeekBar
+                android:id="@+id/micGain"
+                android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" />
+
+            <fr.fluxomt.android.ui.LevelMeter
+                android:id="@+id/micMeter"
+                android:layout_width="match_parent" android:layout_height="14dp"
+                android:layout_marginTop="8dp" android:layout_marginStart="16dp" android:layout_marginEnd="16dp" />
+
+            <TextView
+                android:id="@+id/fullName"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="20dp" android:textColor="@color/text2" android:textSize="12sp" />
+
+            <TextView
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="6dp" android:textColor="@color/text2" android:textSize="12sp"
+                android:text="Recevez ce flux dans le FluxOMT Multiviewer, vMix ou OBS (plugin OMT), sur le même réseau local. Un réseau Wi-Fi 5 GHz ou un adaptateur Ethernet est conseillé." />
+        </LinearLayout>
+    </ScrollView>
+</LinearLayout>
