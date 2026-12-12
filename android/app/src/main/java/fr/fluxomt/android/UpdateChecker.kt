@@ -1,0 +1,96 @@
+package fr.fluxomt.android
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import org.json.JSONArray
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * Une fois par jour au plus, demande à GitHub la dernière version Android publiée (étiquettes
+ * « android-vX.Y.Z » du dépôt ElementV2/fluxomt, à côté des versions Windows) et propose de la
+ * télécharger. Rien d'autre n'est envoyé. Jamais pendant un direct.
+ */
+object UpdateChecker {
+    private const val RELEASES = "https://api.github.com/repos/ElementV2/fluxomt/releases?per_page=40"
+    private const val TAG_PREFIX = "android-v"
+    private const val DAY_MS = 24L * 3600 * 1000
+
+    data class Release(val version: String, val apkUrl: String, val pageUrl: String, val notes: String)
+
+    fun checkDaily(activity: Activity, busy: () -> Boolean) {
+        val prefs = activity.getSharedPreferences("fluxomt", Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        if (now - prefs.getLong("updateCheckedAt", 0) < DAY_MS) return
+        Thread {
+            val r = runCatching { latest() }.onFailure { Log.i("UpdateChecker", "pas de réponse : ${it.message}") }.getOrNull()
+            prefs.edit().putLong("updateCheckedAt", now).apply()
+            if (r == null || compare(r.version, BuildConfig.VERSION_NAME) <= 0) return@Thread
+            if (prefs.getString("updateDismissed", null) == r.version) return@Thread
+            Handler(Looper.getMainLooper()).post {
+                if (activity.isFinishing || activity.isDestroyed || busy()) return@post
+                AlertDialog.Builder(activity)
+                    .setTitle("FluxOMT ${r.version} est disponible")
+                    .setMessage(buildString {
+                        append("Vous avez la version ${BuildConfig.VERSION_NAME}.")
+                        val first = r.notes.substringBefore("\n## ").trim()
+                        if (first.isNotEmpty()) append("\n\n").append(first.take(600))
+                    })
+                    .setPositiveButton("Télécharger") { _, _ ->
+                        runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(r.apkUrl))) }
+                    }
+                    .setNeutralButton("Plus tard", null)
+                    .setNegativeButton("Ignorer cette version") { _, _ -> prefs.edit().putString("updateDismissed", r.version).apply() }
+                    .show()
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun latest(): Release? {
+        val c = URL(RELEASES).openConnection() as HttpURLConnection
+        c.connectTimeout = 8000
+        c.readTimeout = 8000
+        c.setRequestProperty("Accept", "application/vnd.github+json")
+        c.setRequestProperty("User-Agent", "FluxOMT-Android")
+        try {
+            if (c.responseCode != 200) return null
+            val list = JSONArray(c.inputStream.bufferedReader().readText())
+            var best: Release? = null
+            for (i in 0 until list.length()) {
+                val o = list.getJSONObject(i)
+                val tag = o.optString("tag_name")
+                if (!tag.startsWith(TAG_PREFIX) || o.optBoolean("draft") || o.optBoolean("prerelease")) continue
+                val assets = o.optJSONArray("assets") ?: continue
+                var apk: String? = null
+                for (j in 0 until assets.length()) {
+                    val a = assets.getJSONObject(j)
+                    if (a.optString("name").endsWith(".apk", ignoreCase = true)) apk = a.optString("browser_download_url")
+                }
+                // seulement depuis ce dépôt
+                if (apk == null || !apk.startsWith("https://github.com/ElementV2/fluxomt/releases/download/")) continue
+                val v = tag.removePrefix(TAG_PREFIX)
+                if (best == null || compare(v, best.version) > 0) best = Release(v, apk, o.optString("html_url"), o.optString("body"))
+            }
+            return best
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    /** Compare « 1.2.10 » et « 1.2.9 » nombre par nombre. */
+    fun compare(a: String, b: String): Int {
+        val x = a.split('.').map { it.toIntOrNull() ?: 0 }
+        val y = b.split('.').map { it.toIntOrNull() ?: 0 }
+        for (i in 0 until maxOf(x.size, y.size)) {
+            val d = x.getOrElse(i) { 0 }.compareTo(y.getOrElse(i) { 0 })
+            if (d != 0) return d
+        }
+        return 0
+    }
+}

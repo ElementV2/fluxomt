@@ -71,6 +71,7 @@ class MainActivity : Activity() {
         super.onStart()
         started = true
         selectTab(prefs.tab)
+        UpdateChecker.checkDaily(this) { SendEngine.streaming }
     }
 
     override fun onStop() {

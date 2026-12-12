@@ -20,6 +20,7 @@ depuis 2017).
   votre accord à chaque démarrage du flux. Suit la rotation.
 - **Caméra incrustée** sur l'écran : une caméra (avant, arrière…) posée dans un coin, de 20 à 50 % du petit côté ;
   coin et taille se changent en direct.
+- **Son de l'appareil** pendant le partage de l'écran (vidéos, jeux… ; Android 10 et plus), mélangé au micro.
 - **Micro** de l'appareil en 48 kHz, stéréo s'il l'est, avec gain de −24 à +24 dB, vumètre et limiteur doux à −1 dBFS.
 - **Qualité** : Automatique (suit ce que demandent les récepteurs), Économique, Standard, Haute (profils VMX OMT).
 - **Léger** : sans récepteur, rien n'est encodé ni envoyé. Un récepteur en aperçu ne reçoit que l'aperçu intégré
@@ -43,20 +44,34 @@ depuis 2017).
 
 ## Installer l'APK
 
+**[Télécharger FluxOMT pour Android](https://github.com/ElementV2/fluxomt/releases?q=android-v&expanded=true)** :
+le fichier `FluxOMT-Android-x.y.z.apk` de la dernière version « FluxOMT Android ». Les versions Android sont
+publiées à côté des versions Windows, avec des étiquettes `android-vX.Y.Z`.
+
 L'APK n'est pas publié sur le Play Store : il s'installe à la main (« sources inconnues »).
 
-**Par fichier** : copiez `FluxOMT-1.0.0-debug.apk` (dans `android\app\build\outputs\apk\debug\` une fois compilé) sur l'appareil (câble USB,
+**Par fichier** : copiez l'APK sur l'appareil (câble USB,
 Google Drive, e-mail…), ouvrez-le depuis l'application **Fichiers**, et autorisez l'installation depuis cette
 application quand Android le demande.
 
 **Par adb** (appareil branché en USB, **Options pour les développeurs › Débogage USB** activé), depuis la racine du dépôt :
 
 ```powershell
-& "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r android\app\build\outputs\apk\debug\FluxOMT-1.0.0-debug.apk
+& "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r android\app\build\outputs\apk\debug\FluxOMT-Android-1.0.0-debug.apk
 ```
 
 Au premier lancement, autorisez la caméra et le micro (onglet **Envoyer**) et les notifications (pour celle du
 direct).
+
+> Une version de test (APK « debug » compilé sur un PC) ne se met pas à jour par une version publiée : leurs
+> signatures diffèrent. Désinstallez-la d'abord.
+
+## Mises à jour
+
+Une fois par jour au plus, à l'ouverture, l'application demande à GitHub la dernière version Android publiée.
+Une version plus récente est proposée (jamais pendant un direct) : **Télécharger** ouvre l'APK dans le
+navigateur, qu'on installe par-dessus l'ancienne (réglages et autorisations gardés). **Ignorer cette version**
+ne la propose plus. Rien d'autre n'est envoyé.
 
 ## Vérifié
 
@@ -92,12 +107,33 @@ $env:JAVA_HOME = (Get-ChildItem "C:\Program Files\Eclipse Adoptium" | Select-Obj
 .\gradlew.bat assembleDebug
 ```
 
-L'APK est dans `app\build\outputs\apk\debug\FluxOMT-1.0.0-debug.apk`. Gradle (8.11.1) se télécharge tout seul au
+L'APK est dans `app\build\outputs\apk\debug\FluxOMT-Android-1.0.0-debug.apk`. Gradle (8.11.1) se télécharge tout seul au
 premier lancement.
 
-`.\gradlew.bat assembleRelease` donne `app\build\outputs\apk\release\FluxOMT-1.0.0-release.apk` (non débogable), mais
-signé lui aussi avec la clé de débogage tant qu'aucune clé de publication n'est configurée (bloc `signingConfigs`
-de `app/build.gradle.kts`). Le projet s'ouvre aussi tel quel dans Android Studio.
+Le projet s'ouvre aussi tel quel dans Android Studio.
+
+## Publier une version
+
+Le numéro n'existe qu'à un endroit : `versionName` dans `app/build.gradle.kts`, avec `versionCode` augmenté de 1
+à chaque version publiée (Android refuse une mise à jour dont le `versionCode` n'augmente pas).
+
+```powershell
+.\build-release.ps1
+```
+
+```powershell
+gh release create android-vX.Y.Z dist\FluxOMT-Android-X.Y.Z.apk --title "FluxOMT Android X.Y.Z" --notes-file notes.md --latest=false
+```
+
+`build-release.ps1` compile, signe avec la clé de publication, vérifie la signature et donne
+`dist\FluxOMT-Android-X.Y.Z.apk` avec son empreinte SHA-256. **`--latest=false` est indispensable** : l'app Windows
+se met à jour depuis la version marquée « Latest » du dépôt ; une version Android ne doit jamais la prendre.
+
+**Clé de publication** : `%USERPROFILE%\.fluxomt\fluxomt-android-release.jks`, ses mots de passe dans
+`%USERPROFILE%\.fluxomt\android-keystore.properties` (hors du dépôt, jamais committés ; `FLUXOMT_KEYSTORE_PROPERTIES`
+peut désigner un autre fichier). **Sauvegardez ces deux fichiers** : sans eux, aucune nouvelle version ne pourra
+s'installer par-dessus celles déjà distribuées. Empreinte SHA-256 du certificat :
+`64:2f:92:1b:98:54:51:e6:78:2c:81:53:b7:e3:a1:2e:42:73:2c:ed:5b:77:d5:1c:fc:5d:3b:f2:1c:e6:e3:08`.
 
 ## Architecture
 
@@ -118,9 +154,11 @@ et seul le codec VMX demande le code officiel : il est donc compilé tel quel.
 
 ## Limites connues
 
-- Le son des applications n'est pas capturé avec l'écran : seul le micro part avec l'image.
+- Le son de l'appareil ne part qu'avec l'écran (pas avec une caméra), et certaines applications le refusent
+  (vidéos protégées) : elles restent muettes dans le flux.
 - La caméra incrustée n'a pas d'aperçu sur l'appareil (on la voit dans les récepteurs) et n'est pas en miroir.
-- Un seul micro (celui de l'appareil ou du casque branché) ; pas de mixeur multi-pistes comme sur Windows.
+- Un seul micro (celui de l'appareil ou du casque branché), plus le son de l'appareil pendant le partage de
+  l'écran ; pas de mixeur multi-pistes comme sur Windows.
 - Le son reçu est joué dès qu'il arrive (environ 40 à 150 ms de file), sans resynchronisation fine sur l'image.
 - Pas de serveur de découverte OMT (Discovery Server) ; utiliser « Ajouter une adresse… » à la place.
 - Comme toute app OMT : pas de mot de passe ni de chiffrement, à garder sur un réseau local de confiance.
