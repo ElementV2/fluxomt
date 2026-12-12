@@ -39,7 +39,9 @@ object UpdateChecker {
                     .setTitle("FluxOMT ${r.version} est disponible")
                     .setMessage(buildString {
                         append("Vous avez la version ${BuildConfig.VERSION_NAME}.")
-                        val first = r.notes.substringBefore("\n## ").trim()
+                        // le début des notes, jusqu'au premier titre, sans la mise en forme Markdown
+                        val first = r.notes.substringBefore("\n## ").replace("**", "").replace("`", "")
+                            .lines().joinToString("\n") { if (it.startsWith("- ")) "• " + it.substring(2) else it }.trim()
                         if (first.isNotEmpty()) append("\n\n").append(first.take(600))
                     })
                     .setPositiveButton("Télécharger") { _, _ ->
