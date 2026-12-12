@@ -114,26 +114,21 @@ Le projet s'ouvre aussi tel quel dans Android Studio.
 
 ## Publier une version
 
-Le numéro n'existe qu'à un endroit : `versionName` dans `app/build.gradle.kts`, avec `versionCode` augmenté de 1
-à chaque version publiée (Android refuse une mise à jour dont le `versionCode` n'augmente pas).
+Windows et Android ont **un seul numéro de version**, celui de `project(FluxOMT VERSION x.y.z ...)` dans le
+`CMakeLists.txt` du dépôt. L'APK s'appelle `FluxOMT-Android-x.y.z.apk` et son `versionCode` en découle
+(1.6.43 → 10643), ce qui le fait augmenter à chaque version comme Android l'exige.
+
+Chaque version de FluxOMT contient l'installateur Windows et l'APK, compilés depuis le même commit et publiés
+ensemble, d'un seul coup (voir « Publier une version » dans le README principal) :
 
 ```powershell
 .\build-release.ps1
 ```
 
 `build-release.ps1` compile, signe avec la clé de publication, vérifie la signature et donne
-`dist\FluxOMT-Android-X.Y.Z.apk` avec son empreinte SHA-256. L'APK se joint à la version de FluxOMT, à côté de
-l'installateur Windows : à sa création (voir « Publier une version » dans le README principal), ou après coup
-sur la dernière version publiée :
-
-```powershell
-gh release upload vA.B.C dist\FluxOMT-Android-X.Y.Z.apk
-```
-
-Retirez alors l'APK précédent de cette version (`gh release delete-asset vA.B.C FluxOMT-Android-ancienne.apk`) et
-ajoutez à ses notes, en fin de texte, une section `## Android` : l'application en montre le début dans sa
-proposition de mise à jour. Ne créez pas de version à part pour Android : l'app Windows se met à jour depuis
-la version marquée « Latest », qui doit toujours contenir son installateur.
+`dist\FluxOMT-Android-x.y.z.apk` avec son empreinte SHA-256. Dans les notes de la version, une section `## Android`
+en fin de texte décrit ce qui change sur Android : l'application en montre le début dans sa proposition de mise à
+jour. Ne créez pas de version à part pour Android, et ne modifiez pas une version déjà publiée.
 
 **Clé de publication** : `%USERPROFILE%\.fluxomt\fluxomt-android-release.jks`, ses mots de passe dans
 `%USERPROFILE%\.fluxomt\android-keystore.properties` (hors du dépôt, jamais committés ; `FLUXOMT_KEYSTORE_PROPERTIES`

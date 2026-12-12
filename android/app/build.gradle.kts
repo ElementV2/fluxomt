@@ -5,6 +5,13 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Un seul numéro de version pour Windows et Android : project(FluxOMT VERSION x.y.z ...) dans le
+// CMakeLists.txt du dépôt. versionCode en découle (1.6.43 -> 10643) et augmente donc à chaque version.
+val fluxomtVersion: String = Regex("""project\(FluxOMT VERSION (\d+\.\d+\.\d+)""")
+    .find(rootDir.resolve("../CMakeLists.txt").readText())?.groupValues?.get(1)
+    ?: error("Version introuvable dans ../CMakeLists.txt")
+val fluxomtVersionCode: Int = fluxomtVersion.split('.').map { it.toInt() }.let { (a, b, c) -> a * 10000 + b * 100 + c }
+
 // Clé de publication, gardée hors du dépôt : %USERPROFILE%\.fluxomt\android-keystore.properties
 // (storeFile, storePassword, keyAlias, keyPassword), ou le fichier désigné par FLUXOMT_KEYSTORE_PROPERTIES.
 val keystoreProps = file(System.getenv("FLUXOMT_KEYSTORE_PROPERTIES")
@@ -19,9 +26,8 @@ android {
         applicationId = "fr.fluxomt.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        // Le numéro de version n'existe qu'ici (versionCode : +1 à chaque version publiée).
-        versionName = "1.0.1"
+        versionCode = fluxomtVersionCode
+        versionName = fluxomtVersion
         ndk {
             // libvmx n'a de chemin optimisé que pour ARM 64 bits (NEON) et x86-64 : téléphones et tablettes arm64
             abiFilters += listOf("arm64-v8a")

@@ -14,7 +14,8 @@ if (-not $env:JAVA_HOME) {
     $env:JAVA_HOME = $jdk.FullName
 }
 
-$version = (Select-String -Path app\build.gradle.kts -Pattern 'versionName = "([^"]+)"').Matches[0].Groups[1].Value
+# le numéro de FluxOMT, le même que pour Windows
+$version = (Select-String -Path ..\CMakeLists.txt -Pattern 'project\(FluxOMT VERSION (\d+\.\d+\.\d+)').Matches[0].Groups[1].Value
 & .\gradlew.bat --console=plain clean assembleRelease
 if ($LASTEXITCODE -ne 0) { throw "La compilation a échoué." }
 
