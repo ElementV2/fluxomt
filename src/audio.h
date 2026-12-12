@@ -15,10 +15,29 @@ inline AudioKind StripKind(int strip) { return strip < 2 ? AudioKind::Output : A
 struct AudioDeviceInfo {
     std::wstring id;
     std::wstring name;
+    bool enhanced = false;      // Windows' audio enhancements are on (AudioEnhancementsOn)
+    bool spatial = false;       // spatial sound is on (SpatialSoundOn)
 };
 // Both need COM initialised on the calling thread.
 std::vector<AudioDeviceInfo> EnumerateAudioDevices(AudioKind kind);
 std::wstring DefaultAudioDeviceName(AudioKind kind);
+// Windows' "audio enhancements" are on for this endpoint ("" = the default device): the driver's
+// effects (Realtek, Nahimic, Dolby, noise suppression...) process the sound before FluxOMT gets
+// it, a loopback included, and can leave it sounding like a badly compressed MP3 (Settings >
+// System > Sound > the device > Audio enhancements).
+// The default device needs COM initialised on the calling thread.
+bool AudioEnhancementsOn(AudioKind kind, const std::wstring& id);
+// Turns them off, as the Settings app does (through Windows' audio policy service: no
+// administrator rights needed). False when Windows refused. Needs COM on the calling thread.
+bool DisableAudioEnhancements(AudioKind kind, const std::wstring& id);
+// Spatial sound (Windows Sonic, Dolby Atmos, DTS...) is on for this playback endpoint ("" = the
+// default one): the sound is rendered for headphones, virtualised, before FluxOMT gets it. Read
+// through Windows' documented SpatialAudioDeviceConfiguration (Windows 10 1809 and later; false
+// before). Needs COM on the calling thread.
+bool SpatialSoundOn(const std::wstring& id);
+// Turns it off (SpatialAudioDeviceConfiguration, with the null format). True when Windows then
+// reports it off. Blocks: call it on a thread of its own, with COM initialised multithreaded.
+bool DisableSpatialSound(const std::wstring& id);
 
 // The programs that have sound on a playback device (sound playing now or recently), by name;
 // for strips that capture one application ("app:<exe>|<name>") or everything but one

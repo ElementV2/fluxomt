@@ -32,6 +32,8 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Media.Audio.h>
 
 namespace {
 
@@ -721,6 +723,8 @@ std::vector<AudioDeviceInfo> EnumerateAudioDevices(AudioKind kind) {
         CoTaskMemFree(wid);
         info.name = DeviceName(dev.Get());
         if (info.name.empty()) info.name = L"Périphérique audio";
+        info.enhanced = AudioEnhancementsOn(kind, info.id);
+        info.spatial = kind == AudioKind::Output && SpatialSoundOn(info.id);
         out.push_back(std::move(info));
     }
     return out;
@@ -733,6 +737,140 @@ std::wstring DefaultAudioDeviceName(AudioKind kind) {
     if (FAILED(en->GetDefaultAudioEndpoint(kind == AudioKind::Output ? eRender : eCapture, eConsole, &dev)) || !dev) return {};
     return DeviceName(dev.Get());
 }
+
+bool AudioEnhancementsOn(AudioKind kind, const std::wstring& id) {
+    std::wstring endpoint = id;
+    if (endpoint.empty()) {
+        ComPtr<IMMDeviceEnumerator> en;
+        ComPtr<IMMDevice> dev;
+        LPWSTR wid = nullptr;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) ||
+            FAILED(en->GetDefaultAudioEndpoint(kind == AudioKind::Output ? eRender : eCapture, eConsole, &dev)) || !dev ||
+            FAILED(dev->GetId(&wid)) || !wid) return false;
+        endpoint = wid;
+        CoTaskMemFree(wid);
+    }
+    // "{0.0.0.00000000}.{guid}": the endpoint's key is its last part. The effects are not exposed
+    // through the endpoint's property store, only in its FxProperties key (readable by anyone).
+    const size_t dot = endpoint.rfind(L".{");
+    if (dot == std::wstring::npos) return false;
+    const std::wstring path = std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\") +
+                              (kind == AudioKind::Output ? L"Render\\" : L"Capture\\") + endpoint.substr(dot + 1) + L"\\FxProperties";
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) return false;
+    bool on = false;
+    // PKEY_AudioEndpoint_Disable_SysFx: 1 when the user turned the enhancements off
+    DWORD disabled = 0, size = sizeof(disabled), type = 0;
+    const bool off = RegQueryValueExW(key, L"{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5", nullptr, &type,
+                                      reinterpret_cast<BYTE*>(&disabled), &size) == ERROR_SUCCESS && type == REG_DWORD && disabled == 1;
+    if (!off) {
+        // on only if the driver actually brings effects: the PKEY_FX_* lists of effect classes
+        // (pre-mix, post-mix, stream, mode, endpoint, and their Windows 10 "composite" forms)
+        static const int kFxKeys[] = { 1, 2, 5, 6, 7, 13, 14, 15 };
+        for (int pid : kFxKeys) {
+            const std::wstring name = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}," + std::to_wstring(pid);
+            wchar_t data[1024] = {};
+            DWORD bytes = sizeof(data) - 2 * sizeof(wchar_t);
+            if (RegQueryValueExW(key, name.c_str(), nullptr, &type, reinterpret_cast<BYTE*>(data), &bytes) != ERROR_SUCCESS) continue;
+            if (type != REG_SZ && type != REG_MULTI_SZ) continue;
+            // a class id other than the null one
+            for (const wchar_t* s = data; *s && s < data + bytes / sizeof(wchar_t); s += wcslen(s) + 1)
+                if (*s == L'{' && wcscmp(s, L"{00000000-0000-0000-0000-000000000000}") != 0) on = true;
+            if (on) break;
+        }
+    }
+    RegCloseKey(key);
+    return on;
+}
+
+namespace {
+// The interface the Settings app and the Sound control panel use to change an endpoint's settings.
+// Undocumented but unchanged since Windows 7; only the methods up to SetPropertyValue are declared.
+MIDL_INTERFACE("f8679f50-850a-41cf-9c72-430f290290c8") IPolicyConfig : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX*, WAVEFORMATEX*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, BOOL fxStore, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, BOOL fxStore, const PROPERTYKEY&, PROPVARIANT*) = 0;
+};
+const CLSID kPolicyConfigClient = { 0x870af99c, 0x171d, 0x4f9e, { 0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9 } };
+const PROPERTYKEY kDisableSysFx = { { 0x1da5d803, 0xd492, 0x4edd, { 0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e } }, 5 };
+} // namespace
+
+bool DisableAudioEnhancements(AudioKind kind, const std::wstring& id) {
+    std::wstring endpoint = id;
+    if (endpoint.empty()) {
+        ComPtr<IMMDeviceEnumerator> en;
+        ComPtr<IMMDevice> dev;
+        LPWSTR wid = nullptr;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) ||
+            FAILED(en->GetDefaultAudioEndpoint(kind == AudioKind::Output ? eRender : eCapture, eConsole, &dev)) || !dev ||
+            FAILED(dev->GetId(&wid)) || !wid) return false;
+        endpoint = wid;
+        CoTaskMemFree(wid);
+    }
+    ComPtr<IPolicyConfig> policy;
+    if (FAILED(CoCreateInstance(kPolicyConfigClient, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&policy)))) return false;
+    PROPVARIANT v;
+    PropVariantInit(&v);
+    v.vt = VT_UI4;
+    v.ulVal = 1;
+    if (FAILED(policy->SetPropertyValue(endpoint.c_str(), TRUE, kDisableSysFx, &v))) return false;
+    return !AudioEnhancementsOn(kind, endpoint);     // what Windows now says
+}
+
+namespace {
+std::wstring DefaultRenderId() {
+    ComPtr<IMMDeviceEnumerator> en;
+    ComPtr<IMMDevice> dev;
+    LPWSTR wid = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) ||
+        FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev || FAILED(dev->GetId(&wid)) || !wid) return {};
+    std::wstring id = wid;
+    CoTaskMemFree(wid);
+    return id;
+}
+} // namespace
+
+bool SpatialSoundOn(const std::wstring& id) {
+    const std::wstring endpoint = id.empty() ? DefaultRenderId() : id;
+    if (endpoint.empty()) return false;
+    try {
+        // WinRT names the endpoint by its device interface path
+        const std::wstring path = L"\\\\?\\SWD#MMDEVAPI#" + endpoint + L"#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+        const auto config = winrt::Windows::Media::Audio::SpatialAudioDeviceConfiguration::GetForDeviceId(path);
+        const std::wstring active = config.ActiveSpatialAudioFormat().c_str();
+        return !active.empty() && active != L"{00000000-0000-0000-0000-000000000000}";
+    } catch (...) {
+        return false;       // before Windows 10 1809, or the endpoint went away
+    }
+}
+
+bool DisableSpatialSound(const std::wstring& id) {
+    const std::wstring endpoint = id.empty() ? DefaultRenderId() : id;
+    if (endpoint.empty()) return false;
+    try {
+        // Documented, and accepted from a desktop application: the null class id is "no format".
+        // (Writing the endpoint's format property instead leaves the spatial service running.)
+        const std::wstring path = L"\\\\?\\SWD#MMDEVAPI#" + endpoint + L"#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+        const auto config = winrt::Windows::Media::Audio::SpatialAudioDeviceConfiguration::GetForDeviceId(path);
+        const auto result = config.SetDefaultSpatialAudioFormatAsync(L"{00000000-0000-0000-0000-000000000000}").get();
+        if (result.Status() != winrt::Windows::Media::Audio::SetDefaultSpatialAudioFormatStatus::Succeeded) return false;
+    } catch (...) {
+        return false;
+    }
+    for (int i = 0; i < 10; i++) {          // what Windows now reports
+        if (!SpatialSoundOn(endpoint)) return true;
+        Sleep(100);
+    }
+    return false;
+}
+
 bool AppAudioSupported() {
     // the capture of one process tree came with Windows 10 version 2004 (build 19041)
     using Fn = LONG (WINAPI*)(OSVERSIONINFOW*);

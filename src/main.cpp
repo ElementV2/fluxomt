@@ -251,6 +251,8 @@ public:
         std::vector<CameraInfo> cameras;
         std::vector<AudioDeviceInfo> audio[2];      // [AudioKind]
         std::wstring defaultName[2];
+        bool defaultEnhanced[2] = {};               // Windows' audio enhancements on the default device
+        bool defaultSpatial = false;                // spatial sound on the default playback device
         std::vector<AudioAppInfo> apps;             // programs with sound, for the "Son du PC" strips
     };
 
@@ -285,7 +287,9 @@ private:
         for (int k = 0; k < 2; k++) {
             s.audio[k] = EnumerateAudioDevices((AudioKind)k);
             s.defaultName[k] = DefaultAudioDeviceName((AudioKind)k);
+            s.defaultEnhanced[k] = AudioEnhancementsOn((AudioKind)k, L"");
         }
+        s.defaultSpatial = SpatialSoundOn(L"");
         if (AppAudioSupported()) s.apps = EnumerateAudioApps();
     }
     static bool Same(const Snapshot& a, const Snapshot& b) {
@@ -297,9 +301,11 @@ private:
                        [](const CameraInfo& x, const CameraInfo& y) { return x.id == y.id && x.name == y.name; });
         bool sameAudio = true;
         for (int k = 0; k < 2; k++) {
-            sameAudio = sameAudio && a.defaultName[k] == b.defaultName[k] && a.audio[k].size() == b.audio[k].size() &&
+            // the enhancements too: the warning goes away as soon as they are turned off
+            sameAudio = sameAudio && a.defaultName[k] == b.defaultName[k] && a.defaultEnhanced[k] == b.defaultEnhanced[k] && a.defaultSpatial == b.defaultSpatial &&
+                a.audio[k].size() == b.audio[k].size() &&
                 std::equal(a.audio[k].begin(), a.audio[k].end(), b.audio[k].begin(),
-                           [](const AudioDeviceInfo& x, const AudioDeviceInfo& y) { return x.id == y.id && x.name == y.name; });
+                           [](const AudioDeviceInfo& x, const AudioDeviceInfo& y) { return x.id == y.id && x.name == y.name && x.enhanced == y.enhanced && x.spatial == y.spatial; });
         }
         const bool sameApps = a.apps.size() == b.apps.size() &&
             std::equal(a.apps.begin(), a.apps.end(), b.apps.begin(),
@@ -563,6 +569,28 @@ struct MonoToggle : ui::Control {
     DWORD accRole() const override { return ROLE_SYSTEM_CHECKBUTTON; }
     DWORD accState() const override { return ui::Control::accState() | (on ? STATE_SYSTEM_CHECKED : 0); }
     std::wstring accAction() const override { return L"Basculer"; }
+};
+
+// A yellow warning triangle after a strip's name: Windows' audio enhancements process the sound of
+// its device before FluxOMT gets it. A click explains.
+struct FxWarning : ui::Control {
+    std::function<void()> clicked;
+    static constexpr float kSize = 20.0f;
+    bool interactive() const override { return true; }
+    bool focusable() const override { return true; }
+    void paint(ui::Canvas& c) override {
+        if (hovered || pressed) c.fillRound(r, 5, ui::T.hover);
+        const float cx = r.cx(), cy = r.cy() + 0.5f;
+        const D2D1_POINT_2F tri[3] = { { cx, cy - 7.0f }, { cx + 7.5f, cy + 6.0f }, { cx - 7.5f, cy + 6.0f } };
+        c.polygon(tri, 3, ui::T.yellow);
+        const ui::Color ink = ui::Rgb(0, 0, 0);
+        c.line(cx, cy - 2.6f, cx, cy + 1.4f, ink, 1.6f);
+        c.circle(cx, cy + 3.7f, 0.95f, ink);
+    }
+    void release(float, float, bool inside) override { if (inside) activate(); }
+    void activate() override { if (clicked) clicked(); }
+    DWORD accRole() const override { return ROLE_SYSTEM_PUSHBUTTON; }
+    std::wstring accAction() const override { return L"Expliquer"; }
 };
 
 // The delay of one audio strip: a small clock and "0 ms", filled when the strip is held back.
@@ -858,11 +886,14 @@ private:
         ui::PopUp*      device = nullptr;
         ui::MuteButton* mute = nullptr;
         MonoToggle*     mono = nullptr;
+        FxWarning*      fx = nullptr;       // Windows' audio enhancements are on for its device
         DelayPill*      delay = nullptr;
         Meter*          meter = nullptr;
         ui::Slider*     fader = nullptr;
         ui::Label*      db = nullptr;
         std::wstring    devId;      // "off", "" (Windows default) or an endpoint id
+        bool            fxOn = false;       // the triangle is shown: enhancements, spatial sound or both
+        bool            enhanced = false, spatial = false;
     };
 
     // Intel's graphics are left at normal priority, as OBS does: raising it there is known to do more
@@ -1008,11 +1039,16 @@ private:
             s.mono = add(new MonoToggle);
             s.mono->accName = name + L", mono (le son sur les deux côtés)";
             s.mono->toggled = [this, i](bool on) { audio_.SetMono(i, on); saveSettings(); };
+            s.fx = add(new FxWarning);
+            s.fx->visible = false;
+            s.fx->accName = name + L", effets audio de Windows actifs";
+            s.fx->clicked = [this, i] { explainEnhancements(i); };
             s.device = popUp(kRight + kRightW - 10.0f, 0, 160, name + L", périphérique");
             s.device->refresh = [this, i] { devices_.RefreshSoon(); fillDevices(i); };
             s.device->activated = [this, i](int index) {
                 strip_[i].devId = strip_[i].device->data[index];
                 audio_.SetDevice(i, strip_[i].devId);
+                updateEnhancements(i);
                 updateStripState(i);
                 saveSettings();
             };
@@ -1158,6 +1194,8 @@ private:
             s.mono->r = { kRight + 48 + ui::TextWidth(s.name->text, Font{}) + 8, cy - MonoToggle::kHeight / 2,
                           MonoToggle::kWidth, MonoToggle::kHeight };
             s.device->r.y = cy - 12;
+            s.fx->visible = on && s.fxOn;
+            s.fx->r = { s.mono->r.right() + 6, cy - FxWarning::kSize / 2, FxWarning::kSize, FxWarning::kSize };
             s.meter->visible = s.fader->visible = s.db->visible = on;
             s.meter->r = { levelX, y + 40, levelW, 10 };
             s.fader->r = { levelX, y + 49, levelW, 22 };
@@ -1421,6 +1459,78 @@ private:
             sel = (int)st.device->items.size() - 1;
         }
         st.device->select(sel);
+        updateEnhancements(i);
+    }
+
+    // The warning triangle of strip `i`: shown when Windows' audio enhancements or its spatial sound
+    // process the sound of its device (a program's own sound, "app:", is not checked). The device
+    // menu leaves it room.
+    void updateEnhancements(int i) {
+        Strip& st = strip_[i];
+        const auto snap = devices_.Get();
+        const int kind = (int)StripKind(i);
+        st.enhanced = st.spatial = false;
+        if (st.devId.empty()) { st.enhanced = snap.defaultEnhanced[kind]; st.spatial = kind == (int)AudioKind::Output && snap.defaultSpatial; }
+        else for (const auto& d : snap.audio[kind]) if (d.id == st.devId) { st.enhanced = d.enhanced; st.spatial = d.spatial; }
+        const bool on = st.enhanced || st.spatial;
+        st.fx->accName = std::wstring(kStripNames[i]) + (st.enhanced && st.spatial ? L", effets audio et son spatial de Windows actifs"
+                                                        : st.spatial ? L", son spatial de Windows actif" : L", effets audio de Windows actifs");
+        if (on == st.fxOn) return;
+        st.fxOn = on;
+        st.device->maxText = on ? 130.0f : 160.0f;
+        st.device->fit();
+        layoutAudio();
+    }
+    void explainEnhancements(int i) {
+        Strip& st = strip_[i];
+        const std::wstring device = st.device->label();
+        const bool fx = st.enhanced, spatial = st.spatial;
+        std::wstring what, how;
+        if (fx) {
+            what += L"Windows applique les « améliorations audio » de son pilote (Realtek, Nahimic, Dolby, réduction de bruit…) "
+                    L"au son de « " + device + L" » avant que FluxOMT ne le reçoive : les récepteurs l'entendent comme un MP3 très compressé.";
+            how = L"« Améliorations audio » : Désactivé";
+        }
+        if (spatial) {
+            what += std::wstring(fx ? L"\n\n" : L"") + L"Le son spatial (Windows Sonic, Dolby Atmos, DTS…) est actif sur « " + device +
+                    L" » : le son est transformé pour un casque, et les récepteurs l'entendent déformé, comme dans une boîte.";
+            how += std::wstring(fx ? L" et " : L"") + L"« Son spatial » : Désactivé";
+        }
+        const int choice = ui::Alert(this,
+            fx && spatial ? L"Les effets audio et le son spatial de Windows sont actifs"
+                          : spatial ? L"Le son spatial de Windows est actif" : L"Les effets audio de Windows sont actifs",
+            what + L"\n\nFluxOMT peut les couper pour ce périphérique, comme dans Paramètres > Système > Son (" + how +
+            L"). Ce réglage vaut aussi pour les autres applications.",
+            { L"Plus tard", L"Paramètres du son", L"Tout couper" }, 2);
+        if (choice == 1) ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
+        if (choice != 2) return;
+        // each one checked against what Windows reports afterwards; on a thread of its own, in the
+        // multithreaded apartment: the spatial sound call waits on a cross-process operation,
+        // which must not block this window's thread
+        bool fxDone = !fx, spatialDone = !spatial;
+        const AudioKind kind = StripKind(i);
+        const std::wstring id = st.devId;
+        std::thread([&] {
+            const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+            if (!fxDone) fxDone = DisableAudioEnhancements(kind, id);
+            if (!spatialDone) spatialDone = DisableSpatialSound(id);
+            if (com) CoUninitialize();
+        }).join();
+        devices_.RefreshSoon();         // the lists confirm it on their next pass
+        if (fxDone && spatialDone) {
+            st.enhanced = st.spatial = st.fxOn = false;
+            st.device->maxText = 160.0f;
+            st.device->fit();
+            layoutAudio();
+            return;
+        }
+        std::wstring left;
+        if (!fxDone) left = L"« Améliorations audio »";
+        if (!spatialDone) left += std::wstring(left.empty() ? L"" : L" et ") + L"« Son spatial »";
+        if (ui::Alert(this, L"Windows n'a pas tout coupé",
+                      L"Dans Paramètres > Système > Son, choisissez « " + device + L" », puis mettez " + left + L" sur Désactivé.",
+                      { L"Annuler", L"Paramètres du son" }, 1) == 1)
+            ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
     }
 
     void updateStripState(int i) {
