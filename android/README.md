@@ -44,9 +44,8 @@ depuis 2017).
 
 ## Installer l'APK
 
-**[Télécharger FluxOMT pour Android](https://github.com/ElementV2/fluxomt/releases?q=android-v&expanded=true)** :
-le fichier `FluxOMT-Android-x.y.z.apk` de la dernière version « FluxOMT Android ». Les versions Android sont
-publiées à côté des versions Windows, avec des étiquettes `android-vX.Y.Z`.
+**[Télécharger FluxOMT pour Android](https://github.com/ElementV2/fluxomt/releases/latest)** : le fichier
+`FluxOMT-Android-x.y.z.apk`, joint à chaque version de FluxOMT à côté de l'installateur Windows.
 
 L'APK n'est pas publié sur le Play Store : il s'installe à la main (« sources inconnues »).
 
@@ -68,7 +67,8 @@ direct).
 
 ## Mises à jour
 
-Une fois par jour au plus, à l'ouverture, l'application demande à GitHub la dernière version Android publiée.
+Une fois par jour au plus, à l'ouverture, l'application cherche dans les versions publiées de FluxOMT le
+`FluxOMT-Android-x.y.z.apk` le plus récent.
 Une version plus récente est proposée (jamais pendant un direct) : **Télécharger** ouvre l'APK dans le
 navigateur, qu'on installe par-dessus l'ancienne (réglages et autorisations gardés). **Ignorer cette version**
 ne la propose plus. Rien d'autre n'est envoyé.
@@ -121,13 +121,19 @@ Le numéro n'existe qu'à un endroit : `versionName` dans `app/build.gradle.kts`
 .\build-release.ps1
 ```
 
+`build-release.ps1` compile, signe avec la clé de publication, vérifie la signature et donne
+`dist\FluxOMT-Android-X.Y.Z.apk` avec son empreinte SHA-256. L'APK se joint à la version de FluxOMT, à côté de
+l'installateur Windows : à sa création (voir « Publier une version » dans le README principal), ou après coup
+sur la dernière version publiée :
+
 ```powershell
-gh release create android-vX.Y.Z dist\FluxOMT-Android-X.Y.Z.apk --title "FluxOMT Android X.Y.Z" --notes-file notes.md --latest=false
+gh release upload vA.B.C dist\FluxOMT-Android-X.Y.Z.apk
 ```
 
-`build-release.ps1` compile, signe avec la clé de publication, vérifie la signature et donne
-`dist\FluxOMT-Android-X.Y.Z.apk` avec son empreinte SHA-256. **`--latest=false` est indispensable** : l'app Windows
-se met à jour depuis la version marquée « Latest » du dépôt ; une version Android ne doit jamais la prendre.
+Retirez alors l'APK précédent de cette version (`gh release delete-asset vA.B.C FluxOMT-Android-ancienne.apk`) et
+ajoutez à ses notes, en fin de texte, une section `## Android` : l'application en montre le début dans sa
+proposition de mise à jour. Ne créez pas de version à part pour Android : l'app Windows se met à jour depuis
+la version marquée « Latest », qui doit toujours contenir son installateur.
 
 **Clé de publication** : `%USERPROFILE%\.fluxomt\fluxomt-android-release.jks`, ses mots de passe dans
 `%USERPROFILE%\.fluxomt\android-keystore.properties` (hors du dépôt, jamais committés ; `FLUXOMT_KEYSTORE_PROPERTIES`

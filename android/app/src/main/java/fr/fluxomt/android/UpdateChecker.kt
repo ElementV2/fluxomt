@@ -13,13 +13,13 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Une fois par jour au plus, demande à GitHub la dernière version Android publiée (étiquettes
- * « android-vX.Y.Z » du dépôt ElementV2/fluxomt, à côté des versions Windows) et propose de la
- * télécharger. Rien d'autre n'est envoyé. Jamais pendant un direct.
+ * Une fois par jour au plus, demande à GitHub la dernière version Android publiée et propose de la
+ * télécharger. L'APK est joint aux versions de FluxOMT (à côté de l'installateur Windows), sous le nom
+ * « FluxOMT-Android-X.Y.Z.apk » : la version vient de ce nom. Rien d'autre n'est envoyé. Jamais pendant un direct.
  */
 object UpdateChecker {
     private const val RELEASES = "https://api.github.com/repos/ElementV2/fluxomt/releases?per_page=40"
-    private const val TAG_PREFIX = "android-v"
+    private val APK_NAME = Regex("""^FluxOMT-Android-(\d+(?:\.\d+)*)\.apk$""", RegexOption.IGNORE_CASE)
     private const val DAY_MS = 24L * 3600 * 1000
 
     data class Release(val version: String, val apkUrl: String, val pageUrl: String, val notes: String)
@@ -40,7 +40,7 @@ object UpdateChecker {
                     .setMessage(buildString {
                         append("Vous avez la version ${BuildConfig.VERSION_NAME}.")
                         // le début des notes, jusqu'au premier titre, sans la mise en forme Markdown
-                        val first = r.notes.substringBefore("\n## ").replace("**", "").replace("`", "")
+                        val first = r.notes.substringBefore("\n## ").substringBefore("\n### ").replace("**", "").replace("`", "")
                             .lines().joinToString("\n") { if (it.startsWith("- ")) "• " + it.substring(2) else it }.trim()
                         if (first.isNotEmpty()) append("\n\n").append(first.take(600))
                     })
@@ -66,23 +66,28 @@ object UpdateChecker {
             var best: Release? = null
             for (i in 0 until list.length()) {
                 val o = list.getJSONObject(i)
-                val tag = o.optString("tag_name")
-                if (!tag.startsWith(TAG_PREFIX) || o.optBoolean("draft") || o.optBoolean("prerelease")) continue
+                if (o.optBoolean("draft") || o.optBoolean("prerelease")) continue
                 val assets = o.optJSONArray("assets") ?: continue
-                var apk: String? = null
                 for (j in 0 until assets.length()) {
                     val a = assets.getJSONObject(j)
-                    if (a.optString("name").endsWith(".apk", ignoreCase = true)) apk = a.optString("browser_download_url")
+                    val v = APK_NAME.matchEntire(a.optString("name"))?.groupValues?.get(1) ?: continue
+                    val url = a.optString("browser_download_url")
+                    // seulement depuis ce dépôt
+                    if (!url.startsWith("https://github.com/ElementV2/fluxomt/releases/download/")) continue
+                    if (best == null || compare(v, best.version) > 0) best = Release(v, url, o.optString("html_url"), androidNotes(o.optString("body")))
                 }
-                // seulement depuis ce dépôt
-                if (apk == null || !apk.startsWith("https://github.com/ElementV2/fluxomt/releases/download/")) continue
-                val v = tag.removePrefix(TAG_PREFIX)
-                if (best == null || compare(v, best.version) > 0) best = Release(v, apk, o.optString("html_url"), o.optString("body"))
             }
             return best
         } finally {
             c.disconnect()
         }
+    }
+
+    /** Dans les notes d'une version, la partie « ## Android » si elle existe (le reste parle de Windows). */
+    private fun androidNotes(body: String): String {
+        val i = body.indexOf("## Android")
+        if (i < 0) return body
+        return body.substring(i).substringAfter('\n').substringBefore("\n## ").trim()
     }
 
     /** Compare « 1.2.10 » et « 1.2.9 » nombre par nombre. */

@@ -19,9 +19,9 @@ android {
         applicationId = "fr.fluxomt.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        versionCode = 2
         // Le numéro de version n'existe qu'ici (versionCode : +1 à chaque version publiée).
-        versionName = "1.0.0"
+        versionName = "1.0.1"
         ndk {
             // libvmx n'a de chemin optimisé que pour ARM 64 bits (NEON) et x86-64 : téléphones et tablettes arm64
             abiFilters += listOf("arm64-v8a")

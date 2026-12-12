@@ -173,8 +173,12 @@ et [Inno Setup 6](https://jrsoftware.org/isinfo.php) pour l'installateur.
 
 ```powershell
 .\build.ps1 -Installer
-gh release create vx.y.z build\installer\FluxOMT-Setup-x.y.z.exe --title "FluxOMT x.y.z" --notes-file notes.md
+android\build-release.ps1
+gh release create vx.y.z build\installer\FluxOMT-Setup-x.y.z.exe android\dist\FluxOMT-Android-a.b.c.apk --title "FluxOMT x.y.z" --notes-file notes.md
 ```
+
+L'APK Android (numéro à part, dans `android/app/build.gradle.kts`) voyage avec chaque version ; ses notes vont
+dans une section `## Android` en fin de texte. Voir `android/README.md`.
 
 Les applications installées comparent leur version à l'étiquette de la dernière version publiée et téléchargent le
 `FluxOMT-Setup-….exe` joint. La fenêtre de mise à jour affiche le début des notes, jusqu'au premier titre.
