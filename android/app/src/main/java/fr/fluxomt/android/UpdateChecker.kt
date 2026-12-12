@@ -29,8 +29,11 @@ object UpdateChecker {
         val now = System.currentTimeMillis()
         if (now - prefs.getLong("updateCheckedAt", 0) < DAY_MS) return
         Thread {
-            val r = runCatching { latest() }.onFailure { Log.i("UpdateChecker", "pas de réponse : ${it.message}") }.getOrNull()
+            val result = runCatching { latest() }.onFailure { Log.i("UpdateChecker", "pas de réponse : ${it.message}") }
+            // sans réponse (pas encore de réseau…), on redemandera à la prochaine ouverture
+            if (result.isFailure) return@Thread
             prefs.edit().putLong("updateCheckedAt", now).apply()
+            val r = result.getOrNull()
             if (r == null || compare(r.version, BuildConfig.VERSION_NAME) <= 0) return@Thread
             if (prefs.getString("updateDismissed", null) == r.version) return@Thread
             Handler(Looper.getMainLooper()).post {
@@ -61,7 +64,7 @@ object UpdateChecker {
         c.setRequestProperty("Accept", "application/vnd.github+json")
         c.setRequestProperty("User-Agent", "FluxOMT-Android")
         try {
-            if (c.responseCode != 200) return null
+            if (c.responseCode != 200) throw java.io.IOException("GitHub : ${c.responseCode}")
             val list = JSONArray(c.inputStream.bufferedReader().readText())
             var best: Release? = null
             for (i in 0 until list.length()) {
